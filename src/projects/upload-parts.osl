@@ -3,6 +3,7 @@ export {
 }
 
 number stagedUploadPartTtlMs = 900000
+number stagedUploadStartTtlMs = 300000
 number maxStagedUploadBytesPerUser = 4294967296
 number maxStagedUploadBytes = 17179869184
 number maxStagedUploadsPerUser = 32
@@ -85,8 +86,11 @@ def cleanupExpiredStagedUploadParts() (
   for i files.len (
     string filename = files[i].toStr()
     if uploadPartMetadataFile(filename) (
-      string token = filename.replace("upload-part-", "").replace(".json", "")
-      cleanupExpiredUploadPart(token)
+      auto loaded = readFile(tmpDir ++ filename)
+      if !loaded.ok or loaded.data.expires.toNum() < timestamp (
+        string token = filename.replace("upload-part-", "").replace(".json", "")
+        cleanupExpiredUploadPart(token)
+      )
     )
   )
 )
@@ -207,54 +211,6 @@ def storeProjectAssetLocked(*serve.Context c, object project, string name, objec
   return true
 )
 
-def handleStageProjectUploadPart(*serve.Context c) (
-  auto res = loadProject(c.param("id"))
-  if !res.ok (
-    c.notFound("project not found")
-    return
-  )
-  object project = res.project.assert(object)
-  if !canSaveLiveProject(project, c) (
-    c.forbidden("not your project")
-    return
-  )
-  string kind = c.param("kind")
-  if !validStagedUploadPartKind(kind) (
-    c.badRequest("invalid upload part")
-    return
-  )
-  auto fileResult = c.formFile("file")
-  if fileResult.isErr() (
-    c.badRequest("missing upload part")
-    return
-  )
-  object file = fileResult.unwrap()
-  if file.size.toNum() > maxWorkspaceBytes (
-    c.json(413, {ok: false, error: "upload part exceeds the 90 MB limit", code: "upload_part_too_large"})
-    return
-  )
-  object benefits = mistwarpBenefitsForUserId(contextString(c, "userId"))
-  number expandedLimit = maxProjectJsonBytes + benefits.maxProjectAssetsBytes.toNum()
-  boolean readContents = kind == "workspace"
-  if !validateZipArchive(file.data, maxWorkspaceBytes, expandedLimit, maxWorkspaceFiles, readContents) (
-    c.badRequest("invalid or unsafe upload part")
-    return
-  )
-  string token = randomString(32)
-  if !fs.writeFileBytes(stagedUploadPartDataPath(token), file.data) or !writeFile(stagedUploadPartMetaPath(token), {
-    projectId: project.id,
-    kind: kind,
-    userId: contextString(c, "userId"),
-    size: file.size,
-    expires: timestamp + stagedUploadPartTtlMs
-  }) (
-  removeStagedUploadPart(token, {})
-  c.internalError("could not stage upload part")
-  return
-)
-  c.json(201, {ok: true, token: token, size: file.size, expiresInMs: stagedUploadPartTtlMs})
-)
-
 def uploadPartChunkPath(string token, number index) string (
   return tmpDir ++ "upload-part-" ++ token ++ ".chunk." ++ index.toInt().toStr()
 )
@@ -323,9 +279,14 @@ def handleCreateProjectUploadPart(*serve.Context c) (
     nextChunk: 0,
     received: 0,
     complete: false,
-    expires: timestamp + stagedUploadPartTtlMs
+    expires: timestamp + stagedUploadStartTtlMs
   }
   string admission = reserveUploadPart(token, metadata)
+  if admission == "full" (
+    cleanupExpiredStagedUploadParts()
+    metadata.expires = timestamp + stagedUploadStartTtlMs
+    admission = reserveUploadPart(token, metadata)
+  )
   if admission == "full" (
     c.json(429, {ok: false, code: "upload_staging_full", error: "Too many incomplete uploads. Try again after the active uploads finish or expire."})
     return
@@ -338,7 +299,7 @@ def handleCreateProjectUploadPart(*serve.Context c) (
     discardSavedUploadPart(token)
     return
   )
-  c.json(201, {ok: true, token: token, chunkBytes: maxUploadChunkBytes, expiresInMs: stagedUploadPartTtlMs})
+  c.json(201, {ok: true, token: token, chunkBytes: maxUploadChunkBytes, expiresInMs: stagedUploadStartTtlMs})
 )
 
 def loadOwnedUploadPart(*serve.Context c, string token) object (
@@ -355,6 +316,27 @@ def loadOwnedUploadPart(*serve.Context c, string token) object (
     return {ok: false, error: "upload expired; start it again"}
   )
   return {ok: true, metadata: metadata}
+)
+
+def handleDiscardProjectUploadPart(*serve.Context c) (
+  string token = c.param("token")
+  if !validUploadPartToken(token) (
+    c.badRequest("invalid upload token")
+    return
+  )
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  if loaded.ok (
+    object metadata = loaded.data.assert(object)
+    if metadata.projectId.toStr() != c.param("id") or metadata.userId.toStr() != contextString(c, "userId") or metadata.kind == "asset" (
+      c.badRequest("upload token does not match this project")
+      return
+    )
+    removeStagedUploadPart(token, metadata)
+  )
+  c.json(200, {ok: true})
 )
 
 def handleUploadProjectPartChunk(*serve.Context c) (

@@ -622,6 +622,12 @@ def upload_flow(server, step, ids, steps):
     save_status, saved = upload("upload staged project and workspace", fields, {})
     reused_project, _ = upload("upload reused project token", {"projectToken": snapshot_token}, {})
     reused_workspace, _ = upload("upload reused workspace token", {"workspaceToken": token})
+    abandoned = staged_part(server, step, path, "sam", "project", plain, "stage abandoned project")
+    discard_path = path + "/upload-parts/%s/discard" % abandoned
+    foreign_discard, _ = step("stranger cannot discard project upload", "POST", discard_path, "alice", {})
+    discard_status, _ = step("discard abandoned project upload", "POST", discard_path, "sam_editor", {})
+    discard_retry, _ = step("retry project discard", "POST", discard_path, "sam_editor", {})
+    discarded_status, _ = upload("discarded project token refused", {"projectToken": abandoned}, {})
     steps.append({"step": "staged project checks", "status": 0, "body": {
         "workspace completion can be retried": replay_complete == 201,
         "chunk retry did not duplicate bytes": replay_status == 200 and replay.get("received") == len(plain),
@@ -631,6 +637,8 @@ def upload_flow(server, step, ids, steps):
         "bad workspace leaves the project archive available": sibling_status == 400 and save_status == 200,
         "staged save advances history": saved.get("project", {}).get("gitHead") == json.loads(metadata)["head"],
         "tokens are single use": reused_project == 400 and reused_workspace == 400,
+        "only the uploader can discard, including from an editor session": foreign_discard == 400 and discard_status == 200,
+        "discard is idempotent and releases the token": discard_retry == 200 and discarded_status == 400,
     }})
 
     first = History(raw_get(server, "/v1/projects/%s/workspace.mwp" % real_id(ids, "<history>"), "sam"))
