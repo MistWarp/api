@@ -572,14 +572,9 @@ def handleAdminStats(*serve.Context c) (
   object loadsByDay = {}
   object startsByDay = {}
   object crashesByDay = {}
-  object loadTimeTotalsByDay = {}
-  object loadSamplesByDay = {}
-  object averageLoadMsByDay = {}
   number totalLoads = 0
   number totalStarts = 0
   number totalCrashes = 0
-  number loadTimeTotal = 0
-  number loadTimeSamples = 0
   number desktopLoads = 0
   number touchLoads = 0
   number otherLoads = 0
@@ -601,21 +596,6 @@ def handleAdminStats(*serve.Context c) (
       ) else (
         otherLoads += 1
       )
-      if diagnostic.loadMs.toNum() > 0 (
-        number loadMs = diagnostic.loadMs.toNum()
-        loadTimeTotal += loadMs
-        loadTimeSamples += 1
-        number previousLoadTime = 0
-        number previousSamples = 0
-        if loadTimeTotalsByDay.contains(diagnosticDay) (
-          previousLoadTime = loadTimeTotalsByDay[diagnosticDay].toNum()
-        )
-        if loadSamplesByDay.contains(diagnosticDay) (
-          previousSamples = loadSamplesByDay[diagnosticDay].toNum()
-        )
-        loadTimeTotalsByDay[diagnosticDay] = previousLoadTime + loadMs
-        loadSamplesByDay[diagnosticDay] = previousSamples + 1
-      )
     ) else if kind == "start" (
       totalStarts += 1
       number previousStarts = 0
@@ -632,15 +612,7 @@ def handleAdminStats(*serve.Context c) (
       crashesByDay[diagnosticDay] = previousCrashes + 1
     )
   )
-  array loadDays = loadSamplesByDay.getKeys()
-  for i loadDays.len (
-    string loadDay = loadDays[i].toStr()
-    averageLoadMsByDay[loadDay] = loadTimeTotalsByDay[loadDay].toNum() / loadSamplesByDay[loadDay].toNum()
-  )
-  number averageLoadMs = 0
-  if loadTimeSamples > 0 (
-    averageLoadMs = loadTimeTotal / loadTimeSamples
-  )
+  object loadTimes = summarizeLoadTimes(diagnostics)
   number totalPlaytimeMs = 0
   array playtime = playtimeDocs.all()
   for i playtime.len (
@@ -683,8 +655,9 @@ def handleAdminStats(*serve.Context c) (
     totalLoads: totalLoads,
     totalStarts: totalStarts,
     totalCrashes: totalCrashes,
-    averageLoadMs: averageLoadMs,
-    loadTimeSamples: loadTimeSamples,
+    averageLoadMs: loadTimes.averageMs,
+    p95LoadMs: loadTimes.p95Ms,
+    loadTimeSamples: loadTimes.samples,
     loadsByDevice: {desktop: desktopLoads, touch: touchLoads, other: otherLoads},
     projectsByDay: projectsByDay,
     projectUpdatesByDay: projectUpdatesByDay,
@@ -693,8 +666,9 @@ def handleAdminStats(*serve.Context c) (
     loadsByDay: loadsByDay,
     startsByDay: startsByDay,
     crashesByDay: crashesByDay,
-    averageLoadMsByDay: averageLoadMsByDay,
-    loadSamplesByDay: loadSamplesByDay,
+    averageLoadMsByDay: loadTimes.averageMsByDay,
+    p95LoadMsByDay: loadTimes.p95MsByDay,
+    loadSamplesByDay: loadTimes.samplesByDay,
     eventsByDay: funnelEventsByDay(since)
   })
 )

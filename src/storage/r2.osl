@@ -1,6 +1,7 @@
 export {
   assetObjectKey,
   assetsBaseUrl,
+  assetsMirrorBaseUrl,
   contentTypeForExt,
   copyProjectWorkspaceToPath,
   copyStorageKeyToPath,
@@ -267,6 +268,10 @@ def assetsBaseUrl() string (
   return blobBase() ++ "/assets"
 )
 
+def assetsMirrorBaseUrl() string (
+  return assetsMirrorBaseFor(r2Local, r2PublicBase)
+)
+
 def contentTypeForExt(string ext) string (
   object types = {
     "json": "application/json",
@@ -341,7 +346,7 @@ def r2PutEncoded(string key, BlobBody body, string contentType, string contentEn
     return fs.writeFileBytes(path, body)
   )
   string uploadType = if contentType == "" then "application/octet-stream" else contentType
-  boolean stored = key != "" and r2Client.upload(key, body, {contentType: uploadType, contentEncoding: contentEncoding})
+  boolean stored = key != "" and r2Client.upload(key, body, {contentType: uploadType, contentEncoding: contentEncoding, cacheControl: cacheControlForObjectKey(key)})
   if stored (
     recordR2Stored({key: key, type: r2ObjectType(key), size: body.len})
   )
@@ -639,7 +644,7 @@ def handleGetAssetBlob(*serve.Context c) (
   string assetUrl = assetUrlForLocation(name, fs.exists(localBlobPath(key)), blobBase() ++ "/assets", remoteBase)
   if assetUrl != localUrl (
     c.setHeader("Location", assetUrl)
-    c.setHeader("Cache-Control", "no-cache")
+    c.setHeader("Cache-Control", remoteAssetRedirectCacheControl)
     c.status(307)
     return
   )
