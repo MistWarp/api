@@ -1,0 +1,47 @@
+export {
+  summarizeLoadTimes
+}
+
+def summarizeLoadTimes(array diagnostics) object (
+  number[] values = []
+  number total = 0
+  object valuesByDay = {}
+  object totalsByDay = {}
+  for i diagnostics.len (
+    object diagnostic = diagnostics[i].assert(object)
+    number loadMs = (diagnostic.loadMs ?? 0).toNum()
+    if diagnostic.type.toStr() == "load" and loadMs > 0 (
+      string day = ((diagnostic.created ?? 0).toNum() / 86400000).toInt().toStr()
+      values.append(loadMs)
+      total += loadMs
+      number[] dayValues = []
+      number dayTotal = 0
+      if valuesByDay.contains(day) (
+        dayValues = valuesByDay[day].assert(number[])
+        dayTotal = totalsByDay[day].toNum()
+      )
+      dayValues.append(loadMs)
+      valuesByDay[day] = dayValues
+      totalsByDay[day] = dayTotal + loadMs
+    )
+  )
+  object samplesByDay = {}
+  object averageMsByDay = {}
+  object p95MsByDay = {}
+  array days = valuesByDay.getKeys()
+  for i days.len (
+    string day = days[i].toStr()
+    number[] dayValues = valuesByDay[day].assert(number[])
+    samplesByDay[day] = dayValues.len
+    averageMsByDay[day] = totalsByDay[day].toNum() / dayValues.len
+    p95MsByDay[day] = percentileOf(dayValues, 0.95)
+  )
+  return {
+    samples: values.len,
+    averageMs: if values.len > 0 then total / values.len else 0,
+    p95Ms: percentileOf(values, 0.95),
+    samplesByDay: samplesByDay,
+    averageMsByDay: averageMsByDay,
+    p95MsByDay: p95MsByDay
+  }
+)

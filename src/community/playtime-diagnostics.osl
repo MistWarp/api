@@ -172,22 +172,11 @@ def handleGetDiagnostics(*serve.Context c) (
   )
   array items = diagnosticDocs.where("projectId", "==", c.param("id")).sort("created", "desc").limit(500).all()
   object counts = {load: 0, start: 0, crash: 0, exit: 0}
-  number totalLoadMs = 0
-  number loadSamples = 0
-  number[] loadValues = []
   for i items.len (
     object item = items[i].assert(object)
     string kind = item.type.toStr()
     counts[kind] = counts[kind].toNum() + 1
-    if item.loadMs.toNum() > 0 (
-      totalLoadMs += item.loadMs.toNum()
-      loadSamples += 1
-      loadValues.append(item.loadMs.toNum())
-    )
   )
-  number averageLoadMs = 0
-  if loadSamples > 0 (
-    averageLoadMs = totalLoadMs / loadSamples
-  )
-  c.json(200, {ok: true, counts: counts, averageLoadMs: averageLoadMs, p95LoadMs: percentileOf(loadValues, 0.95), loadSamples: loadSamples, recent: paginate(items, 0, 50)})
+  object loadTimes = summarizeLoadTimes(items)
+  c.json(200, {ok: true, counts: counts, averageLoadMs: loadTimes.averageMs, p95LoadMs: loadTimes.p95Ms, loadSamples: loadTimes.samples, recent: paginate(items, 0, 50)})
 )

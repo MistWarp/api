@@ -1,0 +1,34 @@
+import "std:testing"
+import "std:crypto"
+import "std:regex"
+import "std:fs"
+import "go:mistwarp.local/storagefs"
+import "../core/utils.osl"
+import "./load-times.osl"
+
+number dayOne = 20000 * 86400000
+number dayTwo = 20001 * 86400000
+
+array diagnostics = [
+  {type: "load", loadMs: 600000, created: dayOne + 10},
+  {type: "load", loadMs: 2000, created: dayOne + 20},
+  {type: "load", loadMs: 3000, created: dayOne + 30},
+  {type: "load", loadMs: 0, created: dayOne + 40},
+  {type: "start", loadMs: 0, created: dayOne + 50},
+  {type: "load", loadMs: 4000, created: dayTwo + 10},
+  {type: "crash", created: dayTwo + 20}
+]
+object summary = summarizeLoadTimes(diagnostics)
+
+testing.assert(summary.samples == 4, "only loads with a duration are timed samples")
+testing.assert(summary.averageMs == 152250, "the average still includes the slow load")
+testing.assert(summary.p95Ms == 600000, "with four samples the 95th percentile is the slowest")
+testing.assert(summary.samplesByDay["20000"] == 3, "samples are grouped by UTC day")
+testing.assert(summary.samplesByDay["20001"] == 1, "each day keeps its own samples")
+testing.assert(summary.p95MsByDay["20000"] == 600000, "a day's 95th percentile uses that day's samples")
+testing.assert(summary.p95MsByDay["20001"] == 4000, "a day with one sample reports that sample")
+testing.assert(summary.averageMsByDay["20001"] == 4000, "per-day averages are kept for older clients")
+
+object empty = summarizeLoadTimes([])
+testing.assert(empty.samples == 0 and empty.averageMs == 0 and empty.p95Ms == 0, "no samples gives zeros")
+testing.assert(empty.p95MsByDay.assert(object).getKeys().len == 0, "no samples gives no days")
