@@ -575,6 +575,9 @@ def handleAdminStats(*serve.Context c) (
   object loadTimeTotalsByDay = {}
   object loadSamplesByDay = {}
   object averageLoadMsByDay = {}
+  object loadValuesByDay = {}
+  object p95LoadMsByDay = {}
+  number[] loadValues = []
   number totalLoads = 0
   number totalStarts = 0
   number totalCrashes = 0
@@ -605,6 +608,13 @@ def handleAdminStats(*serve.Context c) (
         number loadMs = diagnostic.loadMs.toNum()
         loadTimeTotal += loadMs
         loadTimeSamples += 1
+        loadValues.append(loadMs)
+        number[] dayLoadValues = []
+        if loadValuesByDay.contains(diagnosticDay) (
+          dayLoadValues = loadValuesByDay[diagnosticDay].assert(number[])
+        )
+        dayLoadValues.append(loadMs)
+        loadValuesByDay[diagnosticDay] = dayLoadValues
         number previousLoadTime = 0
         number previousSamples = 0
         if loadTimeTotalsByDay.contains(diagnosticDay) (
@@ -636,6 +646,7 @@ def handleAdminStats(*serve.Context c) (
   for i loadDays.len (
     string loadDay = loadDays[i].toStr()
     averageLoadMsByDay[loadDay] = loadTimeTotalsByDay[loadDay].toNum() / loadSamplesByDay[loadDay].toNum()
+    p95LoadMsByDay[loadDay] = percentileOf(loadValuesByDay[loadDay].assert(number[]), 0.95)
   )
   number averageLoadMs = 0
   if loadTimeSamples > 0 (
@@ -684,6 +695,7 @@ def handleAdminStats(*serve.Context c) (
     totalStarts: totalStarts,
     totalCrashes: totalCrashes,
     averageLoadMs: averageLoadMs,
+    p95LoadMs: percentileOf(loadValues, 0.95),
     loadTimeSamples: loadTimeSamples,
     loadsByDevice: {desktop: desktopLoads, touch: touchLoads, other: otherLoads},
     projectsByDay: projectsByDay,
@@ -694,6 +706,7 @@ def handleAdminStats(*serve.Context c) (
     startsByDay: startsByDay,
     crashesByDay: crashesByDay,
     averageLoadMsByDay: averageLoadMsByDay,
+    p95LoadMsByDay: p95LoadMsByDay,
     loadSamplesByDay: loadSamplesByDay,
     eventsByDay: funnelEventsByDay(since)
   })
