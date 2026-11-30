@@ -39,6 +39,7 @@ def readUploadRequest(*serve.Context c) UploadRequest (
   request.syncHead = uploadFormValue(c, "syncHead")
   request.git = (c.formValue("git") ?? "")
   request.extensions = (c.formValue("extensions") ?? "")
+  request.projectToken = uploadFormValue(c, "projectToken")
   request.workspaceToken = (c.formValue("workspaceToken") ?? "")
   request.mergeTreeToken = (c.formValue("mergeTreeToken") ?? "")
   return request
@@ -51,12 +52,20 @@ def editorReplaceRefusal(*serve.Context c, UploadRequest request, object project
   return noRefusal()
 )
 
-def receiveProjectArchive(*serve.Context c, UploadArchive archive) Refusal (
+def receiveProjectArchive(*serve.Context c, object project, UploadRequest request, UploadArchive archive) Refusal (
   auto fileResult = c.formFile("project")
-  if fileResult.isErr() (
+  if !fileResult.isErr() (
+    archive.data = fileResult.unwrap().data
+    return noRefusal()
+  )
+  if request.projectToken == "" (
     return refuse(400, "missing project file")
   )
-  archive.data = fileResult.unwrap().data
+  object staged = consumeStagedUploadPart(request.projectToken, project.id.toStr(), "project", contextString(c, "userId"))
+  if !staged.ok (
+    return refuse(400, staged.error.toStr())
+  )
+  archive.data = staged.file.data.assertElse(byte[], [])
   return noRefusal()
 )
 

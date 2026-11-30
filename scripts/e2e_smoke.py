@@ -55,6 +55,7 @@ ROTUR_DELAY = 4
 EXPECTED_ERRORS = {"patch team unknown user", "patch transfer unknown", "patch team rotur unavailable", "patch transfer rotur unavailable", "upload unsaved first save of the day", "upload extension store failure", "upload extension store failure with history", "upload json store failure", "upload metadata save failure"}
 CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull reads stay inside the pull", "sync pull hides remix commits when seeInside is off", "sync merged pull reads stay inside the pull", "sync pull already merged completes even if base branch was renamed", "sync pull follows the remix", "sync prepared heads", "sync result", "sync pull diff uses the live base", "sync pull merge result", "sync remix is dirty", "sync refusals are enforced", "sync dirty refusals are enforced"}
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
+CHECK_STEPS.add("staged project checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -604,8 +605,31 @@ def upload_flow(server, step, ids, steps):
     token = staged_part(server, step, path, "sam", "workspace", archive, "stage workspace", chunks=2)
     upload("upload unfinished staged workspace", {"git": metadata, "workspaceToken": token})
     complete_part(step, path, "sam", token, "complete staged workspace")
-    upload("upload staged workspace", {"git": metadata, "workspaceToken": token})
-    upload("upload reused workspace token", {"workspaceToken": token})
+    replay_complete, _ = step("retry staged workspace completion", "POST",
+                              path + "/upload-parts/%s/complete" % token, "sam", {})
+    snapshot_token = staged_part(server, step, path, "sam", "project", plain, "stage project", chunks=2)
+    chunk_path = path + "/upload-parts/%s/chunk" % snapshot_token
+    replay_status, replay = step("retry stored project chunk", "POST", chunk_path, "sam",
+                                 form=({"index": "0"}, {"chunk": plain[:(len(plain) + 1) // 2]}))
+    changed_status, _ = step("retry project chunk with different bytes", "POST", chunk_path, "sam",
+                             form=({"index": "0"}, {"chunk": b"changed"}))
+    complete_part(step, path, "sam", snapshot_token, "complete staged project")
+    fields = {"git": metadata, "workspaceToken": token, "projectToken": snapshot_token}
+    foreign_status, _ = step("staged project token refused for another project", "POST",
+                             "/v1/projects/<no-json>/upload", "sam", form=({"projectToken": snapshot_token}, {}))
+    stale_status, _ = upload("staged project refuses stale save", dict(fields, expectedHead=ZERO_HEAD), {})
+    save_status, saved = upload("upload staged project and workspace", fields, {})
+    reused_project, _ = upload("upload reused project token", {"projectToken": snapshot_token}, {})
+    reused_workspace, _ = upload("upload reused workspace token", {"workspaceToken": token})
+    steps.append({"step": "staged project checks", "status": 0, "body": {
+        "workspace completion can be retried": replay_complete == 201,
+        "chunk retry did not duplicate bytes": replay_status == 200 and replay.get("received") == len(plain),
+        "changed bytes are rejected": changed_status == 400,
+        "token is bound to the project": foreign_status == 400,
+        "stale save leaves the upload available": stale_status == 409 and save_status == 200,
+        "staged save advances history": saved.get("project", {}).get("gitHead") == json.loads(metadata)["head"],
+        "tokens are single use": reused_project == 400 and reused_workspace == 400,
+    }})
 
     first = History(raw_get(server, "/v1/projects/%s/workspace.mwp" % real_id(ids, "<history>"), "sam"))
     oldest = first.head()
