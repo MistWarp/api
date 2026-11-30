@@ -618,6 +618,7 @@ def upload_flow(server, step, ids, steps):
     foreign_status, _ = step("staged project token refused for another project", "POST",
                              "/v1/projects/<no-json>/upload", "sam", form=({"projectToken": snapshot_token}, {}))
     stale_status, _ = upload("staged project refuses stale save", dict(fields, expectedHead=ZERO_HEAD), {})
+    sibling_status, _ = upload("staged project can retry after a bad workspace token", dict(fields, workspaceToken="missing"), {})
     save_status, saved = upload("upload staged project and workspace", fields, {})
     reused_project, _ = upload("upload reused project token", {"projectToken": snapshot_token}, {})
     reused_workspace, _ = upload("upload reused workspace token", {"workspaceToken": token})
@@ -627,6 +628,7 @@ def upload_flow(server, step, ids, steps):
         "changed bytes are rejected": changed_status == 400,
         "token is bound to the project": foreign_status == 400,
         "stale save leaves the upload available": stale_status == 409 and save_status == 200,
+        "bad workspace leaves the project archive available": sibling_status == 400 and save_status == 200,
         "staged save advances history": saved.get("project", {}).get("gitHead") == json.loads(metadata)["head"],
         "tokens are single use": reused_project == 400 and reused_workspace == 400,
     }})

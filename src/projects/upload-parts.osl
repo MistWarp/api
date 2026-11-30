@@ -3,6 +3,10 @@ export {
 }
 
 number stagedUploadPartTtlMs = 900000
+number maxStagedUploadBytesPerUser = 4294967296
+number maxStagedUploadBytes = 17179869184
+number maxStagedUploadsPerUser = 32
+number maxStagedUploads = 512
 
 def stagedUploadPartMetaPath(string token) string (
   return tmpDir ++ "upload-part-" ++ token ++ ".json"
@@ -32,7 +36,7 @@ def removeStagedUploadPart(string token, object metadata) (
   void fs.remove(stagedUploadPartMetaPath(token))
 )
 
-def consumeStagedUploadPart(string token, string projectId, string kind, string userId) object (
+def readStagedUploadPart(string token, string projectId, string kind, string userId) object (
   if !validUploadPartToken(token) (
     return {ok: false, error: "invalid staged upload token"}
   )
@@ -59,19 +63,68 @@ def consumeStagedUploadPart(string token, string projectId, string kind, string 
     removeStagedUploadPart(token, metadata)
     return {ok: false, error: "staged upload is incomplete"}
   )
-  removeStagedUploadPart(token, metadata)
   return {ok: true, file: {data: data, size: data.len}}
+)
+
+def discardSavedUploadPart(string token) (
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  if loaded.ok (
+    removeStagedUploadPart(token, loaded.data.assert(object))
+  )
+)
+
+def uploadPartMetadataFile(string filename) boolean (
+  return filename.startsWith("upload-part-") and filename.endsWith(".json")
 )
 
 def cleanupExpiredStagedUploadParts() (
   array files = fs.readDir(tmpDir).unwrapOr([])
   for i files.len (
     string filename = files[i].toStr()
-    if filename.startsWith("upload-part-") and filename.endsWith(".json") (
+    if uploadPartMetadataFile(filename) (
       string token = filename.replace("upload-part-", "").replace(".json", "")
       cleanupExpiredUploadPart(token)
     )
   )
+)
+
+def reserveUploadPart(string token, object metadata) string (
+  sync.lock("upload-part-admission")
+  defer sync.unlock("upload-part-admission")
+  string userId = metadata.userId.toStr()
+  number reservedBytes = metadata.size.toNum() * 2
+  number userBytes = reservedBytes
+  number parts = 1
+  number userParts = 1
+  array files = fs.readDir(tmpDir).unwrapOr([])
+  for file in files (
+    string filename = file.toStr()
+    if uploadPartMetadataFile(filename) (
+      auto loaded = readFile(tmpDir ++ filename)
+      if loaded.ok (
+        object existing = loaded.data.assert(object)
+        if existing.kind != "asset" or existing.complete != true (
+          number bytes = existing.size.toNum() * 2
+          reservedBytes += bytes
+          parts += 1
+          if existing.userId.toStr() == userId (
+            userBytes += bytes
+            userParts += 1
+          )
+        )
+      )
+    )
+  )
+  if reservedBytes > maxStagedUploadBytes or userBytes > maxStagedUploadBytesPerUser or parts > maxStagedUploads or userParts > maxStagedUploadsPerUser (
+    return "full"
+  )
+  if !writeFile(stagedUploadPartMetaPath(token), metadata) (
+    return "failed"
+  )
+  return ""
 )
 
 def cleanupExpiredUploadPart(string token) (
@@ -259,9 +312,6 @@ def handleCreateProjectUploadPart(*serve.Context c) (
       return
     )
   )
-  if kind == "asset" and !holdUploadAhead(c, project, name, size) (
-    return
-  )
   string token = randomString(32)
   object metadata = {
     projectId: project.id,
@@ -275,11 +325,17 @@ def handleCreateProjectUploadPart(*serve.Context c) (
     complete: false,
     expires: timestamp + stagedUploadPartTtlMs
   }
-  if !writeFile(stagedUploadPartMetaPath(token), metadata) (
-    if kind == "asset" (
-      releaseUploadAhead(c, project, [name])
-    )
+  string admission = reserveUploadPart(token, metadata)
+  if admission == "full" (
+    c.json(429, {ok: false, code: "upload_staging_full", error: "Too many incomplete uploads. Try again after the active uploads finish or expire."})
+    return
+  )
+  if admission != "" (
     c.internalError("could not start upload")
+    return
+  )
+  if kind == "asset" and !holdUploadAhead(c, project, name, size) (
+    discardSavedUploadPart(token)
     return
   )
   c.json(201, {ok: true, token: token, chunkBytes: maxUploadChunkBytes, expiresInMs: stagedUploadPartTtlMs})
@@ -381,6 +437,11 @@ def handleCompleteProjectUploadPart(*serve.Context c) (
   )
   object metadata = loaded.metadata.assert(object)
   if metadata.complete == true (
+    metadata.expires = timestamp + stagedUploadPartTtlMs
+    if !writeFile(stagedUploadPartMetaPath(token), metadata) (
+      c.internalError("could not renew upload")
+      return
+    )
     replyCompletedUploadPart(c, token, metadata)
     return
   )
