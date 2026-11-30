@@ -6,6 +6,7 @@ class UploadArchive (
   string zipPath = ""
   string extractDir = ""
   number expandedLimit = 0
+  array stagedTokens = []
 
   def discard() (
     void fs.remove(self.zipPath)
@@ -39,6 +40,7 @@ def readUploadRequest(*serve.Context c) UploadRequest (
   request.syncHead = uploadFormValue(c, "syncHead")
   request.git = (c.formValue("git") ?? "")
   request.extensions = (c.formValue("extensions") ?? "")
+  request.projectToken = uploadFormValue(c, "projectToken")
   request.workspaceToken = (c.formValue("workspaceToken") ?? "")
   request.mergeTreeToken = (c.formValue("mergeTreeToken") ?? "")
   return request
@@ -51,16 +53,25 @@ def editorReplaceRefusal(*serve.Context c, UploadRequest request, object project
   return noRefusal()
 )
 
-def receiveProjectArchive(*serve.Context c, UploadArchive archive) Refusal (
+def receiveProjectArchive(*serve.Context c, object project, UploadRequest request, UploadArchive archive) Refusal (
   auto fileResult = c.formFile("project")
-  if fileResult.isErr() (
+  if !fileResult.isErr() (
+    archive.data = fileResult.unwrap().data
+    return noRefusal()
+  )
+  if request.projectToken == "" (
     return refuse(400, "missing project file")
   )
-  archive.data = fileResult.unwrap().data
+  object staged = readStagedUploadPart(request.projectToken, project.id.toStr(), "project", contextString(c, "userId"))
+  if !staged.ok (
+    return refuse(400, staged.error.toStr())
+  )
+  archive.data = staged.file.data.assertElse(byte[], [])
+  archive.stagedTokens.append(request.projectToken)
   return noRefusal()
 )
 
-def receiveHistoryParts(*serve.Context c, object project, UploadRequest request, UploadHistory history) Refusal (
+def receiveHistoryParts(*serve.Context c, object project, UploadRequest request, UploadHistory history, UploadArchive archive) Refusal (
   auto workspaceResult = c.formFile("workspace")
   auto mergeTreeResult = c.formFile("mergeTree")
   history.hasWorkspace = !workspaceResult.isErr()
@@ -70,7 +81,7 @@ def receiveHistoryParts(*serve.Context c, object project, UploadRequest request,
     history.workspace = workspaceFile.data
     history.workspaceSize = workspaceFile.size.toNum()
   ) else if request.workspaceToken != "" (
-    object stagedWorkspace = consumeStagedUploadPart(request.workspaceToken, project.id.toStr(), "workspace", contextString(c, "userId"))
+    object stagedWorkspace = readStagedUploadPart(request.workspaceToken, project.id.toStr(), "workspace", contextString(c, "userId"))
     if !stagedWorkspace.ok (
       return refuse(400, stagedWorkspace.error.toStr())
     )
@@ -78,16 +89,18 @@ def receiveHistoryParts(*serve.Context c, object project, UploadRequest request,
     history.workspace = workspaceFile.data.assertElse(byte[], [])
     history.workspaceSize = workspaceFile.size.toNum()
     history.hasWorkspace = true
+    archive.stagedTokens.append(request.workspaceToken)
   )
   if history.hasMergeTree (
     history.mergeTree = mergeTreeResult.unwrap().data
   ) else if request.mergeTreeToken != "" (
-    object stagedMergeTree = consumeStagedUploadPart(request.mergeTreeToken, project.id.toStr(), "mergeTree", contextString(c, "userId"))
+    object stagedMergeTree = readStagedUploadPart(request.mergeTreeToken, project.id.toStr(), "mergeTree", contextString(c, "userId"))
     if !stagedMergeTree.ok (
       return refuse(400, stagedMergeTree.error.toStr())
     )
     history.mergeTree = stagedMergeTree.file.assert(object).data.assertElse(byte[], [])
     history.hasMergeTree = true
+    archive.stagedTokens.append(request.mergeTreeToken)
   )
   return noRefusal()
 )

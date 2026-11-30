@@ -80,10 +80,10 @@ def handleUploadProjectLocked(*serve.Context c) (
   if refused(c, restoreCommitRefusal(request)) return
 
   UploadArchive archive = UploadArchive()
-  if refused(c, receiveProjectArchive(c, archive)) return
+  if refused(c, receiveProjectArchive(c, project, request, archive)) return
   object benefits = mistwarpBenefitsForUserId(contextString(c, "userId"))
   string uploader = normalizeUsername(contextString(c, "username"))
-  if refused(c, receiveHistoryParts(c, project, request, history)) return
+  if refused(c, receiveHistoryParts(c, project, request, history, archive)) return
   number storageAllowanceBytes = if contextBool(c, "isAdmin") then -1 else projectStorageAllowance(project)
   if refused(c, unpackProjectArchive(project, benefits, archive)) return
 
@@ -116,6 +116,9 @@ def handleUploadProjectLocked(*serve.Context c) (
   if !saveProject(project) (
     abandonUnsavedUpload(c, project, rollback, archive)
     return
+  )
+  for token in archive.stagedTokens (
+    discardSavedUploadPart(token.toStr())
   )
   saveUploadThumbnail(c, project.id.toStr())
   recordCreatingDay(contextString(c, "username"))

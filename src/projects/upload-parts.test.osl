@@ -8,6 +8,7 @@ import "go:mistwarp.local/storagefs"
 import "./upload-parts.osl"
 
 number maxWorkspaceBytes = 1048576
+number maxProjectUploadRequestBytes = 2097152
 number maxWorkspaceFiles = 10
 number maxProjectJsonBytes = 1048576
 number maxUploadChunkBytes = 1048576
@@ -88,14 +89,26 @@ removeUploadPartChunks("tok", 3)
 testing.assert(!fs.exists(uploadPartChunkPath("tok", 0)) and !fs.exists(uploadPartChunkPath("tok", 2)), "every chunk is removed")
 
 void writeFile(stagedUploadPartMetaPath("open"), {projectId: "p1", kind: "workspace", userId: "u1", size: 4, chunks: 1, complete: false, expires: timestamp + 60000})
-testing.assert(consumeStagedUploadPart("open", "p1", "workspace", "u1").error == "staged upload is incomplete", "an unfinished upload is refused")
+testing.assert(readStagedUploadPart("open", "p1", "workspace", "u1").error == "staged upload is incomplete", "an unfinished upload is refused")
 testing.assert(fs.exists(stagedUploadPartMetaPath("open")), "refusing an unfinished upload keeps it so it can still complete")
 void fs.writeFile(stagedUploadPartDataPath("open"), "data")
 object finished = readFile(stagedUploadPartMetaPath("open")).data.assert(object)
 finished.complete = true
 void writeFile(stagedUploadPartMetaPath("open"), finished)
-object consumed = consumeStagedUploadPart("open", "p1", "workspace", "u1")
-testing.assert(consumed.ok == true and consumed.file.size == 4, "a completed upload is consumed")
-testing.assert(consumeStagedUploadPart("open", "p1", "workspace", "u1").ok == false, "a consumed upload cannot be used again")
+object staged = readStagedUploadPart("open", "p1", "workspace", "u1")
+testing.assert(staged.ok == true and staged.file.size == 4, "a completed upload can be read")
+testing.assert(readStagedUploadPart("open", "p1", "workspace", "u1").ok == true, "reading an upload preserves it for another attempt")
+discardSavedUploadPart("open")
+testing.assert(readStagedUploadPart("open", "p1", "workspace", "u1").ok == false, "a saved upload cannot be reused")
+
+number projectSize = maxStagedUploadBytesPerUser / 4
+for i 8 (
+  string member = "u" ++ ((i - 1) / 2).toInt().toStr()
+  testing.assert(reserveUploadPart("budget" ++ i.toStr(), {userId: member, size: projectSize, kind: "project"}) == "", "part reserves space for both temporary copies")
+)
+testing.assert(reserveUploadPart("more", {userId: "u5", size: 1, kind: "project"}) == "full", "service-wide staging is bounded")
+discardSavedUploadPart("budget8")
+testing.assert(reserveUploadPart("more", {userId: "u0", size: 1, kind: "project"}) == "full", "a single uploader cannot take all staging space")
+testing.assert(reserveUploadPart("more", {userId: "u5", size: 1, kind: "project"}) == "", "discarding a staged upload releases its reservation")
 
 void fs.remove(tmpDir)
