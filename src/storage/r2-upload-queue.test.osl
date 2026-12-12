@@ -2,6 +2,7 @@ import "std:testing"
 import "std:fs"
 import "std:json"
 import "std:sync"
+import "std:cache"
 import "go:mistwarp.local/storagefs"
 import "./storage-addressing.osl"
 
@@ -88,6 +89,7 @@ object active = {id: "active", created: old, edited: now, jsonKey: keys[1], work
 writeFile(projectsDir ++ "active.json", active)
 flushR2UploadQueue()
 testing.assert(puts.len == 0 and loadR2UploadQueue().len == 3, "new projects upload nothing on the five-minute flush")
+testing.assert(pendingR2UploadKeys().len == 3, "staged blobs count as waiting for R2")
 
 array queuedItems = loadR2UploadQueue()
 for i queuedItems.len (
@@ -122,6 +124,8 @@ for i keys.len (
 failUpload = false
 flushR2UploadQueue()
 testing.assert(puts.len == 6 and loadR2UploadQueue().len == 0, "inactive blobs upload successfully on retry")
+pendingR2UploadKeysCache.delete("keys")
+testing.assert(pendingR2UploadKeys().len == 0, "uploaded blobs no longer count as waiting")
 testing.assert(puts[4].assert(object).contentEncoding == "gzip" and puts[4].assert(object).body == "payload", "upload preserves bytes and encoding")
 for i keys.len (
   testing.assert(!fs.exists(localBlobPath(keys[i].toStr())), "successful uploads remove local copies")
