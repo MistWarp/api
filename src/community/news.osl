@@ -6,6 +6,8 @@ export {
   renameUserInNews
 }
 
+string newsLock = "news"
+
 def loadNews() array (
   auto res = readFile(newsFile)
   if !res.ok (
@@ -20,6 +22,12 @@ def saveNews(array items) boolean (
 )
 
 def purgeUserFromNews(string username) boolean (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  return purgeUserFromNewsLocked(username)
+)
+
+def purgeUserFromNewsLocked(string username) boolean (
   string key = normalizeUsername(username)
   array items = loadNews()
   for i items.len (
@@ -54,6 +62,12 @@ def purgeUserFromNews(string username) boolean (
 )
 
 def renameUserInNews(string oldKey, string newName) boolean (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  return renameUserInNewsLocked(oldKey, newName)
+)
+
+def renameUserInNewsLocked(string oldKey, string newName) boolean (
   string newKey = normalizeUsername(newName)
   array items = loadNews()
   for i items.len (
@@ -218,6 +232,12 @@ def handleGetNewsItem(*serve.Context c) (
 )
 
 def handleCreateNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleCreateNewsLocked(c)
+)
+
+def handleCreateNewsLocked(*serve.Context c) (
   object body = requestJSON(c)
   string title = body.title.toStr().strip()
   string content = body.body.toStr().strip()
@@ -299,6 +319,12 @@ def handleCreateNews(*serve.Context c) (
 )
 
 def handleUpdateNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleUpdateNewsLocked(c)
+)
+
+def handleUpdateNewsLocked(*serve.Context c) (
   string id = c.param("id")
   object body = requestJSON(c)
   string title = body.title.toStr().strip()
@@ -391,6 +417,12 @@ def handleUpdateNews(*serve.Context c) (
 )
 
 def handleViewNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleViewNewsLocked(c)
+)
+
+def handleViewNewsLocked(*serve.Context c) (
   string id = c.param("id")
   array items = loadNews()
   for i items.len (
@@ -417,6 +449,12 @@ def handleViewNews(*serve.Context c) (
 )
 
 def migratePolicyNewsPosts() boolean (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  return migratePolicyNewsPostsLocked()
+)
+
+def migratePolicyNewsPostsLocked() boolean (
   string migrationId = "migration:news-policy-posts-v2"
   if (diagnosticDocs.findById(migrationId) ?? {}).len > 0 (
     return true
@@ -443,6 +481,12 @@ def migratePolicyNewsPosts() boolean (
 )
 
 def handleDeleteNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleDeleteNewsLocked(c)
+)
+
+def handleDeleteNewsLocked(*serve.Context c) (
   string id = c.param("id")
   array items = loadNews()
   array next = []
@@ -457,9 +501,8 @@ def handleDeleteNews(*serve.Context c) (
 )
 
 def handleReactNews(*serve.Context c) (
-  string lockName = "news-reactions"
-  sync.lock(lockName)
-  defer sync.unlock(lockName)
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
   handleReactNewsLocked(c)
 )
 
@@ -505,6 +548,12 @@ def handleReactNewsLocked(*serve.Context c) (
 )
 
 def handleVoteNewsPoll(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleVoteNewsPollLocked(c)
+)
+
+def handleVoteNewsPollLocked(*serve.Context c) (
   string id = c.param("id")
   string optionId = requestJSON(c).option.toStr()
   string username = contextString(c, "username")
