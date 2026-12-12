@@ -1,0 +1,41 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "./playtime-totals.osl"
+
+string path = "/tmp/mistwarp-playtime-totals-" ++ timestamp.toStr() ++ ".db"
+*db.DB playtimeDb = db.open(path)
+*db.Collection playtimeDocs = playtimeDb.collection("project_playtime")
+
+void playtimeDocs.insertOne({_id: "p1:ada", projectId: "p1", username: "ada", duration: 1500})
+void playtimeDocs.insertOne({_id: "p1:bea", projectId: "p1", username: "bea", duration: 250})
+void playtimeDocs.insertOne({_id: "p2:ada", projectId: "p2", username: "ada", duration: 40})
+void playtimeDocs.insertOne({_id: "p10:ada", projectId: "p10", username: "ada", duration: 7})
+
+testing.assert(sumProjectPlaytime(playtimeDb, "p1") == 1750, "a project's total adds every player's time")
+
+testing.assert(ensurePlaytimeProjectIndex(playtimeDb), "the project index can be created")
+testing.assert(ensurePlaytimeProjectIndex(playtimeDb), "and creating it again is harmless")
+
+array tables = ["p1", "p2", "p10", "missing"]
+for i tables.len (
+  string projectId = tables[i].toStr()
+  number expected = 0
+  array records = playtimeDocs.where("projectId", "==", projectId).all()
+  for j records.len (
+    expected += records[j].assert(object).duration.toNum()
+  )
+  testing.assert(sumProjectPlaytime(playtimeDb, projectId) == expected, "the indexed total matches the collection for " ++ projectId)
+)
+
+array plan = playtimeDb.queryMap("EXPLAIN QUERY PLAN SELECT COALESCE(SUM(json_extract(_data, '$.duration')), 0) AS total FROM coll_project_playtime WHERE json_extract(_data, '$.projectId') = ?", "p1")
+boolean usesIndex = false
+for i plan.len (
+  if plan[i].assert(object).detail.toStr().contains("coll_project_playtime_project") (
+    usesIndex = true
+  )
+)
+testing.assert(usesIndex, "the total is read through the project index, not a full scan")
+
+playtimeDb.close()
+void fs.remove(path)
