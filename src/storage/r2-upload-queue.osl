@@ -1,9 +1,28 @@
 export {
   flushR2UploadQueue,
   loadR2UploadQueue,
+  pendingR2UploadKeys,
   projectStorageActivityAt,
   stageR2Blob
 }
+
+*cache.Cache pendingR2UploadKeysCache = cache.new({capacity: 1, ttl: 30000})
+
+def pendingR2UploadKeys() string[boolean] (
+  if pendingR2UploadKeysCache.has("keys") (
+    return pendingR2UploadKeysCache.get("keys").assert(string[boolean])
+  )
+  string[boolean] keys = {}
+  array items = loadR2UploadQueue()
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if (item.uploaded ?? false) != true (
+      keys[(item.key ?? "").toStr()] = true
+    )
+  )
+  pendingR2UploadKeysCache.set("keys", keys)
+  return keys
+)
 
 def projectStorageActivityAt(object project) number (
   number edited = (project.edited ?? 0).toNum()
@@ -91,6 +110,7 @@ def queueR2UploadLocked(string key, string contentType, string contentEncoding) 
   if !found (
     items.append(item)
   )
+  pendingR2UploadKeysCache.delete("keys")
   return writeFile(r2UploadQueueFile, {items: items})
 )
 

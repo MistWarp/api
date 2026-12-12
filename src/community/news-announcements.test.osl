@@ -1,0 +1,61 @@
+import "std:testing"
+import "std:fs"
+import "std:sync"
+import "std:thread"
+
+string usersDir = "/tmp/mistwarp-news-announce-" ++ timestamp.toStr() ++ "/"
+array sent = []
+boolean holdDelivery = false
+
+def addNotification(string target, string actor, string notifType, object extra) (
+  if target == "broken" (
+    throw "IOError: broken safety file"
+  )
+  if holdDelivery (
+    sync.lock("news-announce-test-gate")
+    sync.unlock("news-announce-test-gate")
+  )
+  sync.lock("news-announce-test-sent")
+  sent.append({target: target, actor: actor, type: notifType, newsId: extra.newsId, title: extra.title})
+  sync.unlock("news-announce-test-sent")
+)
+
+def sentCount() number (
+  sync.lock("news-announce-test-sent")
+  number count = sent.len
+  sync.unlock("news-announce-test-sent")
+  return count
+)
+
+import "./news-announcements.osl"
+
+string[] targets = newsAnnouncementTargets(["ada.json", "notes.txt", "bea.json", "cal.json.tmp.abc"])
+testing.assert(targets.len == 2, "only profile files are announced to")
+testing.assert(targets[1] == "ada" and targets[2] == "bea", "the .json suffix is dropped")
+
+void fs.mkdir(usersDir, {recursive: true})
+void fs.writeFile(usersDir ++ "ada.json", "{}")
+void fs.writeFile(usersDir ++ "bea.json", "{}")
+void fs.writeFile(usersDir ++ "mist.json", "{}")
+
+void fs.writeFile(usersDir ++ "broken.json", "{}")
+number announced = announceNews("mist", "nw1", "Hello")
+testing.assert(announced == 4, "every account is a target")
+testing.assert(sent.len == 3, "one account that fails does not stop the others")
+testing.assert(sent[1].type == "news" and sent[1].actor == "mist" and sent[1].newsId == "nw1" and sent[1].title == "Hello", "the notification names the post")
+
+sent = []
+holdDelivery = true
+sync.lock("news-announce-test-gate")
+startNewsAnnouncement("mist", "nw2", "Later")
+testing.assert(sentCount() == 0, "posting returns before any notification is delivered")
+sync.unlock("news-announce-test-gate")
+for i 100 (
+  if sentCount() == 3 (
+    break
+  )
+  wait 0.05
+)
+testing.assert(sentCount() == 3, "the notifications still go out in the background")
+
+void fs.remove(usersDir)
