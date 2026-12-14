@@ -1,6 +1,7 @@
 export {
   discoverUserIdentity,
   discoverUserIdentityOutcome,
+  forgetUserIdMapping,
   identityMatches,
   loadUserIds,
   purgeUser,
@@ -12,7 +13,8 @@ export {
   saveUserIds,
   userIdForUsername,
   userIdsCache,
-  usernameForId
+  usernameForId,
+  usernameOwnedByOtherUser
 }
 
 *cache.Cache userIdsCache = cache.new({capacity: 10000, ttl: 300000})
@@ -488,8 +490,19 @@ def ensureUserIdentity(string userId, string username) (
   if userId == "" or username == "" (
     return
   )
+  string targetKey = normalizeUsername(username)
   object data = loadUserIds()
   object users = data.users
+  boolean staleRemoved = false
+  array existingIds = users.getKeys()
+  for i existingIds.len (
+    string otherId = existingIds[i].toStr()
+    if otherId != userId and normalizeUsername(users[otherId].toStr()) == targetKey (
+      users.delete(otherId)
+      userIdsCache.set(otherId, "")
+      staleRemoved = true
+    )
+  )
   string current = ""
   if users.contains(userId) (
     current = users[userId].toStr()
@@ -499,12 +512,52 @@ def ensureUserIdentity(string userId, string username) (
   ) else (
     backfillOwnerIdForUserProjects(userId, username)
   )
-  if current != username (
+  if current != username or staleRemoved (
     users[userId] = username
     saveUserIds(data)
     userIdsCache.set(userId, username)
   )
-  userIdsCache.set("username:" ++ normalizeUsername(username), userId)
+  userIdsCache.set("username:" ++ targetKey, userId)
+)
+
+def usernameOwnedByOtherUser(string userId, string username) boolean (
+  string key = normalizeUsername(username)
+  if userId == "" or key == "" (
+    return false
+  )
+  if isSafePathPart(key) (
+    auto profileRes = readFile(usersDir ++ key ++ ".json")
+    if profileRes.ok (
+      object profile = profileRes.data.assert(object)
+      string profileUserId = (profile.userId ?? "").toStr()
+      if profileUserId != "" and profileUserId != userId (
+        return true
+      )
+    )
+  )
+  object idUsers = loadUserIds().users.assertElse(object, {})
+  array ids = idUsers.getKeys()
+  for i ids.len (
+    string otherId = ids[i].toStr()
+    if otherId != userId and normalizeUsername(idUsers[otherId].toStr()) == key (
+      return true
+    )
+  )
+  return false
+)
+
+def forgetUserIdMapping(string userId) (
+  if userId == "" (
+    return
+  )
+  object idData = loadUserIds()
+  object idUsers = idData.users
+  if idUsers.contains(userId) (
+    idUsers.delete(userId)
+    saveUserIds(idData)
+  )
+  userIdsCache.set(userId, "")
+  identityRefreshCache.set(userId, "")
 )
 
 number roturRequestTimeoutSeconds = 10
@@ -811,7 +864,13 @@ def purgeUserSessions(string userId) (
 
 def purgeUser(string userId, string username) (
   string key = normalizeUsername(username)
-  if !isSafePathPart(key) (
+  if !isSafePathPart(key) or usernameOwnedByOtherUser(userId, username) (
+    if userId != "" (
+      purgeGameDataForUser(userId)
+      purgeBackpackForUser(userId)
+      purgeUserSessions(userId)
+      forgetUserIdMapping(userId)
+    )
     return
   )
   purgeUserFromProfiles(key)
@@ -876,6 +935,9 @@ def reconcileDeletedUsers() (
         auto res = readFile(directory ++ name)
         if res.ok (
           object project = res.data.assert(object)
+          if (project.ownerType ?? "").toStr() == "org" (
+            continue
+          )
           string uid = (project.ownerId ?? "").toStr()
           string uname = project.owner.toStr()
           if uid != "" (
@@ -921,7 +983,10 @@ def reconcileDeletedUsers() (
     if uname == "" and fallbackUsernames.contains(uid) (
       uname = fallbackUsernames[uid].toStr()
     )
-    log "Erasing deleted rotur account " ++ uid
+    if uname != "" and usernameOwnedByOtherUser(uid, uname) (
+      uname = ""
+    )
+    log "Erasing deleted rotur account " ++ uid ++ " (" ++ uname ++ ")"
     eraseUser(uid, uname)
   )
 )

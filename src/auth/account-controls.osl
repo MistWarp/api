@@ -202,8 +202,9 @@ def eraseUser(string userId, string username) (
       void likeMilestoneDocs.deleteOne({_id: milestoneId})
     )
   )
-  if username == "" (
+  if username == "" or usernameOwnedByOtherUser(userId, username) (
     purgeUserSessions(userId)
+    forgetUserIdMapping(userId)
     void ledgerFreeAll(userId)
     return
   )
@@ -213,10 +214,13 @@ def eraseUser(string userId, string username) (
   for i ownedProjects.len (
     object projectEntry = ownedProjects[i].assert(object)
     string projectId = projectEntry.id.toStr()
-    ownedProjectIds.append(projectId)
     auto loaded = loadProject(projectId)
     if loaded.ok (
-      projectsToPurge.append(loaded.project.assert(object))
+      object project = loaded.project.assert(object)
+      if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, username) (
+        ownedProjectIds.append(projectId)
+        projectsToPurge.append(project)
+      )
     )
   )
   purgeProjects(projectsToPurge)
@@ -239,7 +243,6 @@ def eraseUser(string userId, string username) (
   purgeUserFromSpaces(username, userId)
   removeProjectsFromSpaces(ownedProjectIds)
   purgeUserCommunityRecords(username, userId)
-  purgeUserFromNews(username)
   anonymiseReportsBy(username, userId)
   purgeUser(userId, username)
   removeUserFromSafetyLists(username)
