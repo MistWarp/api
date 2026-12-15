@@ -56,6 +56,7 @@ EXPECTED_ERRORS = {"patch team unknown user", "patch transfer unknown", "patch t
 CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull reads stay inside the pull", "sync pull hides remix commits when seeInside is off", "sync merged pull reads stay inside the pull", "sync pull already merged completes even if base branch was renamed", "sync pull follows the remix", "sync prepared heads", "sync result", "sync pull diff uses the live base", "sync pull merge result", "sync remix is dirty", "sync refusals are enforced", "sync dirty refusals are enforced"}
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
+CHECK_STEPS.add("editor history checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -499,6 +500,71 @@ def staged_part(server, step, path, who, kind, data, name, chunks=1):
 
 def complete_part(step, path, who, token, name):
     step(name, "POST", path + "/upload-parts/%s/complete" % token, who, {})
+
+
+def editor_history_checks(server):
+    project_id = server.call("POST", "/v1/projects", "sam", {"title": "Editor history"})[1]["id"]
+    path = "/v1/projects/" + project_id
+    sb3 = default_sb3()
+    server.upload(project_id, "sam", sb3)
+
+    def project():
+        return server.call("GET", path + "/editor", "sam")[1]["project"]
+
+    def workspace():
+        return History(raw_get(server, path + "/workspace.mwp", "sam"))
+
+    def save(opened, name, worktree=False, rewind=False):
+        history = workspace()
+        base = history.head()
+        history.branch = name
+        tip = history.refs.get(name, base)
+        history.refs[name] = base
+        oid = tip
+        if rewind:
+            oid = initial["gitHead"]
+        elif not worktree:
+            tree = history.tree_with(history.tree_of(tip), "level.txt", (name + " work").encode())
+            oid = history.commit(tree, [tip], "Edit " + name)
+        metadata = history.metadata(oid, True)
+        metadata["worktree"] = worktree
+        data = history.archive(oid, True, {"worktree": worktree}, {"level.txt": b"edits"} if worktree else {})
+        form = {"git": json.dumps(metadata), "expectedHead": opened["gitHead"],
+                "expectedEdited": str(opened["edited"]), "expectedRevision": opened.get("saveRevision", "")}
+        return server.form(path + "/upload", "sam", form, {"workspace": data, "project": sb3})[:2]
+
+    initial = project()
+    server.call("PUT", path, "sam", {"title": "A new title"})
+    stable = project()
+    code, reply = save(initial, "main", worktree=True)
+    edits = project()
+    stale_status, stale = save(initial, "main", worktree=True)
+    stale_boot_code, stale_boot = server.form(path + "/history/bootstrap", "sam", {
+        "expectedRevision": initial.get("saveRevision", "")
+    }, {})[:2]
+    boot_code, boot = server.form(path + "/history/bootstrap", "sam", {
+        "expectedRevision": edits.get("saveRevision", "")
+    }, {})[:2]
+    draft_code, draft = save(edits, "draft")
+    draft_head = project()
+    main_code, main = save(draft_head, "main")
+    main_head = project()
+    empty_code, empty = save(main_head, "draft")
+    switch_code, switched = save(main_head, "draft", worktree=True)
+    after_switch = project()
+    rewind_status, rewind = save(after_switch, "main", rewind=True)
+    final = workspace()
+    return {
+        "metadata permits saving": bool(initial.get("saveRevision")) and initial.get("saveRevision") == stable.get("saveRevision") and code == 200,
+        "worktree changes the revision only": initial["gitHead"] == edits["gitHead"] and initial.get("saveRevision") != edits.get("saveRevision") and reply.get("project", {}).get("saveRevision") == edits.get("saveRevision"),
+        "stale same-head save refused": stale_status == 409 and stale.get("code") == "head_changed",
+        "stale bootstrap refused": stale_boot_code == 409 and stale_boot.get("code") == "head_changed",
+        "existing bootstrap reused": boot_code == 200 and boot.get("saveRevision") == edits.get("saveRevision") and boot.get("head") == edits["gitHead"],
+        "empty commit checked against its own branch": empty_code == 409 and empty.get("code") == "no_changes",
+        "sibling commit saved": main_code == draft_code == 200 and main_head["gitHead"] != draft_head["gitHead"],
+        "switch preserved both tips": switch_code == 200 and after_switch["gitBranch"] == "draft" and final.refs.get("main") == main_head["gitHead"] and final.refs.get("draft") == draft_head["gitHead"],
+        "rewind refused": rewind_status == 409 and rewind.get("code") == "history_diverged" and project().get("saveRevision") == after_switch.get("saveRevision"),
+    }
 
 
 def upload_flow(server, step, ids, steps):
@@ -1477,6 +1543,7 @@ def run(binary, sb3, keep):
         locks_flow(server, step, steps, ids)
         remix_sync_flow(server, step, steps, ids)
         org_flow(server, step, steps, ids)
+        steps.append({"step": "editor history checks", "status": 0, "body": editor_history_checks(server)})
         time.sleep(1.5)
         for real, alias in list(ids.items()):
             if alias in ("<history>", "<history-remix>", "<update>"):

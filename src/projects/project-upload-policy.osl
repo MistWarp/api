@@ -4,6 +4,7 @@ class UploadRequest (
   boolean replaceHistory = false
   string expectedHead = ""
   string expectedEdited = ""
+  string expectedRevision = ""
   string restoreCommit = ""
   string restoreMessage = ""
   string pullId = ""
@@ -55,8 +56,19 @@ def liveContributorRefusal(UploadRequest request, boolean canEdit) Refusal (
   return noRefusal()
 )
 
+def projectSaveRevision(object project) string (
+  return json.stringify([
+    project.id, project.jsonKey ?? "", project.lastUploadAt ?? 0, projectWorkspaceKeys(project),
+    project.gitBranch ?? "", project.gitHead ?? "", project.remixBaseCommit ?? ""
+  ]).hashSHA256()
+)
+
 def staleUploadRefusal(UploadRequest request, object project, string currentHead) Refusal (
-  if request.expectedEdited != "" and request.expectedEdited.toNum() != project.edited.toNum() (
+  boolean changed = request.expectedEdited != "" and request.expectedEdited.toNum() != project.edited.toNum()
+  if request.expectedRevision != "" (
+    changed = request.expectedRevision != projectSaveRevision(project)
+  )
+  if changed (
     return refuseWithBody(409, {ok: false, error: "someone saved newer changes; refresh project history before saving again", code: "head_changed"})
   )
   if request.expectedHead != "" and request.expectedHead != currentHead (

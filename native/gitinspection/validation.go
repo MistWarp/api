@@ -87,7 +87,27 @@ func readHistoryArchive(path string) (*zip.ReadCloser, archive, map[string]*zip.
 	}
 	return r, a, files, m, refs, branch, nil
 }
+func checkBranchPaths(refs map[string]string) error {
+	for name := range refs {
+		prefix := name
+		for {
+			i := strings.LastIndexByte(prefix, '/')
+			if i < 0 {
+				break
+			}
+			prefix = prefix[:i]
+			if _, exists := refs[prefix]; exists {
+				return fmt.Errorf("branch %q conflicts with %q", name, prefix)
+			}
+		}
+	}
+	return nil
+}
+
 func repositoryHistory(a archive, refs map[string]string, branch string) ([]any, map[string]any, error) {
+	if err := checkBranchPaths(refs); err != nil {
+		return nil, nil, err
+	}
 	commits := []any{}
 	nodes := []any{}
 	logs := []any{}
@@ -233,6 +253,110 @@ func (a archive) isBlob(oid string, checked map[string]verifiedTree) bool {
 	return true
 }
 
+func (a archive) connectedBranch(head string, oldRefs map[string]string) bool {
+	ancestors, ok := a.reachableSet(head)
+	if !ok {
+		return false
+	}
+	pending := make([]string, 0, len(oldRefs))
+	for _, tip := range oldRefs {
+		pending = append(pending, tip)
+	}
+	seen := make(map[string]bool)
+	for len(pending) > 0 {
+		oid := pending[0]
+		pending = pending[1:]
+		if ancestors[oid] {
+			return true
+		}
+		if seen[oid] {
+			continue
+		}
+		seen[oid] = true
+		if commit, ok := a.parseCommit(oid); ok {
+			pending = append(pending, commit.Parents...)
+		}
+	}
+	return false
+}
+
+func (a archive) checkSaveHistory(refs, oldRefs map[string]string, branch, oldBranch, currentHead, forkBase string) string {
+	head := refs[branch]
+	if currentHead != "" {
+		switch {
+		case len(oldRefs) == 0:
+			if !a.reachable(currentHead, head) {
+				return "This save is missing the project's saved history."
+			}
+		case currentHead != oldRefs[oldBranch] && currentHead != oldRefs[branch]:
+			return "The saved project and its history disagree. Refresh the project before saving."
+		case oldRefs[branch] == "" && !a.connectedBranch(head, oldRefs):
+			return "This branch does not share any commits with the saved project."
+		}
+	}
+	if forkBase != "" && !a.reachable(forkBase, head) {
+		return "This branch is missing the original commit of the remix."
+	}
+	heads := make([]string, 0, len(refs))
+	for _, tip := range refs {
+		heads = append(heads, tip)
+	}
+	allHeads := strings.Join(heads, ",")
+	for name, previous := range oldRefs {
+		if tip := refs[name]; tip != "" {
+			if previous != tip && !a.reachable(previous, tip) {
+				return fmt.Sprintf("Saving would replace newer commits on branch %q.", name)
+			}
+		} else if !a.reachable(previous, allHeads) {
+			return fmt.Sprintf("Saving would discard commits from branch %q.", name)
+		}
+	}
+	return ""
+}
+
+func (a archive) canCommitProjectOnly(head string, files map[string]*zip.File) bool {
+	if files["README.md"] != nil {
+		return false
+	}
+	if ignore := files[".gitignore"]; ignore != nil && ignore.UncompressedSize64 != 0 {
+		return false
+	}
+	commit, ok := a.parseCommit(head)
+	if !ok {
+		return false
+	}
+	entries, ok := a.readTreeEntries(commit.Tree)
+	if !ok {
+		return false
+	}
+	_, notes := entries["README.md"]
+	return !notes && entries[".gitignore"].OID == gitBlobOID(nil)
+}
+
+func (a archive) inheritedWorktreeFiles(head string, files map[string]*zip.File, wasWorktree bool) (map[string][]byte, error) {
+	commit, ok := a.parseCommit(head)
+	if !ok {
+		return nil, fmt.Errorf("saved commit is unavailable")
+	}
+	entries, ok := a.readTreeEntries(commit.Tree)
+	if !ok {
+		return nil, fmt.Errorf("saved files are unavailable")
+	}
+	inherited := map[string][]byte{}
+	for _, name := range []string{".gitignore", "README.md"} {
+		entry, present := entries[name]
+		if !present || entry.Dir || files[name] != nil || (wasWorktree && name == "README.md") {
+			continue
+		}
+		kind, body, ok := a.readObject(entry.OID)
+		if !ok || kind != "blob" {
+			return nil, fmt.Errorf("saved %s is unavailable", name)
+		}
+		inherited[name] = body
+	}
+	return inherited, nil
+}
+
 // Full archives must be independently complete. Deltas are validated against
 // their declared materialized base. Both emit a canonical full archive, so
 // publication never relies on stale client graphs or drops required layers.
@@ -255,13 +379,16 @@ func ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, for
 	}
 	delta, _ := m["delta"].(bool)
 	oldRefs := map[string]string{}
+	oldBranch := ""
+	var inherited map[string][]byte
 	if basePath != "" {
-		br, _, bf, _, brefs, _, e := readHistoryArchive(basePath)
+		br, stored, bf, baseManifest, brefs, bbranch, e := readHistoryArchive(basePath)
 		if e != nil {
 			return restoreResult{Error: "stored history: " + e.Error()}
 		}
 		defer br.Close()
 		oldRefs = brefs
+		oldBranch = bbranch
 		if delta {
 			a.trusted = map[string]bool{}
 			for n, f := range bf {
@@ -271,8 +398,22 @@ func ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, for
 					a.trusted[strings.ReplaceAll(strings.TrimPrefix(n, ".git/objects/"), "/", "")] = true
 				}
 			}
+			if files[".git/config"] == nil && bf[".git/config"] != nil {
+				files[".git/config"] = bf[".git/config"]
+			}
+			if branch == bbranch && refs[branch] == currentHead && m["worktree"] == true && m["completeRefs"] != true {
+				for _, name := range []string{".git/index", ".gitignore", "README.md"} {
+					if files[name] == nil && bf[name] != nil {
+						files[name] = bf[name]
+					}
+				}
+				inherited, e = stored.inheritedWorktreeFiles(currentHead, files, baseManifest["worktree"] == true)
+				if e != nil {
+					return restoreResult{Error: e.Error()}
+				}
+			}
 			for b, h := range brefs {
-				if refs[b] == "" {
+				if refs[b] == "" && m["completeRefs"] != true {
 					refs[b] = h
 					files[".git/refs/heads/"+b] = bf[".git/refs/heads/"+b]
 				}
@@ -280,28 +421,18 @@ func ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, for
 		}
 	}
 	if delta && (basePath == "" || currentHead == "" || m["baseHead"] != currentHead) {
-		return restoreResult{Error: "delta base changed"}
+		return restoreResult{Error: "The saved history changed before this upload finished.", Code: "workspace_base_changed"}
 	}
 	commits, graph, e := repositoryHistory(a, refs, branch)
 	if e != nil {
 		return restoreResult{Error: e.Error()}
 	}
 	head := refs[branch]
-	if currentHead != "" && !a.reachable(currentHead, head) {
-		return restoreResult{Error: "save does not descend from stored HEAD"}
+	if problem := a.checkSaveHistory(refs, oldRefs, branch, oldBranch, currentHead, forkBase); problem != "" {
+		return restoreResult{Error: problem, Code: "history_diverged"}
 	}
-	if forkBase != "" && !a.reachable(forkBase, head) {
-		return restoreResult{Error: "save does not preserve recorded fork base"}
-	}
-	heads := []string{}
-	for _, h := range refs {
-		heads = append(heads, h)
-	}
-	for _, h := range oldRefs {
-		if !a.reachable(h, strings.Join(heads, ",")) {
-			return restoreResult{Error: "save discards stored branch history"}
-		}
-	}
+	delete(m, "completeRefs")
+	m["projectOnlyCommit"] = a.canCommitProjectOnly(head, files)
 	m["commits"] = commits
 	m["graph"] = graph
 	m["head"] = head
@@ -319,12 +450,12 @@ func ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, for
 			m["remixParent"] = identity[1]
 		}
 	}
-	if err := writeValidatedArchive(outputPath, files, m); err != nil {
+	if err := writeValidatedArchive(outputPath, files, m, inherited); err != nil {
 		return restoreResult{Error: err.Error()}
 	}
-	return restoreResult{OK: true, Head: head, Manifest: m}
+	return restoreResult{OK: true, Head: head, PreviousHead: oldRefs[branch], Manifest: m}
 }
-func writeValidatedArchive(path string, files map[string]*zip.File, m map[string]any) (err error) {
+func writeValidatedArchive(path string, files map[string]*zip.File, m map[string]any, inherited map[string][]byte) (err error) {
 	out, err := os.Create(path)
 	if err != nil {
 		return err
@@ -355,6 +486,15 @@ func writeValidatedArchive(path string, files map[string]*zip.File, m map[string
 		}
 		if e != nil {
 			return e
+		}
+	}
+	for name, body := range inherited {
+		destination, err := w.Create(name)
+		if err != nil {
+			return err
+		}
+		if _, err := destination.Write(body); err != nil {
+			return err
 		}
 	}
 	h, err := w.Create(".git/HEAD")
@@ -418,7 +558,7 @@ func ForkHistoryArchive(sourcePath, outputPath, branch, projectID, parentID stri
 			delete(files, n)
 		}
 	}
-	if err := writeValidatedArchive(outputPath, files, m); err != nil {
+	if err := writeValidatedArchive(outputPath, files, m, nil); err != nil {
 		return restoreResult{Error: err.Error()}
 	}
 	return restoreResult{OK: true, Head: head, Manifest: m}

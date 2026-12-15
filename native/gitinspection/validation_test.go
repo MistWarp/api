@@ -229,7 +229,7 @@ func TestManifestHeadConflictAndWorktreePreservation(t *testing.T) {
 	defer zr.Close()
 	m["head"] = "wrong"
 	bad := filepath.Join(t.TempDir(), "bad.mwp")
-	if e = writeValidatedArchive(bad, files, m); e != nil {
+	if e = writeValidatedArchive(bad, files, m, nil); e != nil {
 		t.Fatal(e)
 	}
 	if ValidateHistoryArchive("", bad, filepath.Join(t.TempDir(), "out"), "", "", "").OK {
@@ -238,7 +238,7 @@ func TestManifestHeadConflictAndWorktreePreservation(t *testing.T) {
 	// Canonicalization copies existing archive entries byte-for-byte.
 	m["head"] = head
 	out := filepath.Join(t.TempDir(), "good.mwp")
-	if e = writeValidatedArchive(out, files, m); e != nil {
+	if e = writeValidatedArchive(out, files, m, nil); e != nil {
 		t.Fatal(e)
 	}
 	rd, e := zip.OpenReader(out)
@@ -368,5 +368,267 @@ func TestDeltaRejectsBaseTreeUsedAsBlob(t *testing.T) {
 		if result.OK != (target == blob) {
 			t.Fatalf("base object %s accepted=%v", target[:8], result.OK)
 		}
+	}
+}
+
+func TestSaveValidatesEachBranchAgainstItsOwnHistory(t *testing.T) {
+	r := newTestRepository()
+	tree := r.tree("script.fractch", r.object("blob", []byte("project")))
+	root := r.commit(tree, "", "root")
+	main := r.commit(tree, root, "main work")
+	feature := r.commit(tree, root, "feature work")
+	stored := historyFixture(t, r, map[string]string{"main": main, "feature": feature}, "main", "", "")
+	next := r.commit(tree, feature, "more work")
+	nextMain := r.commit(tree, main, "next main")
+	unrelated := r.commit(tree, "", "other project")
+	for _, tc := range []struct {
+		name   string
+		branch string
+		refs   map[string]string
+		base   string
+		ok     bool
+	}{
+		{"switch to an existing branch", "feature", map[string]string{"feature": feature}, main, true},
+		{"commit on a sibling branch", "feature", map[string]string{"feature": next, "main": main}, main, true},
+		{"full save after switching", "feature", map[string]string{"feature": next, "main": main}, "", true},
+		{"new branch off a sibling", "copy", map[string]string{"copy": next}, main, true},
+		{"new branch at an older commit", "old", map[string]string{"old": root}, main, true},
+		{"both branches advanced", "feature", map[string]string{"feature": next, "main": nextMain}, main, true},
+		{"merge targeting an inactive branch", "feature", map[string]string{"feature": next}, feature, true},
+		{"same branch rewound with backup", "main", map[string]string{"main": root, "backup": main}, main, false},
+		{"inactive branch rewound with backup", "main", map[string]string{"main": nextMain, "feature": root, "backup": feature}, main, false},
+		{"switch onto a rewound branch", "feature", map[string]string{"feature": root, "backup": feature}, main, false},
+		{"disconnected new branch", "copy", map[string]string{"copy": unrelated}, main, false},
+		{"old active branch lost", "feature", map[string]string{"feature": next}, "", false},
+		{"unknown base", "feature", map[string]string{"feature": next}, unrelated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := tc.base
+			if current == "" {
+				current = main
+			}
+			in := historyFixture(t, r, tc.refs, tc.branch, tc.base, "")
+			out := filepath.Join(t.TempDir(), "saved.mwp")
+			got := ValidateHistoryArchive(stored, in, out, current, "", "")
+			if got.OK != tc.ok {
+				t.Fatalf("save ok=%t, want %t: %s", got.OK, tc.ok, got.Error)
+			}
+			if !tc.ok {
+				if _, err := os.Stat(out); !os.IsNotExist(err) {
+					t.Fatal("published a rejected archive")
+				}
+				return
+			}
+			reader, a, _, _, refs, branch, err := readHistoryArchive(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			if branch != tc.branch || refs[branch] != tc.refs[branch] || !a.reachable(main, refs["main"]) || !a.reachable(feature, refs["feature"]) {
+				t.Fatalf("wrong history: %s %v", branch, refs)
+			}
+		})
+	}
+}
+
+func TestSavePreservesForkAndChecksDeltaBaseOnBranchSwitch(t *testing.T) {
+	r := newTestRepository()
+	tree := r.tree("script.fractch", r.object("blob", []byte("project")))
+	base := r.commit(tree, "", "fork")
+	main := r.commit(tree, base, "main")
+	feature := r.commit(tree, base, "feature")
+	stored := historyFixture(t, r, map[string]string{"main": main, "feature": feature}, "main", "", "")
+	incoming := historyFixture(t, newTestRepository(), map[string]string{"feature": feature}, "feature", main, "")
+	out := filepath.Join(t.TempDir(), "out.mwp")
+	if got := ValidateHistoryArchive(stored, incoming, out, main, base, ""); !got.OK || got.Manifest["baseCommit"] != base {
+		t.Fatal(got.Error)
+	}
+	if ValidateHistoryArchive(stored, incoming, out, feature, base, "").OK {
+		t.Fatal("accepted stale delta")
+	}
+	if ValidateHistoryArchive(stored, incoming, out, main, main, "").OK {
+		t.Fatal("switched away from the recorded fork base")
+	}
+}
+
+func TestWorktreeOnlyDeltaKeepsSavedRepositoryAndReplacesEditedFiles(t *testing.T) {
+	repo := newTestRepository()
+	tree := repo.tree("old.fractch", repo.object("blob", []byte("initial")))
+	head := repo.commit(tree, "", "initial")
+	tip := repo.commit(tree, head, "other work")
+	base := historyFixture(t, repo, map[string]string{"main": head, "other": tip}, "main", "", "")
+	reader, _, files, manifest, _, _, err := readHistoryArchive(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	keep := map[string]string{".git/config": "origin", ".gitignore": "ignored", "README.md": "notes", ".git/index": "staged"}
+	extras, err := zip.OpenReader(writeTreeZip(t, keep))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extras.Close()
+	for _, file := range extras.File {
+		files[file.Name] = file
+	}
+	stored := filepath.Join(t.TempDir(), "stored.mwp")
+	if err := writeValidatedArchive(stored, files, manifest, nil); err != nil {
+		t.Fatal(err)
+	}
+	manifest["worktree"], manifest["delta"], manifest["baseHead"] = true, true, head
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := writeTreeZip(t, map[string]string{
+		"mwp.json": string(raw), ".git/HEAD": "ref: refs/heads/main\n", ".git/refs/heads/main": head,
+		"new.fractch": "working code",
+	})
+	output := filepath.Join(t.TempDir(), "saved.mwp")
+	got := ValidateHistoryArchive(stored, delta, output, head, "", string(raw))
+	if !got.OK || got.PreviousHead != head || got.Head != head {
+		t.Fatalf("bad worktree save: %+v", got)
+	}
+	saved, _, entries, metadata, refs, _, err := readHistoryArchive(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer saved.Close()
+	if metadata["worktree"] != true || metadata["delta"] != false || refs["other"] != tip {
+		t.Fatalf("lost a branch or worktree: %v", metadata)
+	}
+	keep["new.fractch"] = "working code"
+	for name, want := range keep {
+		content, err := saved.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(content)
+		content.Close()
+		if err != nil || string(data) != want {
+			t.Fatalf("unexpected content in %s", name)
+		}
+	}
+	if entries["old.fractch"] != nil {
+		t.Fatal("restored a deleted working file")
+	}
+}
+
+func TestProjectOnlyCommitsAreLimitedToGeneratedRepositoryFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, ignore string
+		notes, want  bool
+	}{
+		{"editor project", "", false, true},
+		{"project notes", "", true, false},
+		{"custom ignore", "*.txt", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newTestRepository()
+			files := map[string]string{".gitignore": repo.object("blob", []byte(tc.ignore))}
+			if tc.notes {
+				files["README.md"] = repo.object("blob", []byte("notes"))
+			}
+			head := repo.commit(repo.nestedTree(files), "", "first")
+			in := historyFixture(t, repo, map[string]string{"main": head}, "main", "", "")
+			got := ValidateHistoryArchive("", in, filepath.Join(t.TempDir(), "save.mwp"), "", "", "")
+			if !got.OK || got.Manifest["projectOnlyCommit"] != tc.want {
+				t.Fatalf("incorrect save capability: %+v", got)
+			}
+		})
+	}
+}
+
+func TestWorktreeOnlyDeltaFromCompactHistoryKeepsRepositoryFiles(t *testing.T) {
+	repo := newTestRepository()
+	tree := repo.nestedTree(map[string]string{
+		".gitignore":  repo.object("blob", []byte("")),
+		"README.md":   repo.object("blob", []byte("Project notes")),
+		"old.fractch": repo.object("blob", []byte("old code")),
+	})
+	head := repo.commit(tree, "", "initial")
+	base := historyFixture(t, repo, map[string]string{"main": head}, "main", "", "")
+	raw, _ := json.Marshal(map[string]any{
+		"format": "mistwarp-project", "version": 1, "head": head, "branch": "main", "delta": true,
+		"baseHead": head, "worktree": true,
+	})
+	delta := writeTreeZip(t, map[string]string{
+		"mwp.json": string(raw), ".git/HEAD": "ref: refs/heads/main\n", ".git/refs/heads/main": head,
+		"new.fractch": "working code",
+	})
+	out := filepath.Join(t.TempDir(), "new.mwp")
+	got := ValidateHistoryArchive(base, delta, out, head, "", string(raw))
+	if !got.OK {
+		t.Fatal(got.Error)
+	}
+	saved, _, files, _, _, _, err := readHistoryArchive(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer saved.Close()
+	for name, want := range map[string]string{".gitignore": "", "README.md": "Project notes", "new.fractch": "working code"} {
+		body, ok := readWorktreeEntry(files[name])
+		if !ok || string(body) != want {
+			t.Errorf("missing or changed %s in partial save", name)
+		}
+	}
+	if files["old.fractch"] != nil {
+		t.Fatal("restored a deleted project file")
+	}
+}
+
+func TestCompleteBranchListOnlyDropsMergedBranches(t *testing.T) {
+	repo := newTestRepository()
+	tree := repo.tree("project", repo.object("blob", []byte("hello")))
+	root := repo.commit(tree, "", "initial")
+	main := repo.commit(tree, root, "main")
+	other := repo.commit(tree, root, "other")
+	base := historyFixture(t, repo, map[string]string{"main": main, "merged": root, "other": other}, "main", "", "")
+	for _, removeUnique := range []bool{false, true} {
+		refs := map[string]string{"main": main}
+		if !removeUnique {
+			refs["other"] = other
+		}
+		incoming := historyFixture(t, newTestRepository(), refs, "main", main, "")
+		reader, _, files, m, _, _, err := readHistoryArchive(incoming)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m["completeRefs"], m["worktree"] = true, true
+		delta := filepath.Join(t.TempDir(), "delta.mwp")
+		err = writeValidatedArchive(delta, files, m, nil)
+		reader.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "out.mwp")
+		got := ValidateHistoryArchive(base, delta, out, main, "", "")
+		if removeUnique {
+			if got.OK || got.Code != "history_diverged" {
+				t.Fatal("removed unique history")
+			}
+			continue
+		}
+		if !got.OK {
+			t.Fatal(got.Error)
+		}
+		_, savedRefs, manifest := branchNames(t, out)
+		if len(savedRefs) != 2 || savedRefs["merged"] != "" || manifest["completeRefs"] != nil {
+			t.Fatalf("incorrect saved branches: %v", savedRefs)
+		}
+	}
+}
+
+func TestBranchPathsCannotBeBothFilesAndDirectories(t *testing.T) {
+	repo := newTestRepository()
+	head := repo.commit(repo.tree("file", repo.object("blob", []byte("ok"))), "", "initial")
+	base := historyFixture(t, repo, map[string]string{"main": head}, "main", "", "")
+	incoming := historyFixture(t, newTestRepository(), map[string]string{"main/feature": head}, "main/feature", head, "")
+	out := filepath.Join(t.TempDir(), "branch.mwp")
+	if ValidateHistoryArchive(base, incoming, out, head, "", "").OK {
+		t.Fatal("saved a branch ref as both a file and a directory")
+	}
+	if ManageBranchArchive(base, out, "create", "", "main/feature", "main", "").OK {
+		t.Fatal("created a branch ref that cannot be checked out")
 	}
 }

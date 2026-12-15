@@ -242,6 +242,13 @@ func ManageBranchArchive(sourcePath, outputPath, action, branch, name, from, his
 	default:
 		return restoreResult{Error: "invalid branch action"}
 	}
+	updatedRefs := make(map[string]string, len(branches))
+	for _, b := range branches {
+		updatedRefs[b] = ""
+	}
+	if err := checkBranchPaths(updatedRefs); err != nil {
+		return restoreResult{Error: err.Error()}
+	}
 	branchLogs := make([]any, 0, len(branches))
 	for _, branch := range branches {
 		if len(logs[branch]) == 0 || !validRestoreOID(logs[branch][0]) {
