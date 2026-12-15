@@ -56,6 +56,7 @@ EXPECTED_ERRORS = {"patch team unknown user", "patch transfer unknown", "patch t
 CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull reads stay inside the pull", "sync pull hides remix commits when seeInside is off", "sync merged pull reads stay inside the pull", "sync pull already merged completes even if base branch was renamed", "sync pull follows the remix", "sync prepared heads", "sync result", "sync pull diff uses the live base", "sync pull merge result", "sync remix is dirty", "sync refusals are enforced", "sync dirty refusals are enforced"}
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
+CHECK_STEPS.add("editor history checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -499,6 +500,111 @@ def staged_part(server, step, path, who, kind, data, name, chunks=1):
 
 def complete_part(step, path, who, token, name):
     step(name, "POST", path + "/upload-parts/%s/complete" % token, who, {})
+
+
+def editor_history_checks(server):
+    project_id = server.call("POST", "/v1/projects", "sam", {"title": "Editor history"})[1]["id"]
+    path = "/v1/projects/" + project_id
+    sb3 = default_sb3()
+    server.upload(project_id, "sam", sb3)
+
+    def project():
+        return server.call("GET", path + "/editor", "sam")[1]["project"]
+
+    def workspace():
+        return History(raw_get(server, path + "/workspace.mwp", "sam"))
+
+    def save(opened, name, worktree=False, rewind=False, start=None, match=None, local_parent=False):
+        history = workspace()
+        base = history.head()
+        history.branch = name
+        tip = history.refs.get(start or name, base)
+        history.refs[name] = base
+        if local_parent:
+            tree = history.tree_with(history.tree_of(tip), "level.txt", b"intermediate")
+            tip = history.commit(tree, [tip], "Local change")
+        oid = tip
+        if rewind:
+            oid = initial["gitHead"]
+        elif not worktree:
+            tree = history.tree_of(history.refs[match]) if match else history.tree_with(history.tree_of(tip), "level.txt", (name + " work").encode())
+            oid = history.commit(tree, [tip], "Edit " + name)
+        metadata = history.metadata(oid, True)
+        metadata["worktree"] = worktree
+        data = history.archive(oid, True, {"worktree": worktree}, {"level.txt": b"edits"} if worktree else {})
+        form = {"git": json.dumps(metadata), "expectedHead": opened["gitHead"],
+                "expectedEdited": str(opened["edited"]), "expectedRevision": opened.get("saveRevision", "")}
+        return server.form(path + "/upload", "sam", form, {"workspace": data, "project": sb3})[:2]
+
+    initial = project()
+    server.call("PUT", path, "sam", {"title": "A new title"})
+    stable = project()
+    code, reply = save(initial, "main", worktree=True)
+    edits = project()
+    stale_status, stale = save(initial, "main", worktree=True)
+    stale_boot_code, stale_boot = server.form(path + "/history/bootstrap", "sam", {
+        "expectedRevision": initial.get("saveRevision", "")
+    }, {})[:2]
+    boot_code, boot = server.form(path + "/history/bootstrap", "sam", {
+        "expectedRevision": edits.get("saveRevision", "")
+    }, {})[:2]
+    draft_code, draft = save(edits, "draft")
+    draft_head = project()
+    main_code, main = save(draft_head, "main")
+    main_head = project()
+    empty_code, empty = save(main_head, "draft")
+    merge_status, prepared = server.call("POST", path + "/branches/merge", "sam", {"source": "draft", "target": "main"})[:2]
+    listing = server.call("GET", path + "/commits", "sam")[1]
+    changed_code, _ = save(main_head, "main", worktree=True)
+    changed = project()
+    merge_data = {
+        "mergeSourceBranch": "draft", "mergeTargetBranch": "main",
+        "mergeSourceHead": draft_head["gitHead"], "mergeTargetHead": main_head["gitHead"],
+        "expectedRevision": prepared.get("expectedRevision", "")
+    }
+    restore_data = {
+        "restoreCommit": initial["gitHead"], "expectedHead": main_head["gitHead"],
+        "expectedRevision": listing.get("saveRevision", "")
+    }
+    stale_merge_code, stale_merge = server.form(path + "/upload", "sam", merge_data, {
+        "project": sb3, "mergeTree": zip_files({"level.txt": b"merged"})
+    })[:2]
+    stale_restore_code, stale_restore = server.form(path + "/upload", "sam", restore_data, {"project": sb3})[:2]
+    dirty_prepare_status, dirty_prepare = server.call("POST", path + "/branches/merge", "sam", {
+        "source": "draft", "target": "main"
+    })[:2]
+    dirty_merge_code, dirty_merge = server.form(path + "/upload", "sam", dict(merge_data, expectedRevision=""), {
+        "project": sb3, "mergeTree": zip_files({"level.txt": b"merged"})
+    })[:2]
+    intact = project().get("saveRevision") == changed.get("saveRevision")
+    switch_code, switched = save(changed, "draft", worktree=True)
+    after_switch = project()
+    rewind_status, rewind = save(after_switch, "main", rewind=True)
+    final = workspace()
+    kept_revision = project().get("saveRevision") == after_switch.get("saveRevision")
+    fresh_empty_code, fresh_empty = save(after_switch, "empty", start="main", match="main")
+    equal_code, _ = save(after_switch, "sibling", start="main", match="draft")
+    sibling = project()
+    local_code, _ = save(sibling, "unpublished", start="main", match="sibling", local_parent=True)
+    return {
+        "first branch commit compares against its parent": equal_code == 200 and sibling["gitBranch"] == "sibling",
+        "new branch compares an unpublished parent": local_code == 200 and project()["gitBranch"] == "unpublished",
+        "new branch empty commit rejected": fresh_empty_code == 409 and fresh_empty.get("code") == "no_changes",
+        "changed during preparation": changed_code == 200 and changed["gitHead"] == main_head["gitHead"] and changed.get("saveRevision") != main_head.get("saveRevision") and intact,
+        "merge into a dirty project refused": dirty_prepare_status == 409 and dirty_prepare.get("code") == "uncommitted_changes",
+        "legacy merge preserves uncommitted work": dirty_merge_code == 409 and dirty_merge.get("code") == "uncommitted_changes",
+        "stale branch merge refused": merge_status == 200 and prepared.get("expectedRevision") == main_head.get("saveRevision") and stale_merge_code == 409 and stale_merge.get("code") == "head_changed",
+        "stale restore refused": listing.get("saveRevision") == main_head.get("saveRevision") and stale_restore_code == 409 and stale_restore.get("code") == "head_changed",
+        "metadata permits saving": bool(initial.get("saveRevision")) and initial.get("saveRevision") == stable.get("saveRevision") and code == 200,
+        "worktree changes the revision only": initial["gitHead"] == edits["gitHead"] and initial.get("saveRevision") != edits.get("saveRevision") and reply.get("project", {}).get("saveRevision") == edits.get("saveRevision"),
+        "stale same-head save refused": stale_status == 409 and stale.get("code") == "head_changed",
+        "stale bootstrap refused": stale_boot_code == 409 and stale_boot.get("code") == "head_changed",
+        "existing bootstrap reused": boot_code == 200 and boot.get("saveRevision") == edits.get("saveRevision") and boot.get("head") == edits["gitHead"],
+        "empty commit checked against its own branch": empty_code == 409 and empty.get("code") == "no_changes",
+        "sibling commit saved": main_code == draft_code == 200 and main_head["gitHead"] != draft_head["gitHead"],
+        "switch preserved both tips": switch_code == 200 and after_switch["gitBranch"] == "draft" and final.refs.get("main") == main_head["gitHead"] and final.refs.get("draft") == draft_head["gitHead"],
+        "rewind refused": rewind_status == 409 and rewind.get("code") == "history_diverged" and kept_revision,
+    }
 
 
 def upload_flow(server, step, ids, steps):
@@ -1477,6 +1583,7 @@ def run(binary, sb3, keep):
         locks_flow(server, step, steps, ids)
         remix_sync_flow(server, step, steps, ids)
         org_flow(server, step, steps, ids)
+        steps.append({"step": "editor history checks", "status": 0, "body": editor_history_checks(server)})
         time.sleep(1.5)
         for real, alias in list(ids.items()):
             if alias in ("<history>", "<history-remix>", "<update>"):

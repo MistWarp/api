@@ -13,10 +13,12 @@ import (
 )
 
 type restoreResult struct {
-	OK       bool           `json:"ok"`
-	Error    string         `json:"error,omitempty"`
-	Head     string         `json:"head,omitempty"`
-	Manifest map[string]any `json:"manifest,omitempty"`
+	OK           bool           `json:"ok"`
+	Error        string         `json:"error,omitempty"`
+	Code         string         `json:"code,omitempty"`
+	Head         string         `json:"head,omitempty"`
+	PreviousHead string         `json:"previousHead,omitempty"`
+	Manifest     map[string]any `json:"manifest,omitempty"`
 }
 
 func writeRestoreDelta(path, branch, head string, object rewrite.Object, manifest map[string]any) error {

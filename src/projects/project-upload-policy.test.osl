@@ -2,6 +2,8 @@ import "std:testing"
 import "std:json"
 import "std:regex"
 import "./project-refusal.osl"
+import "../storage/storage-addressing.osl"
+import "../storage/project-revision.osl"
 import "./project-upload-policy.osl"
 
 def validGitObjectId(string oid) boolean (
@@ -38,6 +40,25 @@ testing.assert(!isRefused(staleUploadRefusal(stale, project, headA)), "the curre
 stale.expectedHead = headB
 Refusal staleHead = staleUploadRefusal(stale, project, headA)
 testing.assert(staleHead.status == 409 and staleHead.body.currentHead == headA and staleHead.body.error == "the project changed while you were merging", "a moved head reports the current head")
+object saved = {id: "p1", edited: 10, jsonKey: "code", lastUploadAt: 10, gitHead: headA, gitBranch: "main", workspaceLayers: ["workspace"]}
+UploadRequest guarded = request()
+guarded.expectedEdited = "10"
+guarded.expectedRevision = projectSaveRevision(saved)
+saved.edited = 20
+saved.title = "Renamed"
+testing.assert(!isRefused(staleUploadRefusal(guarded, saved, headA)), "renaming does not invalidate an open copy of the same code")
+saved.workspaceLayers = ["changed"]
+testing.assert(staleUploadRefusal(guarded, saved, headA).body.code == "head_changed", "changing history without changing the tip stops a save")
+saved.workspaceLayers = ["workspace"]
+saved.jsonKey = "other code"
+testing.assert(isRefused(staleUploadRefusal(guarded, saved, headA)), "new uncommitted code stops a stale save")
+saved.jsonKey = "code"
+saved.gitBranch = "other"
+testing.assert(isRefused(staleUploadRefusal(guarded, saved, headA)), "switching branches changes the revision even with the same commit")
+saved.gitBranch = "main"
+guarded.expectedHead = headB
+testing.assert(isRefused(staleUploadRefusal(guarded, saved, headA)), "a matching revision never bypasses the expected commit")
+
 UploadRequest replace = request()
 replace.replaceHistory = true
 Refusal replaceWithoutHead = staleUploadRefusal(replace, project, headA)

@@ -34,8 +34,9 @@ def checkUploadedWorkspace(object project, UploadRequest request, UploadHistory 
   )
   object checked = validateUploadedHistoryMode(project, history.workspace, history.metadata, history.currentHead, request.replaceHistory)
   if !checked.ok (
-    return refuseWithBody(409, {ok: false, code: "invalid_workspace", error: checked.error})
+    return refuseWithBody(409, {ok: false, code: (checked.code ?? "invalid_workspace").toStr(), error: checked.error})
   )
+  history.baseHead = (checked.previousHead ?? history.currentHead).toStr()
   history.workspace = checked.data.assertElse(byte[], [])
   history.workspaceSize = checked.size.toNum()
   history.info = checked.manifest.assert(object)
@@ -48,7 +49,7 @@ def unchangedVersionCheck(object project, UploadRequest request, UploadHistory h
     return noRefusal()
   )
   string incomingHead = canonicalHistoryHead(history.info)
-  if incomingHead == history.currentHead (
+  if incomingHead == history.baseHead (
     return unchangedVersionRefusal()
   )
   if incomingHead == "" (
@@ -57,12 +58,11 @@ def unchangedVersionCheck(object project, UploadRequest request, UploadHistory h
   if history.workspaceSize > maxWorkspaceBytes or !isSafeHistoryArchive(history.workspace, archive, false) (
     return unsafeProjectHistoryRefusal()
   )
-  string compareBasePath = cachedProjectWorkspacePath(project)
   string compareIncomingPath = tmpDir ++ archive.workId ++ ".compare-incoming.mwp"
-  boolean compareReady = compareBasePath != "" and fs.writeFileBytes(compareIncomingPath, history.workspace)
+  boolean compareReady = fs.writeFileBytes(compareIncomingPath, history.workspace)
   string comparisonJson = ""
   if compareReady (
-    comparisonJson = gitinspection.CommitTreesDiffer(compareBasePath, history.currentHead, compareIncomingPath, incomingHead)
+    comparisonJson = gitinspection.CommitTreesDiffer(compareIncomingPath, history.baseHead, compareIncomingPath, incomingHead)
   )
   void fs.remove(compareIncomingPath)
   auto parsedComparison = json.parse(comparisonJson, {type: "object"})
@@ -96,6 +96,9 @@ def createMergeCommit(*serve.Context c, object project, UploadRequest request, U
     Refusal branchChanged = branchMergeRefusal(request, projectBranchHead(project, request.mergeSourceBranch), projectBranchHead(project, request.mergeTargetBranch))
     if isRefused(branchChanged) (
       return branchChanged
+    )
+    if projectUncommittedSummary(project).len > 0 (
+      return refuseWithBody(409, {ok: false, error: "Commit the changes saved in this project before merging branches.", code: "uncommitted_changes"})
     )
     history.baseHead = mergeTargetHead
   ) else if isRemixSync(request) (
@@ -207,7 +210,7 @@ def checkGeneratedHistory(object project, UploadHistory history) Refusal (
   )
   object checked = validateUploadedHistory(project, history.generatedWorkspace, history.metadata, history.baseHead)
   if !checked.ok (
-    return refuseWithBody(409, {ok: false, code: "invalid_workspace", error: checked.error})
+    return refuseWithBody(409, {ok: false, code: (checked.code ?? "invalid_workspace").toStr(), error: checked.error})
   )
   history.generatedWorkspace = checked.data.assert(byte[])
   history.info = checked.manifest.assert(object)
@@ -237,6 +240,7 @@ def storeUploadedHistory(object project, UploadRequest request, UploadHistory hi
   )
   project.workspaceKey = workspaceKey
   project.workspaceLayers = [workspaceKey]
+  project.projectOnlyCommitKey = if history.info.projectOnlyCommit == true then workspaceKey else ""
   project.historyBytes = incomingWorkspaceSize
   project.gitHead = history.info.head
   project.gitBranch = history.info.branch

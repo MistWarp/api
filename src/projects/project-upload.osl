@@ -141,14 +141,24 @@ def handleBootstrapProjectHistory(*serve.Context c) (
     c.forbidden("not your project")
     return
   )
+  string expectedRevision = uploadFormValue(c, "expectedRevision")
+  if expectedRevision != "" and expectedRevision != projectSaveRevision(project) (
+    c.json(409, {ok: false, code: "head_changed", error: "The saved project changed. Open the latest copy before saving."})
+    return
+  )
   object ensured = ensureGeneratedProjectHistory(project, {}, false)
   if !ensured.ok or !projectHasWorkspace(ensured.project.assertElse(object, {})) (
     c.json(409, {ok: false, code: "history_unavailable", error: "stored history could not be prepared; retry or recover the original repository"})
     return
   )
-  project = ensured.project.assert(object)
+  object prepared = ensured.project.assert(object)
+  if expectedRevision != "" and ((ensured.generated != true and projectSaveRevision(prepared) != expectedRevision) or prepared.lastUploadAt != project.lastUploadAt or prepared.jsonKey != project.jsonKey) (
+    c.json(409, {ok: false, code: "head_changed", error: "The saved project changed. Open the latest copy before saving."})
+    return
+  )
+  project = prepared
   c.json(200, {
-    ok: true, usedExisting: true,
+    ok: true, usedExisting: true, saveRevision: projectSaveRevision(project), edited: project.edited,
     workspaceUrl: appURL ++ "/v1/projects/" ++ project.id.toStr() ++ "/workspace.mwp",
     head: projectGitHead(project), branch: project.gitBranch,
     remixBaseCommit: project.remixBaseCommit
