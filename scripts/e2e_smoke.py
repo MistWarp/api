@@ -514,17 +514,20 @@ def editor_history_checks(server):
     def workspace():
         return History(raw_get(server, path + "/workspace.mwp", "sam"))
 
-    def save(opened, name, worktree=False, rewind=False):
+    def save(opened, name, worktree=False, rewind=False, start=None, match=None, local_parent=False):
         history = workspace()
         base = history.head()
         history.branch = name
-        tip = history.refs.get(name, base)
+        tip = history.refs.get(start or name, base)
         history.refs[name] = base
+        if local_parent:
+            tree = history.tree_with(history.tree_of(tip), "level.txt", b"intermediate")
+            tip = history.commit(tree, [tip], "Local change")
         oid = tip
         if rewind:
             oid = initial["gitHead"]
         elif not worktree:
-            tree = history.tree_with(history.tree_of(tip), "level.txt", (name + " work").encode())
+            tree = history.tree_of(history.refs[match]) if match else history.tree_with(history.tree_of(tip), "level.txt", (name + " work").encode())
             oid = history.commit(tree, [tip], "Edit " + name)
         metadata = history.metadata(oid, True)
         metadata["worktree"] = worktree
@@ -550,11 +553,40 @@ def editor_history_checks(server):
     main_code, main = save(draft_head, "main")
     main_head = project()
     empty_code, empty = save(main_head, "draft")
-    switch_code, switched = save(main_head, "draft", worktree=True)
+    merge_status, prepared = server.call("POST", path + "/branches/merge", "sam", {"source": "draft", "target": "main"})[:2]
+    listing = server.call("GET", path + "/commits", "sam")[1]
+    changed_code, _ = save(main_head, "main", worktree=True)
+    changed = project()
+    merge_data = {
+        "mergeSourceBranch": "draft", "mergeTargetBranch": "main",
+        "mergeSourceHead": draft_head["gitHead"], "mergeTargetHead": main_head["gitHead"],
+        "expectedRevision": prepared.get("expectedRevision", "")
+    }
+    restore_data = {
+        "restoreCommit": initial["gitHead"], "expectedHead": main_head["gitHead"],
+        "expectedRevision": listing.get("saveRevision", "")
+    }
+    stale_merge_code, stale_merge = server.form(path + "/upload", "sam", merge_data, {
+        "project": sb3, "mergeTree": zip_files({"level.txt": b"merged"})
+    })[:2]
+    stale_restore_code, stale_restore = server.form(path + "/upload", "sam", restore_data, {"project": sb3})[:2]
+    intact = project().get("saveRevision") == changed.get("saveRevision")
+    switch_code, switched = save(changed, "draft", worktree=True)
     after_switch = project()
     rewind_status, rewind = save(after_switch, "main", rewind=True)
     final = workspace()
+    kept_revision = project().get("saveRevision") == after_switch.get("saveRevision")
+    fresh_empty_code, fresh_empty = save(after_switch, "empty", start="main", match="main")
+    equal_code, _ = save(after_switch, "sibling", start="main", match="draft")
+    sibling = project()
+    local_code, _ = save(sibling, "unpublished", start="main", match="sibling", local_parent=True)
     return {
+        "first branch commit compares against its parent": equal_code == 200 and sibling["gitBranch"] == "sibling",
+        "new branch compares an unpublished parent": local_code == 200 and project()["gitBranch"] == "unpublished",
+        "new branch empty commit rejected": fresh_empty_code == 409 and fresh_empty.get("code") == "no_changes",
+        "changed during preparation": changed_code == 200 and changed["gitHead"] == main_head["gitHead"] and changed.get("saveRevision") != main_head.get("saveRevision") and intact,
+        "stale branch merge refused": merge_status == 200 and prepared.get("expectedRevision") == main_head.get("saveRevision") and stale_merge_code == 409 and stale_merge.get("code") == "head_changed",
+        "stale restore refused": listing.get("saveRevision") == main_head.get("saveRevision") and stale_restore_code == 409 and stale_restore.get("code") == "head_changed",
         "metadata permits saving": bool(initial.get("saveRevision")) and initial.get("saveRevision") == stable.get("saveRevision") and code == 200,
         "worktree changes the revision only": initial["gitHead"] == edits["gitHead"] and initial.get("saveRevision") != edits.get("saveRevision") and reply.get("project", {}).get("saveRevision") == edits.get("saveRevision"),
         "stale same-head save refused": stale_status == 409 and stale.get("code") == "head_changed",
@@ -563,7 +595,7 @@ def editor_history_checks(server):
         "empty commit checked against its own branch": empty_code == 409 and empty.get("code") == "no_changes",
         "sibling commit saved": main_code == draft_code == 200 and main_head["gitHead"] != draft_head["gitHead"],
         "switch preserved both tips": switch_code == 200 and after_switch["gitBranch"] == "draft" and final.refs.get("main") == main_head["gitHead"] and final.refs.get("draft") == draft_head["gitHead"],
-        "rewind refused": rewind_status == 409 and rewind.get("code") == "history_diverged" and project().get("saveRevision") == after_switch.get("saveRevision"),
+        "rewind refused": rewind_status == 409 and rewind.get("code") == "history_diverged" and kept_revision,
     }
 
 

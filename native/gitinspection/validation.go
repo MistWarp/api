@@ -398,10 +398,12 @@ func ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, for
 					a.trusted[strings.ReplaceAll(strings.TrimPrefix(n, ".git/objects/"), "/", "")] = true
 				}
 			}
+			projectFilesOnly := m["worktree"] == true && m["completeRefs"] != true && len(refs) == 1 &&
+				files[".git/index"] == nil && files[".git/config"] == nil && files[".gitignore"] == nil
 			if files[".git/config"] == nil && bf[".git/config"] != nil {
 				files[".git/config"] = bf[".git/config"]
 			}
-			if branch == bbranch && refs[branch] == currentHead && m["worktree"] == true && m["completeRefs"] != true {
+			if projectFilesOnly && branch == bbranch && refs[branch] == currentHead {
 				for _, name := range []string{".git/index", ".gitignore", "README.md"} {
 					if files[name] == nil && bf[name] != nil {
 						files[name] = bf[name]
@@ -453,7 +455,13 @@ func ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, for
 	if err := writeValidatedArchive(outputPath, files, m, inherited); err != nil {
 		return restoreResult{Error: err.Error()}
 	}
-	return restoreResult{OK: true, Head: head, PreviousHead: oldRefs[branch], Manifest: m}
+	previousHead := oldRefs[branch]
+	if previousHead == "" && currentHead != "" {
+		if commit, ok := a.parseCommit(head); ok && len(commit.Parents) > 0 {
+			previousHead = commit.Parents[0]
+		}
+	}
+	return restoreResult{OK: true, Head: head, PreviousHead: previousHead, Manifest: m}
 }
 func writeValidatedArchive(path string, files map[string]*zip.File, m map[string]any, inherited map[string][]byte) (err error) {
 	out, err := os.Create(path)

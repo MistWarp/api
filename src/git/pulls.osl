@@ -288,7 +288,8 @@ def handleGetCommits(*serve.Context c) (
   object project = res.project.assert(object)
   object history = projectVersionHistory(project)
   boolean canSeeInside = canSeeInsideProject(project, c)
-  string etag = "\"project-history-v2-" ++ projectWorkspaceFingerprint(project) ++ "-" ++ projectGitHead(project) ++ "-" ++ (project.edited ?? 0).toStr() ++ "-" ++ (if canSeeInside then "1" else "0") ++ "-" ++ json.stringify(history).hashSHA256() ++ "\""
+  string revision = projectSaveRevision(project)
+  string etag = "\"project-history-v3-" ++ revision ++ "-" ++ projectGitHead(project) ++ "-" ++ (project.edited ?? 0).toStr() ++ "-" ++ (if canSeeInside then "1" else "0") ++ "-" ++ json.stringify(history).hashSHA256() ++ "\""
   c.setHeader("ETag", etag)
   c.setHeader("Vary", "Authorization, Cookie")
   c.setHeader("Cache-Control", "private, no-store")
@@ -305,6 +306,9 @@ def handleGetCommits(*serve.Context c) (
     graph: history.graph,
     virtual: history.virtual
   }
+  if canSeeInside (
+    response.saveRevision = revision
+  )
   if canSeeInside and projectHasWorkspace(project) (
     object uncommitted = projectUncommittedSummary(project)
     if uncommitted.len > 0 (
@@ -506,7 +510,8 @@ def handlePrepareBranchMerge(*serve.Context c) (
     targetBranch: targetBranch,
     sourceHead: sourceHead,
     targetHead: targetHead,
-    expectedHead: targetHead
+    expectedHead: targetHead,
+    expectedRevision: projectSaveRevision(project)
   })
 )
 
@@ -976,6 +981,7 @@ def handleMergePull(*serve.Context c) (
     pull: livePullResponse(pull, (merge.baseHead ?? pull.baseCommit ?? "").toStr(), sourceHead),
     merge: merge,
     expectedHead: currentTargetHead,
+    expectedRevision: projectSaveRevision(target),
     sourceHead: sourceHead,
     targetProjectId: target.id,
     sourceProjectId: source.id

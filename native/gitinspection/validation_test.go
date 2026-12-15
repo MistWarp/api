@@ -419,6 +419,9 @@ func TestSaveValidatesEachBranchAgainstItsOwnHistory(t *testing.T) {
 				}
 				return
 			}
+			if tc.branch == "copy" && got.PreviousHead != feature {
+				t.Fatalf("first commit should be compared with its parent, got %q", got.PreviousHead)
+			}
 			reader, a, _, _, refs, branch, err := readHistoryArchive(out)
 			if err != nil {
 				t.Fatal(err)
@@ -574,6 +577,29 @@ func TestWorktreeOnlyDeltaFromCompactHistoryKeepsRepositoryFiles(t *testing.T) {
 	}
 	if files["old.fractch"] != nil {
 		t.Fatal("restored a deleted project file")
+	}
+
+	legacy := writeTreeZip(t, map[string]string{
+		"mwp.json": string(raw), ".git/HEAD": "ref: refs/heads/main\n", ".git/refs/heads/main": head,
+		".git/index": "browser index", ".git/config": "browser config", ".gitignore": "", "new.fractch": "changed",
+	})
+	cleared := filepath.Join(t.TempDir(), "removed-notes.mwp")
+	if res := ValidateHistoryArchive(out, legacy, cleared, head, "", string(raw)); !res.OK {
+		t.Fatal(res.Error)
+	}
+	followUp := filepath.Join(t.TempDir(), "after-removal.mwp")
+	if res := ValidateHistoryArchive(cleared, delta, followUp, head, "", string(raw)); !res.OK {
+		t.Fatal(res.Error)
+	}
+	for _, path := range []string{cleared, followUp} {
+		reader, _, entries, _, _, _, err := readHistoryArchive(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader.Close()
+		if entries["README.md"] != nil {
+			t.Fatalf("resurrected deliberately deleted project notes in %s", path)
+		}
 	}
 }
 
