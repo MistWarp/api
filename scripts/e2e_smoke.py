@@ -570,6 +570,12 @@ def editor_history_checks(server):
         "project": sb3, "mergeTree": zip_files({"level.txt": b"merged"})
     })[:2]
     stale_restore_code, stale_restore = server.form(path + "/upload", "sam", restore_data, {"project": sb3})[:2]
+    dirty_prepare_status, dirty_prepare = server.call("POST", path + "/branches/merge", "sam", {
+        "source": "draft", "target": "main"
+    })[:2]
+    dirty_merge_code, dirty_merge = server.form(path + "/upload", "sam", dict(merge_data, expectedRevision=""), {
+        "project": sb3, "mergeTree": zip_files({"level.txt": b"merged"})
+    })[:2]
     intact = project().get("saveRevision") == changed.get("saveRevision")
     switch_code, switched = save(changed, "draft", worktree=True)
     after_switch = project()
@@ -585,6 +591,8 @@ def editor_history_checks(server):
         "new branch compares an unpublished parent": local_code == 200 and project()["gitBranch"] == "unpublished",
         "new branch empty commit rejected": fresh_empty_code == 409 and fresh_empty.get("code") == "no_changes",
         "changed during preparation": changed_code == 200 and changed["gitHead"] == main_head["gitHead"] and changed.get("saveRevision") != main_head.get("saveRevision") and intact,
+        "merge into a dirty project refused": dirty_prepare_status == 409 and dirty_prepare.get("code") == "uncommitted_changes",
+        "legacy merge preserves uncommitted work": dirty_merge_code == 409 and dirty_merge.get("code") == "uncommitted_changes",
         "stale branch merge refused": merge_status == 200 and prepared.get("expectedRevision") == main_head.get("saveRevision") and stale_merge_code == 409 and stale_merge.get("code") == "head_changed",
         "stale restore refused": listing.get("saveRevision") == main_head.get("saveRevision") and stale_restore_code == 409 and stale_restore.get("code") == "head_changed",
         "metadata permits saving": bool(initial.get("saveRevision")) and initial.get("saveRevision") == stable.get("saveRevision") and code == 200,
