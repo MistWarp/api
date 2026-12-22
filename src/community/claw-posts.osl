@@ -7,24 +7,64 @@ export {
 number clawPostMaxChars = 5000
 number clawPostMaxAttachments = 10
 number clawPollMaxOptionChars = 80
+number clawIdempotencyKeyMaxChars = 64
+*cache.Cache clawTokenAccountCache = cache.new({capacity: 4, ttl: 600000})
+array clawPassedErrorCodes = [
+  "content_too_long", "empty_post", "invalid_attachment", "too_many_attachments", "invalid_poll", "tier_required",
+  "invalid_os", "rate_limited", "too_many_requests", "idempotency_in_progress", "idempotency_key_reused"
+]
 
-def clawPostAccess(*serve.Context c) string (
+def clawTokenAccountId() string (
+  string known = clawTokenAccountCache.get("id").assertElse(string, "")
+  if known != "" (
+    return known
+  )
+  object failed = {body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false}
+  object response = requests.get(roturBase ++ "/v2/me", {
+    timeoutMs: 10000,
+    headers: {"Authorization": "Bearer " ++ mistwarpRoturToken}
+  }).unwrapOr(failed)
+  auto parsed = json.parse(response.body ?? "", {type: "object"})
+  if response.status != 200 or parsed.isErr() (
+    return ""
+  )
+  object data = parsed.unwrap().assert(object)
+  string id = (data["sys.id"] ?? data.id ?? "").toStr()
+  if id != "" (
+    clawTokenAccountCache.set("id", id)
+  )
+  return id
+)
+
+def clawPostAccess(*serve.Context c) object (
   if !contextBool(c, "authenticated") or isStudentUserId(contextString(c, "userId")) (
-    return "no"
+    return {access: "no", tier: ""}
   )
   if mistwarpRoturToken == "" (
-    return "unavailable"
+    return {access: "unavailable", tier: ""}
   )
   object snapshot = roturOrgSnapshot(mistwarpClawAccount)
   if !snapshot.ok (
-    return if snapshot.contains("unavailable") and snapshot.unavailable == true then "unavailable" else "no"
+    return {access: if snapshot.contains("unavailable") and snapshot.unavailable == true then "unavailable" else "no", tier: ""}
   )
-  return if orgMemberCanPost(snapshot, contextString(c, "userId"), contextString(c, "username")) then "yes" else "no"
+  object org = snapshot.org.assertElse(object, {})
+  string tier = (org.tier ?? "").toStr()
+  if !orgMemberCanPost(snapshot, contextString(c, "userId"), contextString(c, "username")) (
+    return {access: "no", tier: tier}
+  )
+  string orgId = (org.id ?? "").toStr()
+  string tokenAccount = clawTokenAccountId()
+  if orgId == "" or tokenAccount != orgId (
+    log "WARNING: MISTWARP_ROTUR_TOKEN does not sign in as the " ++ mistwarpClawAccount ++ " org, so nobody can post as it"
+    return {access: "unavailable", tier: tier}
+  )
+  return {access: "yes", tier: tier}
 )
 
 def handleClawPostAccess(*serve.Context c) (
-  string access = clawPostAccess(c)
-  c.json(200, {ok: true, account: mistwarpClawAccount, canPost: access == "yes", unavailable: access == "unavailable"})
+  object found = clawPostAccess(c)
+  string access = found.access.toStr()
+  c.json(200, {ok: true, account: mistwarpClawAccount, canPost: access == "yes", unavailable: access == "unavailable", tier: found.tier.toStr()})
 )
 
 def cleanAttachments(object body) object (
@@ -95,19 +135,47 @@ def mistwarpPostBody(object body) object (
   return {ok: true, body: out}
 )
 
+def clawIdempotencyKey(*serve.Context c) object (
+  string key = (c.header("Idempotency-Key") ?? "").strip()
+  if key == "" (
+    return {ok: true, key: ""}
+  )
+  if key.len > clawIdempotencyKeyMaxChars (
+    return {ok: false}
+  )
+  string allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+  for i key.len (
+    if !allowed.contains(key[i]) (
+      return {ok: false}
+    )
+  )
+  return {ok: true, key: contextString(c, "userId") ++ ":" ++ key}
+)
+
 def roturPostError(object response) object (
   auto parsed = json.parse(response.body ?? "", {type: "object"})
   object data = if parsed.isOk() then parsed.unwrap().assert(object) else {}
   string message = (data.error ?? "").toStr()
   string code = (data.code ?? "").toStr()
-  if response.status >= 400 and response.status < 500 and message != "" (
-    return {status: response.status, body: {ok: false, code: if code != "" then code else "rotur_refused", error: message}}
+  if response.status >= 400 and response.status < 500 and message != "" and clawPassedErrorCodes.contains(code) (
+    return {status: response.status, body: {ok: false, code: code, error: message}}
   )
+  log "WARNING: Rotur refused a post as " ++ mistwarpClawAccount ++ " with " ++ response.status.toStr() ++ " " ++ code
   return {status: 503, body: {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."}}
 )
 
+def recordClawPost(string postId,*serve.Context c) (
+  if postId == "" (
+    return
+  )
+  object entry = {_id: postId, account: mistwarpClawAccount, userId: contextString(c, "userId"), username: contextString(c, "username"), created: timestamp}
+  if !putDocument(clawPostDocs, postId, entry) (
+    log "WARNING: could not record who posted " ++ postId ++ " as " ++ mistwarpClawAccount
+  )
+)
+
 def handlePostAsMistWarp(*serve.Context c) (
-  string access = clawPostAccess(c)
+  string access = clawPostAccess(c).access.toStr()
   if access == "unavailable" (
     c.json(503, {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."})
     return
@@ -116,15 +184,24 @@ def handlePostAsMistWarp(*serve.Context c) (
     c.json(403, {ok: false, code: "org_forbidden", error: "you cannot post as " ++ mistwarpClawAccount})
     return
   )
+  object idempotency = clawIdempotencyKey(c)
+  if !idempotency.ok (
+    c.json(400, {ok: false, code: "invalid_idempotency_key", error: "invalid Idempotency-Key"})
+    return
+  )
   object built = mistwarpPostBody(requestJSON(c))
   if !built.ok (
     c.json(400, {ok: false, code: "invalid_post", error: built.error.toStr()})
     return
   )
+  object headers = {"Authorization": "Bearer " ++ mistwarpRoturToken, "Content-Type": "application/json"}
+  if idempotency.key.toStr() != "" (
+    headers["Idempotency-Key"] = idempotency.key.toStr()
+  )
   object failed = {body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false}
   object response = requests.post(roturBase ++ "/v2/posts", {
-    timeoutMs: 10000,
-    headers: {"Authorization": "Bearer " ++ mistwarpRoturToken, "Content-Type": "application/json"},
+    timeoutMs: 75000,
+    headers: headers,
     body: json.stringify(built.body)
   }).unwrapOr(failed)
   if response.status < 200 or response.status >= 300 (
@@ -135,6 +212,8 @@ def handlePostAsMistWarp(*serve.Context c) (
   )
   auto parsed = json.parse(response.body ?? "", {type: "object"})
   object post = if parsed.isOk() then parsed.unwrap().assert(object) else {}
-  log "Claw post " ++ (post.id ?? "").toStr() ++ " published as " ++ mistwarpClawAccount ++ " by " ++ contextString(c, "username")
+  string postId = (post.id ?? "").toStr()
+  recordClawPost(postId, c)
+  log "Claw post " ++ postId ++ " published as " ++ mistwarpClawAccount ++ " by " ++ contextString(c, "username")
   c.json(201, {ok: true, post: post})
 )
