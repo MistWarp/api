@@ -668,6 +668,10 @@ def upload_flow(server, step, ids, steps):
     upload("upload with asset and extension", {"extensions": json.dumps({"https://example.com/ext.js": "class SmokeExtension {}"})},
            {"project": with_asset, "thumbnail": b"\x89PNG smoke thumbnail"})
     steps.append({"step": "extension records after an upload", "status": 0, "body": server.extension_records()})
+    uploaded = server.call("GET", "/v1/projects/" + real_id(ids, "<history>"), "sam")[1].get("project", {})
+    steps.append({"step": "extension flag checks", "status": 0, "body": {
+        "a project with an extension says so": uploaded.get("usesExtensions") is True,
+    }})
     step("check assets", "POST", path + "/assets/check", "sam", {"assets": [asset_name, other_name]})
     step("check invalid asset name", "POST", path + "/assets/check", "sam", {"assets": ["nope"]})
     step("check assets not a list", "POST", path + "/assets/check", "sam", {"assets": "x"})
