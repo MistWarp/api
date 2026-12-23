@@ -1,0 +1,188 @@
+import "std:testing"
+import "std:json"
+import "std:requests"
+import "std:serve"
+import "std:thread"
+import "std:cache"
+import "std:db"
+import "../../http/request-body.osl"
+import "./posts.osl"
+
+string roturBase = "http://127.0.0.1:18357"
+string mistwarpClawToken = "org-token"
+string mistwarpClawAccount = "MistWarp"
+array sentToRotur = []
+number roturStatus = 201
+boolean orgReadable = true
+string tokenAccount = "org_mw"
+number meCalls = 0
+*db.DB clawTestDb = db.open(":memory:")
+*db.Collection clawPostDocs = clawTestDb.collection("claw_posts")
+
+def putDocument(*db.Collection docs, string id, object doc) boolean (
+  void docs.deleteOne({_id: id})
+  return docs.insertOne(doc).isOk()
+)
+
+def isStudentUserId(string userId) boolean (
+  return userId.startsWith("stu_")
+)
+
+def roturOrgSnapshot(string name) object (
+  if !orgReadable (
+    return {ok: false, unavailable: true}
+  )
+  if name != "MistWarp" (
+    return {ok: false, notOrg: true}
+  )
+  return {ok: true, org: {id: "org_mw", username: "MistWarp", tier: "Plus"}, members: [{id: "u_pia", perms: ["profile"]}, {id: "u_bea", perms: ["apps"]}]}
+)
+
+def orgMemberCanPost(object snapshot, string userId, string username) boolean (
+  array members = snapshot.members.assertElse(array, [])
+  for i members.len (
+    object member = members[i].assertElse(object, {})
+    if (member.id ?? "").toStr() == userId (
+      return (member.perms ?? []).assertElse(array, []).contains("profile")
+    )
+  )
+  return false
+)
+
+def contextAs(*serve.Context c) (
+  string user = (c.header("X-Test-User") ?? "")
+  c.set("authenticated", user != "")
+  c.set("username", user)
+  c.set("userId", (c.header("X-Test-Id") ?? ""))
+  c.next()
+)
+
+def handleFakePost(*serve.Context c) (
+  object body = c.bodyJSON()
+  sentToRotur.append({auth: (c.header("Authorization") ?? ""), key: (c.header("Idempotency-Key") ?? ""), body: body})
+  if roturStatus == 401 (
+    c.json(403, {error: "Token lacks permission: posts:create", code: "permission_missing"})
+    return
+  )
+  if roturStatus == 403 (
+    c.json(403, {error: "Polls require a Plus subscription or higher", code: "tier_required"})
+    return
+  )
+  if roturStatus != 201 (
+    c.json(roturStatus, {error: "internal details"})
+    return
+  )
+  c.json(201, {id: "post_1", content: body.content, user: "MistWarp"})
+)
+
+def handleFakeMe(*serve.Context c) (
+  meCalls += 1
+  if (c.header("Authorization") ?? "") != "Bearer org-token" (
+    c.json(403, {error: "Invalid authentication credentials"})
+    return
+  )
+  c.json(200, {"sys.id": tokenAccount, username: "MistWarp"})
+)
+
+def handleReady(*serve.Context c) (
+  c.json(200, {ok: true})
+)
+
+*serve.Router fakeRotur = serve.new()
+fakeRotur.POST("/v2/posts", handleFakePost)
+fakeRotur.GET("/ready", handleReady)
+fakeRotur.GET("/v2/me", handleFakeMe)
+fakeRotur.GET("/claw/mistwarp", contextAs, handleClawPostAccess)
+fakeRotur.POST("/claw/mistwarp/posts", contextAs, handlePostAsMistWarp)
+
+def runFakeRotur() (
+  fakeRotur.run(":18357")
+)
+thread.new(runFakeRotur)
+for i 50 (
+  if requests.get(roturBase ++ "/ready").isOk() (
+    break
+  )
+  wait 0.1
+)
+
+string idempotencyKey = ""
+
+def call(string method, string path, string user, string id, object body) object (
+  object headers = {"X-Test-User": user, "X-Test-Id": id, "Content-Type": "application/json"}
+  if idempotencyKey != "" (
+    headers["Idempotency-Key"] = idempotencyKey
+  )
+  object response = if method == "GET" then requests.get(roturBase ++ path, {headers: headers}).unwrap() else requests.post(roturBase ++ path, {headers: headers, body: json.stringify(body)}).unwrap()
+  object data = json.parse(response.body, {type: "object"}).unwrap().assert(object)
+  data.status = response.status
+  return data
+)
+
+object plain = mistwarpPostBody({content: "  Hello  "})
+testing.assert(plain.ok and plain.body.content == "Hello" and plain.body.os == "MistWarp", "text is trimmed and tagged as MistWarp")
+testing.assert(!plain.body.assert(object).contains("poll") and !plain.body.assert(object).contains("attachments"), "nothing extra is sent for plain text")
+object withPoll = mistwarpPostBody({content: "", poll: ["Yes", " ", "No "]})
+testing.assert(withPoll.ok and withPoll.body.poll == "[\"Yes\",\"No\"]", "a poll goes to Rotur as a JSON list, blanks dropped")
+object withMedia = mistwarpPostBody({attachments: ["https://a.example/1.png", "https://a.example/2.png"]})
+testing.assert(withMedia.ok and withMedia.body.attachments == "https://a.example/1.png,https://a.example/2.png", "attachments go comma-separated")
+testing.assert(!mistwarpPostBody({}).ok, "an empty post is refused")
+testing.assert(!mistwarpPostBody({poll: ["Only one"]}).ok, "a poll needs two options")
+testing.assert(!mistwarpPostBody({poll: ["a", "b", "c", "d", "e", "f", "g"]}).ok, "a poll has at most six options")
+testing.assert(!mistwarpPostBody({attachments: ["http://plain.example/x.png"]}).ok, "attachments must be https")
+testing.assert(!mistwarpPostBody({attachments: ["https://a.example/x.png,https://b.example/y.png"]}).ok, "one attachment can't smuggle in a second")
+testing.assert(!mistwarpPostBody({content: "x" * 5001}).ok, "an overlong post is refused before Rotur sees it")
+
+object pia = call("GET", "/claw/mistwarp", "pia", "u_pia", {})
+testing.assert(pia.canPost == true and pia.account == "MistWarp" and pia.tier == "Plus", "a profile member of the org may post, held to the org's plan")
+object bea = call("GET", "/claw/mistwarp", "bea", "u_bea", {})
+testing.assert(bea.canPost == false, "an apps member may not")
+testing.assert(call("GET", "/claw/mistwarp", "stu", "stu_1", {}).canPost == false, "a student never may")
+
+object refused = call("POST", "/claw/mistwarp/posts", "bea", "u_bea", {content: "hi"})
+testing.assert(refused.status == 403 and sentToRotur.len == 0, "someone without the permission never reaches Rotur")
+
+object posted = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Big news", poll: ["A", "B"]})
+testing.assert(posted.status == 201 and posted.post.id == "post_1", "a member's post comes back from Rotur")
+testing.assert(sentToRotur.len == 1 and sentToRotur[1].auth == "Bearer org-token", "it is sent with MistWarp's own token")
+testing.assert(sentToRotur[1].body.content == "Big news" and sentToRotur[1].body.poll == "[\"A\",\"B\"]", "with the cleaned body")
+testing.assert(sentToRotur[1].key == "", "no Idempotency-Key is invented when the client sent none")
+object audit = clawPostDocs.findById("post_1") ?? {}
+testing.assert(audit.username == "pia" and audit.userId == "u_pia" and audit.account == "MistWarp", "who posted is recorded")
+testing.assert(meCalls == 1, "the token's account is looked up once and remembered")
+
+idempotencyKey = "draft-123_abc"
+void call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Again"})
+testing.assert(sentToRotur[-1].key == "u_pia:draft-123_abc", "the client's key reaches Rotur, scoped to the member")
+idempotencyKey = "bad key!"
+object badKey = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Again"})
+testing.assert(badKey.status == 400 and sentToRotur.len == 2, "a malformed key is refused before Rotur")
+idempotencyKey = ""
+
+number sentBefore = sentToRotur.len
+object invalid = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: ""})
+testing.assert(invalid.status == 400 and sentToRotur.len == sentBefore, "an invalid post stops here")
+
+roturStatus = 403
+object tier = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Poll", poll: ["A", "B"]})
+testing.assert(tier.status == 403 and tier.code == "tier_required" and tier.error.toStr().contains("Plus"), "Rotur's own refusal is passed on")
+roturStatus = 500
+object down = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Hi"})
+testing.assert(down.status == 503 and down.code == "rotur_unavailable" and !down.error.toStr().contains("internal"), "a Rotur failure is reported without its details")
+roturStatus = 401
+object tokenProblem = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Hi"})
+testing.assert(tokenProblem.status == 503 and !tokenProblem.error.toStr().contains("posts:create"), "a refusal of the server's own token is not shown to the member")
+roturStatus = 201
+
+orgReadable = false
+object unreadable = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Hi"})
+testing.assert(unreadable.status == 503 and call("GET", "/claw/mistwarp", "pia", "u_pia", {}).unavailable == true, "an unreadable org is reported as unavailable")
+orgReadable = true
+
+clawTokenAccountCache.delete("id")
+tokenAccount = "u_someone"
+object wrongAccount = call("GET", "/claw/mistwarp", "pia", "u_pia", {})
+testing.assert(wrongAccount.canPost == false and wrongAccount.unavailable == true, "a token for another account turns posting off")
+number before = sentToRotur.len
+object mismatch = call("POST", "/claw/mistwarp/posts", "pia", "u_pia", {content: "Hi"})
+testing.assert(mismatch.status == 503 and sentToRotur.len == before, "and nothing is sent as the wrong account")

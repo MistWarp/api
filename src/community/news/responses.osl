@@ -1,0 +1,73 @@
+export {
+  reactionSummary
+}
+
+def reactionSummary(object reactions, string username) object (
+  array hearts = []
+  if reactions.contains("heart") and reactions.heart != null (
+    hearts = reactions.heart.assert(array)
+  )
+  array brokenHearts = []
+  if reactions.contains("brokenheart") and reactions.brokenheart != null (
+    brokenHearts = reactions.brokenheart.assert(array)
+  )
+  string viewer = normalizeUsername(username)
+  string myReaction = ""
+  if stringArrayContainsUser(hearts, viewer) (
+    myReaction = "heart"
+  )
+  if stringArrayContainsUser(brokenHearts, viewer) (
+    myReaction = "brokenheart"
+  )
+  return {
+    counts: {heart: hearts.len, brokenheart: brokenHearts.len},
+    myReaction: myReaction,
+    users: {heart: hearts, brokenheart: brokenHearts}
+  }
+)
+
+def isValidNewsCategory(string category) boolean (
+  return category == "update" or category == "release" or category == "event" or category == "poll" or category == "general"
+)
+
+def newsResponse(object item, string username, boolean includeReactionUsers) object (
+  object response = item
+  object reactions = {}
+  if item.contains("reactions") and item.reactions != null (
+    reactions = item.reactions.assert(object)
+  )
+  object summary = reactionSummary(reactions, username)
+  response.reactionCounts = summary.counts
+  response.myReaction = summary.myReaction
+  if includeReactionUsers (
+    response.reactionUsers = summary.users
+  ) else (
+    if response.contains("reactionUsers") (
+      response.delete("reactionUsers")
+    )
+    if response.contains("viewHistory") (
+      response.delete("viewHistory")
+    )
+  )
+  if response.contains("reactions") (
+    response.delete("reactions")
+  )
+  if item.contains("poll") and item.poll != null (
+    object poll = item.poll.assert(object)
+    array options = poll.options.assert(array)
+    number total = 0
+    for i options.len (
+      object pollOption = options[i].assert(object)
+      array voters = pollOption.voters.assert(array)
+      pollOption.votes = voters.len
+      pollOption.voted = stringArrayContainsUser(voters, username)
+      pollOption.voters = []
+      total += voters.len
+      options[i] = pollOption
+    )
+    poll.options = options
+    poll.total = total
+    response.poll = poll
+  )
+  return response
+)

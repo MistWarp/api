@@ -1,0 +1,38 @@
+export {
+  addActivity,
+  loadActivity
+}
+
+def loadActivity(string username) array (
+  string key = normalizeUsername(username)
+  if !isSafePathPart(key) (
+    return []
+  )
+  auto res = readFile(activityDir ++ key ++ ".json")
+  if !res.ok (
+    return []
+  )
+  object data = res.data.assert(object)
+  return data.items.assert(array)
+)
+
+def addActivity(string username, string activityType, object extra) (
+  string key = normalizeUsername(username)
+  if !isSafePathPart(key) (
+    return
+  )
+  object item = {type: activityType, actor: key, created: timestamp}
+  array extraKeys = extra.getKeys()
+  for i extraKeys.len (
+    string k = extraKeys[i].toStr()
+    item[k] = extra[k]
+  )
+  array items = [item]
+  array existing = loadActivity(key)
+  for i existing.len (
+    if items.len < 50 (
+      items.append(existing[i])
+    )
+  )
+  writeFile(activityDir ++ key ++ ".json", {items: items})
+)

@@ -1,0 +1,148 @@
+export {
+  commentPage,
+  commentResponse
+}
+
+def commentAuthorShadowed(object comment) boolean (
+  return userShadowBanned((comment.author ?? "").toStr())
+)
+
+def commentResponse(object comment, string username) object (
+  object reactions = {}
+  if comment.contains("reactions") and comment.reactions != null (
+    reactions = comment.reactions.assert(object)
+  )
+  object summary = reactionSummary(reactions, username)
+  comment.reactionCounts = summary.counts
+  comment.myReaction = summary.myReaction
+  if comment.contains("reactions") (
+    comment.delete("reactions")
+  )
+  if comment.contains("donationPaymentId") (
+    comment.delete("donationPaymentId")
+  )
+  return comment
+)
+
+def issueThreads(array comments, array roots, string filter, number wantedNumber) object (
+  array issueRoots = []
+  object issueIds = {}
+  for i roots.len (
+    object root = roots[i].assert(object)
+    if commentMatchesIssueFilter(root, filter, wantedNumber) (
+      issueRoots.append(root)
+      issueIds[root.id.toStr()] = true
+    )
+  )
+  array threadComments = []
+  for i comments.len (
+    object comment = comments[i].assert(object)
+    string rootId = comment.id.toStr()
+    if commentParentId(comment) != "" (
+      rootId = commentParentId(comment)
+    )
+    if issueIds.contains(rootId) (
+      threadComments.append(comment)
+    )
+  )
+  return {comments: threadComments, roots: issueRoots}
+)
+
+def commentPage(array allComments,*serve.Context c) object (
+  array comments = commentsVisibleTo(allComments, c)
+  for i comments.len (
+    comments[i] = commentResponse(comments[i].assert(object), contextString(c, "username"))
+  )
+  array roots = []
+  for i comments.len (
+    object comment = comments[i].assert(object)
+    if commentParentId(comment) == "" (
+      roots.append(comment)
+    )
+  )
+  object issueCounts = commentIssueCounts(roots)
+  string issueFilter = (c.query("issue") ?? "")
+  if validIssueFilter(issueFilter) (
+    object threads = issueThreads(comments, roots, issueFilter, c.queryInt("number", 0))
+    comments = threads.comments.assert(array)
+    roots = threads.roots.assert(array)
+  )
+  if (c.query("sort") ?? "") == "donations" (
+    for i roots.len (
+      object root = roots[i].assert(object)
+      if !root.contains("donationAmount") or root.donationAmount == null (
+        root.donationAmount = 0
+        roots[i] = root
+      )
+    )
+    roots.sortBy("donationAmount", "descending")
+  ) else (
+    roots.sortBy("created", "descending")
+  )
+  array pinnedRoots = []
+  array normalRoots = []
+  for i roots.len (
+    object root = roots[i].assert(object)
+    if isCommentPinned(root) (
+      pinnedRoots.append(root)
+    ) else (
+      normalRoots.append(root)
+    )
+  )
+  if pinnedRoots.len > 0 (
+    pinnedRoots.sortBy("pinnedAt", "descending")
+    array ordered = []
+    for i pinnedRoots.len (
+      ordered.append(pinnedRoots[i])
+    )
+    for i normalRoots.len (
+      ordered.append(normalRoots[i])
+    )
+    roots = ordered
+  )
+  number totalRoots = roots.len
+  number requestedLimit = c.queryInt("limit", 0)
+  if requestedLimit <= 0 or c.queryBool("all", false) (
+    return {comments: comments, totalRoots: totalRoots, nextOffset: totalRoots, issueCounts: issueCounts}
+  )
+  number offset = clampNumber(c.queryInt("offset", 0), 0, totalRoots)
+  number limit = clampNumber(requestedLimit, 1, 100)
+  array selectedRoots = paginate(roots, offset, limit)
+  object selected = {}
+  for i selectedRoots.len (
+    selected[selectedRoots[i].id.toStr()] = true
+  )
+  string anchor = (c.query("anchor") ?? "")
+  if anchor != "" (
+    string anchorRoot = ""
+    for i comments.len (
+      object comment = comments[i].assert(object)
+      if comment.id.toStr() == anchor (
+        anchorRoot = comment.id.toStr()
+        if commentParentId(comment) != "" (
+          anchorRoot = commentParentId(comment)
+        )
+      )
+    )
+    if anchorRoot != "" (
+      selected[anchorRoot] = true
+    )
+  )
+  array page = []
+  for i comments.len (
+    object comment = comments[i].assert(object)
+    string rootId = comment.id.toStr()
+    if commentParentId(comment) != "" (
+      rootId = commentParentId(comment)
+    )
+    if selected.contains(rootId) (
+      page.append(comment)
+    )
+  )
+  return {
+    comments: page,
+    totalRoots: totalRoots,
+    nextOffset: clampNumber(offset + limit, 0, totalRoots),
+    issueCounts: issueCounts
+  }
+)

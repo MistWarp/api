@@ -1,0 +1,86 @@
+export {
+  handlePublishProject,
+  handleUnpublishProject
+}
+
+def handlePublishProject(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canEditProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
+  if projectMustStayPrivate(project) (
+    c.forbidden("classroom projects stay private")
+    return
+  )
+  if refuseIfHiddenByModerator(project, c) (
+    return
+  )
+  if project.shared == true and projectVisibility(project) == "public" (
+    c.json(200, {ok: true, project: projectResponse(project, c)})
+    return
+  )
+
+  string blockedExtension = projectBlockedExtension(project)
+  if blockedExtension != "" (
+    c.badRequest("remove the blocked extension before sharing: " ++ blockedExtension)
+    return
+  )
+
+  boolean everUploaded = project.lastUploadAt.toNum() > 0
+  everUploaded = everUploaded or (project.contains("pendingJson") and project.pendingJson == true)
+  if !everUploaded (
+    c.badRequest("upload the project before publishing")
+    return
+  )
+
+  boolean firstShare = project.sharedAt.toNum() == 0
+  project.shared = true
+  project.visibility = "public"
+  if firstShare (
+    project.sharedAt = timestamp
+  )
+  project.edited = timestamp
+  saveProject(project)
+  upsertIndexEntry(project)
+  thread.new(warmShareCard, project.id.toStr())
+  if firstShare (
+    projectFirstShared(project)
+  )
+  c.json(200, {ok: true, project: projectResponse(project, c)})
+)
+
+def handleUnpublishProject(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canEditProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
+  if project.shared != true and projectVisibility(project) == "private" (
+    c.json(200, {ok: true, project: projectResponse(project, c)})
+    return
+  )
+
+  project.shared = false
+  project.visibility = "private"
+  project.edited = timestamp
+  project.viewKey = randomString(16)
+  saveProject(project)
+  upsertIndexEntry(project)
+  object profile = loadProfile(project.owner.toStr())
+  if profile.featuredProject.toStr() == project.id.toStr() (
+    profile.featuredProject = ""
+    saveProfile(profile)
+  )
+  c.json(200, {ok: true, project: projectResponse(project, c)})
+)

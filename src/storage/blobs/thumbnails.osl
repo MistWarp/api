@@ -1,0 +1,168 @@
+import "./snapshots.osl"
+
+export {
+  handleGetThumbnail,
+  keyedThumbUrlFor,
+  removeThumbnail,
+  thumbnailFileFor,
+  thumbnailPath,
+  thumbUrlFor,
+  viewerThumbEntries,
+  viewerThumbUrlFor
+}
+
+def thumbnailPath(string id) string (
+  return thumbnailsDir ++ id ++ ".png"
+)
+
+def handleGetThumbnail(*serve.Context c) (
+  string file = c.param("file")
+  string id = file.replace(".png", "")
+  if !file.endsWith(".png") or !isSafePathPart(id) or !fs.exists(thumbnailsDir ++ file) (
+    thumbnailNotFound(c)
+    return
+  )
+  boolean isPublic = id.startsWith("space-")
+  if !isPublic (
+    string given = (c.query("k") ?? "")
+    object access = thumbnailAccess(id, given != "")
+    if !access.found or access.ownerBanned (
+      thumbnailNotFound(c)
+      return
+    )
+    isPublic = access.isPublic
+    if !isPublic and !thumbnailKeyMatches(thumbnailSecret, id, access.viewKey.toStr(), given) (
+      thumbnailNotFound(c)
+      return
+    )
+  )
+  object headers = thumbnailCacheHeaders(isPublic)
+  c.setHeader("Cache-Control", headers.cache.toStr())
+  c.setHeader("CDN-Cache-Control", headers.cdn.toStr())
+  string source = thumbnailsDir ++ file
+  string sized = thumbnails.Variant(source, smallThumbnailsDir, id, (c.query("w") ?? ""))
+  if sized != source (
+    c.setHeader("Content-Type", thumbnails.ContentType(sized))
+  )
+  c.setHeader("X-Content-Type-Options", "nosniff")
+  c.file(sized)
+)
+
+def removeThumbnail(string id) (
+  void fs.remove(thumbnailPath(id))
+  thumbnails.Remove(smallThumbnailsDir, id)
+)
+
+def thumbnailAccess(string id, boolean hasKey) object (
+  object entry = (projectSearchDocs.findById(id) ?? {})
+  if entry.len > 0 and projectOwnerBanned(entry) (
+    return {found: true, ownerBanned: true, isPublic: false, viewKey: ""}
+  )
+  if entry.len > 0 and thumbnailIsPublic(projectVisibility(entry), false) (
+    return {found: true, ownerBanned: false, isPublic: true, viewKey: ""}
+  )
+  if entry.len > 0 and !hasKey (
+    return {found: true, ownerBanned: false, isPublic: false, viewKey: ""}
+  )
+  auto loaded = loadProject(id)
+  if loaded.ok (
+    object project = loaded.project.assert(object)
+    return {found: true, ownerBanned: projectOwnerBanned(project), isPublic: thumbnailIsPublic(projectVisibility(project), false), viewKey: projectViewKey(project)}
+  )
+  auto trashed = readFile(trashDir ++ id ++ ".json")
+  if trashed.ok (
+    return {found: true, ownerBanned: false, isPublic: false, viewKey: projectViewKey(trashed.data.assert(object))}
+  )
+  return {found: false, ownerBanned: false, isPublic: false, viewKey: ""}
+)
+
+def thumbnailNotFound(*serve.Context c) (
+  c.setHeader("Cache-Control", "no-store")
+  c.setHeader("CDN-Cache-Control", "no-store")
+  c.notFound("thumbnail not found")
+)
+
+def thumbUrlFor(object project) string (
+  object source = thumbnailSource(project, 0)
+  if source.len == 0 (
+    return ""
+  )
+  return appURL ++ "/thumbnails/" ++ source.id.toStr() ++ ".png?v=" ++ source.edited.toStr()
+)
+
+def thumbnailFileFor(object project) string (
+  object source = thumbnailSource(project, 0)
+  return if source.len == 0 then "" else thumbnailPath(source.id.toStr())
+)
+
+def viewerThumbUrlFor(object project) string (
+  if thumbnailIsPublic(projectVisibility(project), false) (
+    return thumbUrlFor(project)
+  )
+  return keyedThumbUrlFor(project)
+)
+
+def keyedThumbUrlFor(object project) string (
+  string id = project.id.toStr()
+  if !fs.exists(thumbnailPath(id)) (
+    return thumbUrlFor(project)
+  )
+  return appURL ++ "/thumbnails/" ++ id ++ ".png?v=" ++ project.edited.toStr() ++ "&k=" ++ thumbnailKey(thumbnailSecret, id, projectViewKey(project))
+)
+
+def viewerThumbEntries(array entries) array (
+  array out = []
+  for i entries.len (
+    object entry = entries[i].assertElse(object, {})
+    auto loaded = {ok: false}
+    if !thumbnailIsPublic(projectVisibility(entry), false) (
+      loaded = loadProject(entry.id.toStr())
+    )
+    if loaded.ok (
+      object keyed = entry.clone()
+      keyed.thumbUrl = viewerThumbUrlFor(loaded.project.assert(object))
+      out.append(keyed)
+    ) else (
+      out.append(entry)
+    )
+  )
+  return out
+)
+
+def thumbnailSource(object project, number hops) object (
+  string id = project.id.toStr()
+  if fs.exists(thumbnailPath(id)) (
+    return project
+  )
+
+  if hops >= 100 or !project.contains("remixParent") or project.remixParent.toStr() == "" (
+    return {}
+  )
+
+  string parentId = project.remixParent.toStr()
+  if parentId == id (
+    return {}
+  )
+  auto parentResult = loadProject(parentId)
+  if !parentResult.ok (
+    return {}
+  )
+  object parentProject = parentResult.project.assert(object)
+  if !thumbnailIsPublic(projectVisibility(parentProject), projectOwnerBanned(parentProject)) (
+    return {}
+  )
+  return thumbnailSource(parentProject, hops + 1)
+)
+
+def isUntouchedRemix(object project) boolean (
+  if !project.contains("remixParent") or project.remixParent.toStr() == "" (
+    return false
+  )
+  if project.contains("inheritedJson") and project.inheritedJson == true (
+    return project.created.toNum() == project.edited.toNum()
+  )
+  if project.contains("lastUploadAt") and project.lastUploadAt.toNum() > 0 (
+    return project.created.toNum() == project.edited.toNum()
+  )
+  return false
+)

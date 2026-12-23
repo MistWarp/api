@@ -1,0 +1,172 @@
+export {
+  projectOwnerId
+}
+
+*cache.Cache projectStorageSummaries = cache.new({capacity: 200000, ttl: 86400000})
+
+def projectOwnerId(object project) string (
+  string ownerId = (project.ownerId ?? "").toStr()
+  if ownerId == "" and project.contains("owner") and project.owner != null (
+    ownerId = userIdForUsername(project.owner.toStr())
+  )
+  return ownerId
+)
+
+def storedProjectSummary(string path, object assetSizes) object (
+  if !fs.exists(path) (
+    return {}
+  )
+  object stat = fs.stat(path)
+  string stamp = (stat.modTime ?? 0).toStr() ++ ":" ++ (stat.size ?? 0).toStr()
+  if projectStorageSummaries.has(path) (
+    object cached = projectStorageSummaries.get(path).assertElse(object, {})
+    if (cached.stamp ?? "").toStr() == stamp (
+      return cached
+    )
+  )
+  auto loaded = readFile(path)
+  if !loaded.ok (
+    return {}
+  )
+  object project = loaded.data.assertElse(object, {})
+  object entry = {
+    stamp: stamp,
+    id: (project.id ?? "").toStr(),
+    ownerId: projectOwnerId(project),
+    owner: (project.owner ?? "").toStr(),
+    summary: projectStorageSummary(project, assetSizes)
+  }
+  projectStorageSummaries.set(path, entry)
+  return entry
+)
+
+def storedFor(object stored, string userId, string username) boolean (
+  if stored.len == 0 (
+    return false
+  )
+  string storedId = (stored.ownerId ?? "").toStr()
+  if storedId != "" (
+    return storedId == userId
+  )
+  return username != "" and normalizeUsername((stored.owner ?? "").toStr()) == normalizeUsername(username)
+)
+
+def addReleaseBlobs(string projectId, object summary) object (
+  array releases = releaseDocs.where("projectId", "==", projectId).all()
+  for i releases.len (
+    object release = releases[i].assertElse(object, {})
+    string key = (release.jsonKey ?? "").toStr()
+    if key != "" (
+      summary = addReleaseBlob(summary, key, releaseJsonBytes(release, summary))
+    ) else (
+      string legacyPath = releasesDir ++ (release["_id"] ?? "").toStr().replace(":", "-") ++ ".json"
+      if fs.exists(legacyPath) (
+        summary = addReleaseBlob(summary, "release:" ++ (release["_id"] ?? "").toStr(), fs.size(legacyPath).unwrapOr(0))
+      )
+    )
+  )
+  return summary
+)
+
+def releaseJsonBytes(object release, object summary) number (
+  if release.contains("jsonBytes") and release.jsonBytes != null (
+    return release.jsonBytes.toNum()
+  )
+  string key = (release.jsonKey ?? "").toStr()
+  object jsonBlobs = (summary.json ?? {}).assertElse(object, {})
+  if jsonBlobs.contains(key) (
+    return jsonBlobs[key].toNum()
+  )
+  string path = localBlobPath(key)
+  if fs.exists(path) (
+    return fs.size(path).unwrapOr(0)
+  )
+  return 0
+)
+
+def ownerStorageTotals(string userId, object changes) object (
+  object assetSizes = loadAssetsIndex().assets.assertElse(object, {})
+  string username = usernameForId(userId)
+  object byId = {}
+  array entries = projectSearchDocs.where("ownerId", "==", userId).all()
+  if username != "" (
+    entries ++= ownerIndexEntries(username, true)
+  )
+  for i entries.len (
+    string id = (entries[i].assertElse(object, {}).id ?? "").toStr()
+    if isSafePathPart(id) and !byId.contains(id) (
+      object stored = storedProjectSummary(projectsDir ++ id ++ ".json", assetSizes)
+      if storedFor(stored, userId, username) (
+        byId[id] = stored.summary
+      )
+    )
+  )
+  array trashFiles = fs.readDir(trashDir).unwrapOr([])
+  for i trashFiles.len (
+    string file = trashFiles[i].toStr()
+    if file.endsWith(".json") (
+      object stored = storedProjectSummary(trashDir ++ file, assetSizes)
+      if storedFor(stored, userId, username) (
+        byId[stored.id.toStr()] = stored.summary
+      )
+    )
+  )
+  object swapped = (changes.projects ?? {}).assertElse(object, {})
+  for id of swapped (
+    byId[id] = swapped[id]
+  )
+  array summaries = []
+  for id of byId (
+    summaries.append(addReleaseBlobs(id, byId[id].assertElse(object, {})))
+  )
+  array backpack = loadBackpackItems(userId)
+  backpack ++= (changes.backpack ?? []).assertElse(array, [])
+  return storageTotals(summaries, assetSizes, backpack)
+)
+
+def everyoneStorageTotals() object (
+  object assetSizes = loadAssetsIndex().assets.assertElse(object, {})
+  object summariesByOwner = {}
+  array directories = [projectsDir, trashDir]
+  for d directories.len (
+    string directory = directories[d].toStr()
+    array files = fs.readDir(directory).unwrapOr([])
+    for i files.len (
+      string file = files[i].toStr()
+      if file.endsWith(".json") (
+        object stored = storedProjectSummary(directory ++ file, assetSizes)
+        string ownerId = (stored.ownerId ?? "").toStr()
+        if stored.len > 0 and usesRoturStorage(ownerId) (
+          if !summariesByOwner.contains(ownerId) (
+            summariesByOwner[ownerId] = {}
+          )
+          object owned = summariesByOwner[ownerId].assertElse(object, {})
+          owned[stored.id.toStr()] = stored.summary
+          summariesByOwner[ownerId] = owned
+        )
+      )
+    )
+  )
+  array people = summariesByOwner.getKeys()
+  array known = loadUserIds().users.assertElse(object, {}).getKeys()
+  for i known.len (
+    string userId = known[i].toStr()
+    if usesRoturStorage(userId) and !people.contains(userId) (
+      people.append(userId)
+    )
+  )
+  object totals = {}
+  for i people.len (
+    string userId = people[i].toStr()
+    object owned = (summariesByOwner[userId] ?? {}).assertElse(object, {})
+    array summaries = []
+    for id of owned (
+      summaries.append(addReleaseBlobs(id, owned[id].assertElse(object, {})))
+    )
+    object mine = storageTotals(summaries, assetSizes, loadBackpackItems(userId))
+    if mine.projects.toNum() + mine.assets.toNum() + mine.backpack.toNum() > 0 (
+      totals[userId] = mine
+    )
+  )
+  return totals
+)

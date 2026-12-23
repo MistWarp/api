@@ -1,0 +1,101 @@
+export {
+  handleCreateSpace
+}
+
+def handleCreateSpace(*serve.Context c) (
+  object body = requestJSON(c)
+  object owner = creationOwner(c, body, "spaces")
+  if !owner.ok (
+    c.json(owner.status.toNum(), {ok: false, code: owner.code, error: owner.error})
+    return
+  )
+  number ownedSpaces = spaceDocs.where("ownerId", "==", owner.ownerId.toStr()).count()
+  if !contextBool(c, "isAdmin") and ownedSpaces >= mistwarpBenefitsForUserId(owner.ownerId.toStr()).maxSpaces.toNum() (
+    c.json(413, {ok: false, error: "space limit reached; delete a space or upgrade your plan"})
+    return
+  )
+  string title = body.title.toStr().strip()
+  string kind = body.kind.toStr().toLower().strip()
+  if title == "" or title.len > 100 (
+    c.badRequest("title must be between 1 and 100 characters")
+    return
+  )
+  if !validSpaceKind(kind) (
+    c.badRequest("invalid space type")
+    return
+  )
+  string visibility = "public"
+  if body.contains("visibility") (
+    visibility = body.visibility.toStr().toLower()
+  )
+  if !validSpaceVisibility(visibility) (
+    c.badRequest("invalid visibility")
+    return
+  )
+  string description = ""
+  if body.contains("description") (
+    description = body.description.toStr().strip()
+  )
+  if description.len > 5000 (
+    c.badRequest("description is too long")
+    return
+  )
+  number startsAt = 0
+  number endsAt = 0
+  if body.contains("startsAt") (
+    startsAt = body.startsAt.toNum()
+  )
+  if body.contains("endsAt") (
+    endsAt = body.endsAt.toNum()
+  )
+  if kind == "challenge" and (startsAt <= 0 or endsAt <= startsAt) (
+    c.badRequest("challenge dates must be in order")
+    return
+  )
+  string votingMode = "judges"
+  if body.contains("votingMode") (
+    votingMode = body.votingMode.toStr().toLower().strip()
+  )
+  if votingMode != "judges" and votingMode != "audience" (
+    c.badRequest("invalid voting mode")
+    return
+  )
+  string id = "s" ++ randomString(12)
+  object space = {
+    _id: id,
+    title: title,
+    description: description,
+    kind: kind,
+    visibility: visibility,
+    owner: owner.owner,
+    ownerId: owner.ownerId,
+    ownerType: owner.ownerType,
+    managers: [],
+    curatorInvites: [],
+    projects: [],
+    followers: [],
+    likes: [],
+    brokenHearts: [],
+    openSubmissions: body.contains("openSubmissions") and body.openSubmissions == true,
+    startsAt: startsAt,
+    endsAt: endsAt,
+    judgingEndsAt: endsAt + 604800000,
+    theme: "",
+    rules: "",
+    criteria: [{id: "overall", name: "Overall", description: "How strong is the entry as a whole?", weight: 1}],
+    judges: [],
+    judgeInvites: [],
+    scores: [],
+    audienceVotes: [],
+    submissions: [],
+    participants: [],
+    commentCount: 0,
+    communityVoting: false,
+    votingMode: votingMode,
+    resultsPublishedAt: 0,
+    created: timestamp,
+    edited: timestamp
+  }
+  putSpaceDocument(space)
+  c.json(201, {ok: true, space: spaceResponse(space, c)})
+)

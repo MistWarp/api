@@ -1,0 +1,343 @@
+export {
+  completeNativePull,
+  handleMergePull,
+  pullTargetBranchRefusal
+}
+
+def pullMergeRefusesBeforePrepare(object branchRefusal) boolean (
+  return branchRefusal.len > 0 and (branchRefusal.code ?? "").toStr() != "target_branch_missing"
+)
+
+def pullMergeAlreadyMerged(object prepared) boolean (
+  return prepared.ok == true and (prepared.alreadyMerged ?? false) == true
+)
+
+def handleMergePull(*serve.Context c) (
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 or pull.state.toStr() != "open" (
+    c.notFound("open pull request not found")
+    return
+  )
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canEditProject(res.project.assert(object), c) (
+    c.forbidden("only the project owner can merge")
+    return
+  )
+  object target = res.project.assert(object)
+  auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+  if !sourceResult.ok (
+    c.notFound("source project not found")
+    return
+  )
+  object source = sourceResult.project.assert(object)
+  if !canInspectPullWithSource(pull, target, source, c) (
+    c.forbidden("project source is restricted to its owner")
+    return
+  )
+  string currentTargetHead = projectGitHead(target)
+  object branchRefusal = pullTargetBranchRefusal(pull, target)
+  if pullMergeRefusesBeforePrepare(branchRefusal) (
+    c.json(409, branchRefusal)
+    return
+  )
+  string sourceHead = livePullHead(pull, source)
+  string targetWorkspacePath = cachedProjectWorkspacePath(target)
+  string sourceWorkspacePath = cachedProjectWorkspacePath(source)
+  if targetWorkspacePath == "" or sourceWorkspacePath == "" (
+    if branchRefusal.len > 0 (
+      c.json(409, branchRefusal)
+      return
+    )
+    c.internalError("could not assemble pull request history")
+    return
+  )
+  object prepared = preparePullMerge(pull, targetWorkspacePath, currentTargetHead, sourceWorkspacePath, sourceHead)
+  if pullMergeAlreadyMerged(prepared) (
+    closeAlreadyMergedPullLocked(c, pull, target.id.toStr(), currentTargetHead, sourceHead)
+    return
+  )
+  if branchRefusal.len > 0 (
+    c.json(409, branchRefusal)
+    return
+  )
+  if prepared.ok != true (
+    c.json(409, {ok: false, error: prepared.error.toStr(), code: "pull_merge_unavailable"})
+    return
+  )
+  object merge = prepared
+  if projectUncommittedSummary(target).len > 0 (
+    c.json(409, {ok: false, error: "Commit the changes saved in this project before merging this pull request.", code: "uncommitted_changes"})
+    return
+  )
+  boolean sourceClean = projectUncommittedSummary(source).len == 0
+  if (merge.fastForward ?? false) == true and sourceClean and sourceHead == projectGitHead(source) (
+    object merged = fastForwardPullLocked(c, pull, target, source, targetWorkspacePath, sourceWorkspacePath, currentTargetHead, sourceHead)
+    if merged.ok != true (
+      return
+    )
+    target = merged.target.assert(object)
+    string previousJsonKey = merged.previousJsonKey.toStr()
+    array previousWorkspaceKeys = merged.previousWorkspaceKeys.assert(array)
+    if previousJsonKey != target.jsonKey.toStr() (
+      removeProjectStorageKeyIfOrphaned(previousJsonKey, target.id.toStr(), false)
+    )
+    array keptWorkspaceKeys = projectWorkspaceKeys(target)
+    for i previousWorkspaceKeys.len (
+      string previousWorkspaceKey = previousWorkspaceKeys[i].toStr()
+      if !keptWorkspaceKeys.contains(previousWorkspaceKey) (
+        removeProjectStorageKeyIfOrphaned(previousWorkspaceKey, target.id.toStr(), true)
+      )
+    )
+    c.json(200, {ok: true, merged: true, fastForward: true, pull: pullResponse(pullDocument(target.id.toStr(), pull.index.toStr())), head: projectGitHead(target)})
+    return
+  )
+  recordPreparedPullHead(target.id.toStr(), pull.index.toStr(), sourceHead)
+  c.json(200, {
+    ok: true,
+    merged: false,
+    pull: livePullResponse(pull, (merge.baseHead ?? pull.baseCommit ?? "").toStr(), sourceHead),
+    merge: merge,
+    expectedHead: currentTargetHead,
+    expectedRevision: projectSaveRevision(target),
+    sourceHead: sourceHead,
+    targetProjectId: target.id,
+    sourceProjectId: source.id
+  })
+)
+
+def pullTargetBranchRefusal(object pull, object target) object (
+  string targetBranch = pullTargetBranch(pull)
+  string code = pullTargetBranchRefusalCode(targetBranch, projectCurrentBranch(target), projectBranchNames(target))
+  if code == "target_branch_changed" (
+    return {ok: false, error: "Switch this project to the " ++ targetBranch ++ " branch before merging this pull request.", code: code, branch: targetBranch}
+  )
+  if code == "target_branch_missing" (
+    return {ok: false, error: "This pull request targets the " ++ targetBranch ++ " branch, which no longer exists.", code: code, branch: targetBranch}
+  )
+  return {}
+)
+
+def recordPreparedPullHead(string targetId, string pullIndex, string sourceHead) (
+  string saveLock = "project-history-" ++ targetId
+  sync.lock(saveLock)
+  defer sync.unlock(saveLock)
+  string pullLock = "pull-comment-count:" ++ targetId ++ ":" ++ pullIndex
+  sync.lock(pullLock)
+  defer sync.unlock(pullLock)
+  object latest = pullDocument(targetId, pullIndex)
+  if latest.len == 0 or (latest.state ?? "").toStr() != "open" or (latest.preparedSourceHead ?? "").toStr() == sourceHead (
+    return
+  )
+  latest.preparedSourceHead = sourceHead
+  putDocument(pullDocs, latest["_id"].toStr(), latest)
+)
+
+def closeAlreadyMergedPullLocked(*serve.Context c, object pull, string targetId, string expectedHead, string sourceHead) (
+  string saveLock = "project-history-" ++ targetId
+  sync.lock(saveLock)
+  defer sync.unlock(saveLock)
+  auto latestResult = loadProject(targetId)
+  if !latestResult.ok or projectGitHead(latestResult.project.assert(object)) != expectedHead (
+    c.json(409, {ok: false, error: "This project changed while the merge was processing. Merge again to include the latest changes.", code: "head_changed"})
+    return
+  )
+  object latest = latestResult.project.assert(object)
+  if !completeNativePull(latest, pull.index.toStr(), expectedHead, sourceHead, canEditProject(latest, c)) (
+    if (pullDocument(targetId, pull.index.toStr()).state ?? "").toStr() == "open" (
+      c.internalError("these changes are already in this project, but the pull request could not be closed")
+      return
+    )
+    c.json(409, {ok: false, error: "the pull request is no longer open", code: "pull_not_open"})
+    return
+  )
+  c.json(200, {ok: true, merged: true, alreadyMerged: true, pull: pullResponse(pullDocument(targetId, pull.index.toStr())), head: expectedHead})
+)
+
+def preparePullMerge(object pull, string targetWorkspacePath, string targetHead, string sourceWorkspacePath, string sourceHead) object (
+  string fallback = "the pull request could not be merged on the server"
+  auto parsed = json.parse(gitinspection.PrepareRemixMergeJSON(targetWorkspacePath, targetHead, sourceWorkspacePath, sourceHead, "target", "pull request"), {type: "object"})
+  if !parsed.isErr() and parsed.unwrap().assert(object).ok == true (
+    return parsed.unwrap().assert(object)
+  )
+  string failureMessage = if parsed.isErr() then fallback else (parsed.unwrap().assert(object).error ?? fallback).toStr()
+  string storedBase = (pull.baseCommit ?? "").toStr()
+  if !validGitObjectId(storedBase) (
+    return {ok: false, error: failureMessage}
+  )
+  auto storedParsed = json.parse(gitinspection.PrepareMergeJSON(targetWorkspacePath, targetHead, sourceWorkspacePath, sourceHead, storedBase), {type: "object"})
+  if storedParsed.isErr() or storedParsed.unwrap().assert(object).ok != true (
+    return {ok: false, error: failureMessage}
+  )
+  return storedParsed.unwrap().assert(object)
+)
+
+def fastForwardPullLocked(*serve.Context c, object pull, object target, object source, string targetWorkspacePath, string sourceWorkspacePath, string currentTargetHead, string currentSourceHead) object (
+  string lockName = "project-history-" ++ target.id.toStr()
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto latestTargetResult = loadProject(target.id.toStr())
+  auto latestSourceResult = loadProject(source.id.toStr())
+  if !latestTargetResult.ok or !latestSourceResult.ok or projectGitHead(latestTargetResult.project.assert(object)) != currentTargetHead or projectGitHead(latestSourceResult.project.assert(object)) != currentSourceHead (
+    c.json(409, {ok: false, error: "a project changed while this merge was processing", code: "head_changed"})
+    return {ok: false}
+  )
+  target = latestTargetResult.project.assert(object)
+  source = latestSourceResult.project.assert(object)
+  if projectUncommittedSummary(target).len > 0 or projectUncommittedSummary(source).len > 0 (
+    c.json(409, {ok: false, error: "Commit the changes saved in this project before merging this pull request.", code: "uncommitted_changes"})
+    return {ok: false}
+  )
+  object sourceJsonSnapshot = ensureProjectJsonSnapshot(source)
+  if !sourceJsonSnapshot.ok (
+    c.internalError("could not prepare the source project")
+    return {ok: false}
+  )
+  source = sourceJsonSnapshot.project.assert(object)
+  object sourceWorkspaceSnapshots = ensureProjectWorkspaceSnapshots(source)
+  if !sourceWorkspaceSnapshots.ok (
+    c.internalError("could not prepare the source project history")
+    return {ok: false}
+  )
+  source = sourceWorkspaceSnapshots.project.assert(object)
+  string mergeArchivePath = tmpDir ++ target.id.toStr() ++ "." ++ randomString(8) ++ ".pull-merge.mwp"
+  string targetBranch = if target.contains("gitBranch") and target.gitBranch != null then target.gitBranch.toStr() else "main"
+  string targetRemixParent = if target.contains("remixParent") and target.remixParent != null then target.remixParent.toStr() else ""
+  string targetBaseCommit = if target.contains("remixBaseCommit") and target.remixBaseCommit != null then target.remixBaseCommit.toStr() else ""
+  string targetId = target.id.toStr()
+  string mergeAuthor = normalizeUsername(contextString(c, "username"))
+  string mergeMessage = "Merge pull request #" ++ pull.index.toStr()
+  number mergeTimestamp = timestamp
+  string mergeArchiveJson = gitinspection.CreateFastForwardMergeArchiveJSON(targetWorkspacePath, currentTargetHead, sourceWorkspacePath, currentSourceHead, mergeArchivePath, targetId, targetRemixParent, targetBaseCommit, targetBranch, mergeAuthor, mergeMessage, mergeTimestamp / 1000)
+  auto parsedMergeArchive = json.parse(mergeArchiveJson, {type: "object"})
+  if parsedMergeArchive.isErr() or parsedMergeArchive.unwrap().assert(object).ok != true or !fs.exists(mergeArchivePath) (
+    void fs.remove(mergeArchivePath)
+    c.internalError("could not create the pull request merge commit")
+    return {ok: false}
+  )
+  object mergeArchiveResult = parsedMergeArchive.unwrap().assert(object)
+  object mergeArchiveGit = mergeArchiveResult.manifest.assert(object)
+  byte[] mergeArchiveBody = fs.readFileBytes(mergeArchivePath).unwrapOr("".toBytes())
+  void fs.remove(mergeArchivePath)
+  object checkedHistory = validateUploadedHistory(target, mergeArchiveBody, json.stringify(mergeArchiveGit), currentTargetHead)
+  if !checkedHistory.ok (
+    c.json(409, {ok: false, code: "invalid_workspace", error: checkedHistory.error})
+    return {ok: false}
+  )
+  mergeArchiveBody = checkedHistory.data.assert(byte[])
+  mergeArchiveGit = checkedHistory.manifest.assert(object)
+  if mergeArchiveBody.len > maxWorkspaceBytes (
+    c.json(413, {ok: false, error: "MistWarp project history exceeds the 90 MB limit", code: "workspace_too_large"})
+    return {ok: false}
+  )
+  string mergeArchiveKey = projectWorkspaceSnapshotKey(contentHash(mergeArchiveBody))
+  if !stageR2Blob(mergeArchiveKey, mergeArchiveBody, "application/x-mistwarp-project", "") (
+    c.internalError("could not store the pull request merge history")
+    return {ok: false}
+  )
+  string previousJsonKey = target.jsonKey.toStr()
+  array previousWorkspaceKeys = projectWorkspaceKeys(target)
+  array previousExtensions = storedProjectExtensions(target)
+  target.jsonKey = source.jsonKey
+  target.jsonGzip = true
+  target.inheritedJson = true
+  target.pendingJson = false
+  target.workspaceKey = mergeArchiveKey
+  target.workspaceLayers = [mergeArchiveKey]
+  target.historyBytes = mergeArchiveBody.len
+  target.gitHead = mergeArchiveGit.head
+  target.gitBranch = mergeArchiveGit.branch
+  target.gitCommits = mergeArchiveGit.commits
+  target.gitGraph = mergeArchiveGit.graph
+  target.assets = source.assets
+  target.sizeBytes = projectSizeBytes(source)
+  target.edited = timestamp
+  target.lastUploadAt = timestamp
+  if source.contains("jsonBytes") (
+    target.jsonBytes = source.jsonBytes
+  )
+  if source.contains("storedJsonBytes") (
+    target.storedJsonBytes = source.storedJsonBytes
+  )
+  if source.contains("assetBytes") (
+    target.assetBytes = source.assetBytes
+  )
+  if source.contains("extensions") (
+    target.extensions = source.extensions
+  ) else (
+    target.extensions = []
+  )
+  target.extensionsIndexed = source.contains("extensionsIndexed") and source.extensionsIndexed == true
+  if !storeProjectExtensions(target.id.toStr(), previousExtensions, storedProjectExtensions(target), {}) or !saveProject(target) (
+    removeProjectStorageKeyIfOrphaned(mergeArchiveKey, target.id.toStr(), true)
+    c.internalError("could not save the merged project")
+    return {ok: false}
+  )
+  upsertIndexEntry(target)
+  storageSettleProject(target)
+  if !completeNativePull(target, pull.index.toStr(), currentTargetHead, currentSourceHead, canEditProject(target, c)) (
+    c.internalError("the project merged, but the pull request could not be closed")
+    return {ok: false}
+  )
+  return {ok: true, target: target, previousJsonKey: previousJsonKey, previousWorkspaceKeys: previousWorkspaceKeys}
+)
+
+def markPullMergedLocked(object project, string pullIndex, string mergedHead) object (
+  string pullLock = "pull-comment-count:" ++ project.id.toStr() ++ ":" ++ pullIndex
+  sync.lock(pullLock)
+  defer sync.unlock(pullLock)
+  object pull = pullDocument(project.id.toStr(), pullIndex)
+  if pull.len == 0 or (pull.state ?? "").toStr() != "open" (
+    return {}
+  )
+  pull.state = "merged"
+  pull.mergedCommit = projectGitHead(project)
+  if mergedHead != "" (
+    pull.headCommit = mergedHead
+  )
+  pull.updated = timestamp
+  if !putDocument(pullDocs, pull["_id"].toStr(), pull) (
+    return {}
+  )
+  return pull
+)
+
+def completeNativePull(object project, string pullIndex, string expectedHead, string mergedHead, boolean canMerge) boolean (
+  if !canMerge or expectedHead == "" (
+    return false
+  )
+  object pull = markPullMergedLocked(project, pullIndex, mergedHead)
+  if pull.len == 0 (
+    return false
+  )
+
+  number acceptedChanges = 0
+  if project.contains("acceptedChanges") and project.acceptedChanges != null (
+    acceptedChanges = project.acceptedChanges.toNum()
+  )
+  project.acceptedChanges = acceptedChanges + 1
+  array mergedContributors = []
+  if project.contains("mergedContributors") and project.mergedContributors != null (
+    mergedContributors = project.mergedContributors.assert(array)
+  )
+  string contributor = pull.sourceOwner.toStr()
+  if contributor != "" and !mergedContributors.contains(contributor) (
+    mergedContributors.append(contributor)
+  )
+  project.mergedContributors = mergedContributors
+  saveProject(project)
+  upsertIndexEntry(project)
+  object mergedNotice = {projectId: project.id, projectTitle: project.title, pull: pull.index}
+  object sourceLoad = loadProject((pull.sourceProjectId ?? "").toStr())
+  if sourceLoad.ok and identityMatches((pull.sourceOwnerId ?? "").toStr(), pull.sourceOwner.toStr(), (sourceLoad.project.ownerId ?? "").toStr(), (sourceLoad.project.owner ?? "").toStr()) (
+    notifyContentOwner(sourceLoad.project.assert(object), project.owner.toStr(), "contribution_merged", mergedNotice)
+  ) else (
+    addNotification(pull.sourceOwner.toStr(), project.owner.toStr(), "contribution_merged", mergedNotice)
+  )
+  if pull.contains("bountyId") and pull.bountyId != null and pull.bountyId.toStr() != "" (
+    boolean bountyPaid = awardContributionBounty(pull.bountyId.toStr(), project.id.toStr(), pull.sourceOwner.toStr())
+    if !bountyPaid (
+      log "WARNING: could not award contribution bounty " ++ pull.bountyId.toStr()
+    )
+  )
+  return true
+)

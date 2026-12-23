@@ -1,0 +1,55 @@
+export {
+  classesOwnedBy,
+  classForStudentId,
+  classResponse,
+  loadClass
+}
+
+def loadClass(string id) object (
+  if id == "" (
+    return {}
+  )
+  return (classDocs.findById(id) ?? {})
+)
+
+def classForStudentId(string studentId) object (
+  object student = loadStudent(studentId)
+  if student.len == 0 (
+    return {}
+  )
+  return loadClass(student.classId.toStr())
+)
+
+def classesOwnedBy(string userId) array (
+  return array(classDocs.where("ownerId", "==", userId).all())
+)
+
+def classesTaughtBy(string userId) array (
+  array taught = []
+  array all = classDocs.all()
+  for i all.len (
+    object classDoc = all[i].assert(object)
+    if isClassTeacher(classDoc, userId) (
+      taught.append(classDoc)
+    )
+  )
+  taught.sortBy("createdAt", "descending")
+  return taught
+)
+
+def classResponse(object classDoc,*serve.Context c) object (
+  string classId = classDoc["_id"].toStr()
+  return {
+    id: classId,
+    name: classDoc.name,
+    code: classDoc.code,
+    loginMode: classDoc.loginMode,
+    archived: classDoc.archived == true,
+    owner: classDoc.owner,
+    coTeachers: classDoc.coTeachers ?? [],
+    createdAt: classDoc.createdAt,
+    studentCount: studentDocs.where("classId", "==", classId).count(),
+    assignmentCount: assignmentDocs.where("classId", "==", classId).count(),
+    isOwner: isClassOwner(classDoc, contextString(c, "userId"))
+  }
+)

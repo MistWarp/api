@@ -1,0 +1,100 @@
+export {
+  handleExplore,
+  handleRandomProject,
+  handleRelatedProjects
+}
+
+def handleExplore(*serve.Context c) (
+  array entries = projectsVisibleTo(sharedIndexEntries(), c)
+
+  string q = (c.query("q") ?? "").toLower().strip()
+  string tag = (c.query("tag") ?? "").toLower().strip()
+  if q.startsWith("#") (
+    tag = normalizeTag(q)
+    q = ""
+  )
+  if tag != "" (
+    array filtered = []
+    for i entries.len (
+      object entry = entries[i]
+      array tags = []
+      if entry.contains("tags") and entry.tags != null (
+        tags = entry.tags.assert(array)
+      )
+      if tags.contains(tag) (
+        filtered.append(entry)
+      )
+    )
+    entries = filtered
+  ) else if q != "" (
+    array filtered = []
+    for i entries.len (
+      object entry = entries[i]
+      boolean matches = entry.title.toStr().toLower().contains(q) or entry.owner.toStr().toLower().contains(q)
+      if !matches and entry.contains("tags") and entry.tags != null (
+        array tags = entry.tags.assert(array)
+        for j tags.len (
+          if tags[j].toStr().contains(q) (
+            matches = true
+          )
+        )
+      )
+      if matches (
+        filtered.append(entry)
+      )
+    )
+    entries = filtered
+  )
+
+  string sort = if (c.query("sort") ?? "") == "" then "recent" else (c.query("sort") ?? "")
+  if q != "" and sort == "relevance" (
+    array ranked = []
+    for i entries.len (
+      object entry = entries[i]
+      array tags = []
+      if entry.contains("tags") and entry.tags != null (
+        tags = entry.tags.assert(array)
+      )
+      number score = projectSearchScore(entry.title.toStr(), entry.owner.toStr(), tags, q)
+      ranked.append({rank: searchRank(score, entry.weekViews.toNum()), entry: entry})
+    )
+    ranked.sortBy("rank", "descending")
+    array ordered = []
+    for i ranked.len (
+      object row = ranked[i].assert(object)
+      ordered.append(row.entry)
+    )
+    entries = ordered
+  ) else if sort == "loved" (
+    entries.sortBy("loveCount", "descending")
+  ) else if sort == "undiscovered" (
+    entries.sortBy("views", "ascending")
+  ) else if sort == "trending" (
+    entries = rankedProjects(entries)
+  ) else (
+    entries.sortBy("sharedAt", "descending")
+  )
+
+  number total = entries.len
+  number offset = clampNumber(c.queryInt("offset", 0), 0, total)
+  number limit = clampNumber(c.queryInt("limit", 16), 1, 50)
+
+  c.json(200, {ok: true, total: total, projects: paginate(entries, offset, limit)})
+)
+
+def handleRandomProject(*serve.Context c) (
+  object project = randomProjectEntry(projectsVisibleToEveryone(sharedIndexEntries()), (c.query("exclude") ?? "").strip())
+  if !project.contains("id") (
+    c.json(404, {ok: false, error: "no shared projects yet"})
+    return
+  )
+  c.json(200, {ok: true, project: project})
+)
+
+def handleRelatedProjects(*serve.Context c) (
+  PlaySignals signals = currentPlaySignals()
+  object[] entries = rankedProjects(projectsVisibleToEveryone(sharedIndexEntries()))
+  number limit = clampNumber(c.queryInt("limit", 6), 1, 24)
+  string id = c.param("id")
+  c.json(200, {ok: true, projects: relatedProjectEntries(entries, id, (c.query("exclude") ?? "").split(","), coPlayedIds(signals, id, 200), limit)})
+)

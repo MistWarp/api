@@ -1,0 +1,47 @@
+export {
+  handleReviewSubmission
+}
+
+def handleReviewSubmission(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object assignment = classAssignmentOrFail(c, classDoc)
+  if assignment.len == 0 return
+  object submission = (submissionDocs.findById(assignment["_id"].toStr() ++ ":" ++ c.param("sid")) ?? {})
+  if submission.len == 0 (
+    c.notFound("this student has not started the assignment")
+    return
+  )
+  object body = requestJSON(c)
+  object review = {}
+  if body.contains("feedback") (
+    string feedback = body.feedback.toStr().strip()
+    if feedback.len > 5000 (
+      c.badRequest("feedback is too long")
+      return
+    )
+    review.feedback = feedback
+  )
+  if body.contains("grade") (
+    string grade = (body.grade ?? "").toStr().strip()
+    if grade.len > 20 (
+      c.badRequest("grades can be up to 20 characters")
+      return
+    )
+    review.grade = grade
+  )
+  if body["return"] == true (
+    review.state = "returned"
+    review.returnedAt = timestamp
+    review.returnedBy = contextString(c, "userId")
+  )
+  array members = groupSubmissions(submission)
+  submission = updateGroupSubmissions(submission, review)
+  if body["return"] == true (
+    for i members.len (
+      addNotification(usernameForId(members[i].studentId.toStr()), contextString(c, "username"), "classroom_returned", {assignmentId: assignment["_id"], assignmentTitle: assignment.title})
+    )
+  )
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "submission_reviewed", {assignmentId: assignment["_id"], studentId: submission.studentId, returned: body["return"] == true})
+  c.json(200, {ok: true, submission: submission})
+)

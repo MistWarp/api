@@ -1,0 +1,48 @@
+import "std:testing"
+import "std:fs"
+import "std:regex"
+import "./asset_routing.osl"
+
+testing.assert(
+  assetUrlForLocation("0123456789abcdef0123456789abcdef.png", true, "https://api.mistwarp.org/blobs/assets", "https://mwassets.mistium.com") == "https://api.mistwarp.org/blobs/assets/0123456789abcdef0123456789abcdef.png",
+  "uses the local asset URL when the file exists locally"
+)
+testing.assert(
+  assetUrlForLocation("fedcba9876543210fedcba9876543210.wav", false, "https://api.mistwarp.org/blobs/assets", "https://mwassets.mistium.com") == "https://mwassets.mistium.com/assets/fedcba9876543210fedcba9876543210.wav",
+  "uses the R2 asset URL when the file does not exist locally"
+)
+testing.assert(
+  assetUrlForLocation("0123456789abcdef0123456789abcdef.png", false, "https://api.mistwarp.org/blobs/assets", "") == "https://api.mistwarp.org/blobs/assets/0123456789abcdef0123456789abcdef.png",
+  "falls back to the local asset URL when no R2 origin is configured"
+)
+
+string uploadedAssetPath = "data/tmp/asset-routing-uploaded.test"
+void fs.mkdir("data/tmp", {recursive: true})
+void fs.writeFile(uploadedAssetPath, "asset")
+removeLocalAssetAfterUpload(uploadedAssetPath, true)
+testing.assert(!fs.exists(uploadedAssetPath), "removes the local asset after a successful R2 upload")
+
+string failedAssetPath = "data/tmp/asset-routing-failed.test"
+void fs.writeFile(failedAssetPath, "asset")
+removeLocalAssetAfterUpload(failedAssetPath, false)
+testing.assert(fs.exists(failedAssetPath), "keeps the local asset when no R2 upload completed")
+void fs.remove(failedAssetPath)
+
+testing.assert(
+  assetNeedsUpload(true, true, true),
+  "uploads an indexed local asset when remote storage is configured"
+)
+
+testing.assert(assetsMirrorBaseFor(false, "https://mwassets.mistium.com") == "https://mwassets.mistium.com/assets", "offers the R2 asset folder as a mirror")
+testing.assert(assetsMirrorBaseFor(true, "https://mwassets.mistium.com") == "", "offers no mirror when storage is local")
+testing.assert(assetsMirrorBaseFor(false, "") == "", "offers no mirror without a public R2 origin")
+string[boolean] pendingUploads = {}
+pendingUploads["assets/new.png"] = true
+testing.assert(projectAssetsPending(["assets/old.png", "assets/new.png"], pendingUploads), "a project with an asset still waiting for R2 is pending")
+testing.assert(!projectAssetsPending(["assets/old.png"], pendingUploads), "a project whose assets are all in R2 is not pending")
+testing.assert(!projectAssetsPending([], pendingUploads), "a project without assets is not pending")
+testing.assert(cacheControlForObjectKey("assets/0123456789abcdef0123456789abcdef.png") == "public, max-age=31536000, immutable", "content-addressed assets are cached for a year")
+testing.assert(cacheControlForObjectKey("project-json/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json.gz") == "", "project files keep the API's own caching rules")
+testing.assert(cacheControlForObjectKey("projects/p1/project.json") == "", "mutable project files are not cached as immutable")
+testing.assert(cacheControlForObjectKey("assets/../secret.png") == "", "odd asset keys are not cached as immutable")
+testing.assert(remoteAssetRedirectCacheControl.startsWith("private,"), "only browsers cache the R2 redirect, so a CDN cannot pin a stale route")

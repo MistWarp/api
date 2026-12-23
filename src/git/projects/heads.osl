@@ -1,0 +1,60 @@
+export {
+  projectBranchHead,
+  projectBranchNames,
+  projectCurrentBranch,
+  projectGitHead,
+  projectHasWorkspace
+}
+
+def projectGitHead(object project) string (
+  return canonicalHistoryHead(project)
+)
+
+def projectHasWorkspace(object project) boolean (
+  return projectWorkspaceKeys(project).len > 0 and projectGitHead(project) != ""
+)
+
+def projectBranchNames(object project) array (
+  object graph = projectVersionHistory(project).graph.assertElse(object, {})
+  return if graph.contains("branches") then graph.branches.assertElse(array, []) else []
+)
+
+def projectBranchHead(object project, string branch) string (
+  object history = projectVersionHistory(project)
+  object graph = history.graph.assertElse(object, {})
+  array oids = graphBranchLog(graph, branch)
+  if oids.len > 0 and validGitObjectId(oids[1].toStr()) (
+    return oids[1].toStr()
+  )
+  return ""
+)
+
+def projectBranchResponse(object project) array (
+  object history = projectVersionHistory(project)
+  object graph = history.graph.assertElse(object, {})
+  array names = if graph.contains("branches") then graph.branches.assertElse(array, []) else []
+  array branches = []
+  string active = history.branch.toStr()
+  for i names.len (
+    string name = names[i].toStr()
+    string head = projectBranchHead(project, name)
+    if name != "" and head != "" (
+      object branch = {name: name, head: head, current: name == active}
+      array nodes = if graph.contains("nodes") then graph.nodes.assertElse(array, []) else []
+      for j nodes.len (
+        object node = nodes[j].assertElse(object, {})
+        if node.sha.toStr() == head (
+          branch.message = (node.message ?? "").toStr()
+          branch.author = (node.author ?? "").toStr()
+          branch.date = if node.contains("date") then node.date else 0
+        )
+      )
+      branches.append(branch)
+    )
+  )
+  return branches
+)
+
+def projectCurrentBranch(object project) string (
+  return if project.contains("gitBranch") and project.gitBranch != null and project.gitBranch.toStr() != "" then project.gitBranch.toStr() else "main"
+)

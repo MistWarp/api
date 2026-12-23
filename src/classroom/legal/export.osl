@@ -1,0 +1,89 @@
+export {
+  handleExportClass,
+  handleExportClassStudent
+}
+
+def studentExportRow(object student) object (
+  return {
+    id: student["_id"],
+    displayName: student.displayName,
+    username: student.username,
+    disabled: student.disabled == true,
+    createdAt: student.createdAt,
+    lastLoginAt: student.lastLoginAt ?? 0,
+    failedLogins: student.failedLogins ?? 0,
+    lockedUntil: student.lockedUntil ?? 0,
+    projects: ownerIndexEntries(student.username.toStr(), true).map((any entry) any -> {id: entry.id, title: entry.title, created: entry.created ?? 0, edited: entry.edited})
+  }
+)
+
+def classExportData(object classDoc) object (
+  string classId = classDoc["_id"].toStr()
+  array students = []
+  array studentRows = studentsInClass(classId)
+  for j studentRows.len (
+    students.append(studentExportRow(studentRows[j].assert(object)))
+  )
+  return {
+    id: classId,
+    name: classDoc.name,
+    owner: classDoc.owner,
+    coTeachers: classDoc.coTeachers ?? [],
+    archived: classDoc.archived == true,
+    loginMode: classDoc.loginMode,
+    createdAt: classDoc.createdAt,
+    teacherActiveAt: classDoc.teacherActiveAt ?? 0,
+    students: students,
+    assignments: assignmentDocs.where("classId", "==", classId).all(),
+    submissions: submissionDocs.where("classId", "==", classId).all(),
+    groups: classroomGroupDocs.where("classId", "==", classId).all(),
+    activity: classroomAuditDocs.where("classId", "==", classId).sort("at", "desc").all()
+  }
+)
+
+def handleExportClass(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  string classId = classDoc["_id"].toStr()
+  recordClassroomAudit(classId, c, "class_exported", {})
+  c.setHeader("Content-Disposition", "attachment; filename=\"mistwarp-class-" ++ classId ++ ".json\"")
+  c.json(200, {ok: true, exportedAt: timestamp, termsVersion: classroomTermsVersion, class: classExportData(classDoc)})
+)
+
+def handleExportClassStudent(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object student = classStudentOrFail(c, classDoc)
+  if student.len == 0 return
+  string classId = classDoc["_id"].toStr()
+  string studentId = student["_id"].toStr()
+  array activity = []
+  array events = classroomAuditDocs.where("classId", "==", classId).sort("at", "desc").all()
+  for i events.len (
+    object event = events[i].assert(object)
+    object detail = (event.detail ?? {}).assertElse(object, {})
+    if (detail.studentId ?? "").toStr() == studentId or (event.actorId ?? "").toStr() == studentId (
+      activity.append(event)
+    )
+  )
+  array groups = []
+  array classGroups = classroomGroupDocs.where("classId", "==", classId).all()
+  for i classGroups.len (
+    object group = classGroups[i].assert(object)
+    if (group.studentIds ?? []).assertElse(array, []).contains(studentId) (
+      groups.append(group)
+    )
+  )
+  recordClassroomAudit(classId, c, "student_exported", {studentId: studentId, displayName: student.displayName})
+  c.setHeader("Content-Disposition", "attachment; filename=\"mistwarp-student-" ++ studentId ++ ".json\"")
+  c.json(200, {
+    ok: true,
+    exportedAt: timestamp,
+    class: {id: classId, name: classDoc.name, owner: classDoc.owner},
+    student: studentExportRow(student),
+    submissions: submissionDocs.where("studentId", "==", studentId).all(),
+    groups: groups,
+    activity: activity,
+    pendingRelease: classroomClaimDocs.where("studentId", "==", studentId).all().map((any claim) any -> {createdAt: claim.createdAt, expiresAt: claim.expiresAt})
+  })
+)

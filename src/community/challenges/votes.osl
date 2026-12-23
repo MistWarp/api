@@ -1,0 +1,58 @@
+export {
+  handleVoteChallengeEntry
+}
+
+def saveChallengeVote(string spaceId, object vote) boolean (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  object space = (spaceDocs.findById(spaceId) ?? {})
+  string projectId = vote.projectId.toStr()
+  if space.len == 0 or !challengeAudienceVotingEnabled(space) or challengePhase(space) != "judging" or !spaceProjectIds(space).contains(projectId) (
+    return false
+  )
+  array votes = challengeArray(space, "audienceVotes")
+  array nextVotes = []
+  for i votes.len (
+    object existing = votes[i].assert(object)
+    if existing.projectId.toStr() != projectId or normalizeUsername(existing.username.toStr()) != normalizeUsername(vote.username.toStr()) (
+      nextVotes.append(existing)
+    )
+  )
+  nextVotes.append(vote)
+  space.audienceVotes = nextVotes
+  putSpaceDocument(space)
+  return true
+)
+
+def handleVoteChallengeEntry(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  string projectId = c.param("project")
+  if space.len == 0 or space.kind.toStr() != "challenge" or !spaceProjectIds(space).contains(projectId) (
+    c.notFound("challenge entry not found")
+    return
+  )
+  if !challengeAudienceVotingEnabled(space) or challengePhase(space) != "judging" (
+    c.badRequest("community voting is not open")
+    return
+  )
+  object project = (projectSearchDocs.findById(projectId) ?? {})
+  string ownership = if project.len > 0 then searchEntryOwnership(project, c) else "no"
+  if ownership == "unavailable" (
+    c.json(503, {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."})
+    return
+  )
+  if ownership == "yes" (
+    c.forbidden("you cannot vote for your own entry")
+    return
+  )
+  number value = requestJSON(c).value.toNum()
+  if value < 1 or value > 5 (
+    c.badRequest("rating must be between 1 and 5")
+    return
+  )
+  if !saveChallengeVote(space["_id"].toStr(), {projectId: projectId, username: contextString(c, "username"), value: value, edited: timestamp}) (
+    c.json(409, {ok: false, code: "challenge_changed", error: "The challenge changed while your vote was being saved. Try again."})
+    return
+  )
+  c.json(200, {ok: true, value: value})
+)

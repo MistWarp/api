@@ -1,0 +1,73 @@
+export {
+  reactToComment
+}
+
+def reactToComment(*serve.Context c, string key, string path) (
+  object body = requestJSON(c)
+  string reactionType = body.type.toStr()
+  if !isValidReaction(reactionType) (
+    c.badRequest("invalid reaction")
+    return
+  )
+  string username = normalizeUsername(contextString(c, "username"))
+  string cid = c.param("cid")
+  object reaction = saveCommentReactionLocked(c, key, cid, username, reactionType)
+  if reaction.found != true (
+    return
+  )
+  boolean saved = reaction.saved == true
+  object summary = reaction.summary.assert(object)
+  number previousLikes = reaction.previousLikes.toNum()
+  string author = reaction.author.toStr()
+  string preview = reaction.preview.toStr()
+  if !saved (
+    c.internalError("could not save reaction")
+    return
+  )
+  notifyLikeMilestones(author, "comment", key ++ ":" ++ cid, previousLikes, summary.counts.heart.toNum(), path ++ "#comment-id-" ++ cid, {commentId: cid, preview: preview})
+  if key.startsWith("project-") (
+    siteBroadcastProject(c.param("id"), {
+      type: "comment_reaction",
+      projectId: c.param("id"),
+      commentId: cid,
+      reactionCounts: summary.counts,
+      actor: contextString(c, "username"),
+      reaction: summary.myReaction
+    })
+  )
+  c.json(200, {ok: true, reactionCounts: summary.counts, myReaction: summary.myReaction})
+)
+
+def saveCommentReactionLocked(*serve.Context c, string key, string cid, string username, string reactionType) object (
+  string lockName = "comments:" ++ key
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array comments = loadComments(key)
+  boolean found = false
+  object summary = {counts: {heart: 0, brokenheart: 0}, myReaction: ""}
+  number previousLikes = 0
+  string author = ""
+  string preview = ""
+  for i comments.len (
+    object comment = comments[i]
+    if comment.id.toStr() == cid (
+      object reactions = {}
+      if comment.contains("reactions") and comment.reactions != null (
+        reactions = comment.reactions.assert(object)
+      )
+      previousLikes = reactionSummary(reactions, username).counts.heart.toNum()
+      author = comment.author.toStr()
+      preview = comment.content.toStr()
+      comment.reactions = toggleReactionMap(reactions, username, reactionType)
+      summary = reactionSummary(comment.reactions.assert(object), username)
+      comments[i] = comment
+      found = true
+    )
+  )
+  if !found (
+    c.notFound("comment not found")
+    return {found: false}
+  )
+  boolean saved = saveComments(key, comments)
+  return {found: true, saved: saved, summary: summary, previousLikes: previousLikes, author: author, preview: preview}
+)

@@ -1,0 +1,365 @@
+export {
+  handleCreateProjectComment,
+  handleDeleteProjectComment,
+  handleEditProjectComment,
+  handleGetProjectComments,
+  handlePinProjectComment,
+  handleProjectCommentDonationIntent,
+  handleReactProjectComment,
+  handleSetProjectCommentIssue
+}
+
+def setCommentIssue(string key, string cid, string state, string requester, boolean canTriage) object (
+  string lockName = "comments:" ++ key
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array comments = loadComments(key)
+  for i comments.len (
+    object existing = comments[i].assert(object)
+    if existing.id.toStr() == cid (
+      object applied = applyCommentIssue(existing, comments, state, requester, canTriage, timestamp)
+      if applied.ok != true or applied.changed != true (
+        return applied
+      )
+      comments[i] = applied.comment
+      if !saveComments(key, comments) (
+        return {ok: false, error: "could not save comment", status: 500}
+      )
+      return applied
+    )
+  )
+  return {ok: false, error: "comment not found", status: 404}
+)
+
+def handleGetProjectComments(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canViewProject(project, c) (
+    c.notFound("project not found")
+    return
+  )
+  object page = commentPage(loadComments("project-" ++ project.id.toStr()), c)
+  array comments = page.comments.assert(array)
+  object playtimeByAuthor = {}
+  for i comments.len (
+    object comment = comments[i].assert(object)
+    if !comment.contains("kind") or comment.kind == null (
+      comment.kind = "comment"
+    )
+    string authorKey = normalizeUsername(comment.author.toStr())
+    if !playtimeByAuthor.contains(authorKey) (
+      playtimeByAuthor[authorKey] = authorPublicPlaytime(project.id.toStr(), comment.author.toStr())
+    )
+    comment.playtimeMs = playtimeByAuthor[authorKey]
+    comments[i] = comment
+  )
+  page.ok = true
+  page.comments = comments
+  c.json(200, page)
+)
+
+def handleProjectCommentDonationIntent(*serve.Context c) (
+  if refuseOldPaymentClient(c) (
+    return
+  )
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if usersAreBlocked(contextString(c, "username"), project.owner.toStr()) (
+    c.forbidden("you cannot comment on this project")
+    return
+  )
+  if !canViewProject(project, c) (
+    c.notFound("project not found")
+    return
+  )
+  if project.contains("commentsOff") and project.commentsOff == true (
+    c.json(403, {ok: false, error: "comments are disabled on this project"})
+    return
+  )
+  string donor = normalizeUsername(contextString(c, "username"))
+  if donor == normalizeUsername(project.owner.toStr()) (
+    c.badRequest("you cannot donate to your own project")
+    return
+  )
+  object body = requestJSON(c)
+  number amount = 0
+  if body.contains("amount") and body.amount != null (
+    amount = (body.amount.toNum() * 100).toInt() / 100
+  )
+  if amount < 0.01 or amount > 100000 (
+    c.badRequest("donation must be between 0.01 and 100000 credits")
+    return
+  )
+
+  string refusal = roturPurchaseRefusal(donor, amount, "Donation to " ++ project.title.toStr())
+  if refusal != "" (
+    c.json(403, {ok: false, error: refusal})
+    return
+  )
+
+  object started = startPurchase("mwdonate_", {kind: "comment_donation", projectId: project.id.toStr(), buyer: donor, amount: amount}, donor, project.owner.toStr(), [], amount, "Donation to " ++ project.title.toStr(), (body.returnUrl ?? "").toStr())
+  if !started.ok (
+    c.json(503, started)
+    return
+  )
+  started.amount = amount
+  started.recipient = project.owner
+  c.json(200, started))
+
+def handleCreateProjectComment(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if usersAreBlocked(contextString(c, "username"), project.owner.toStr()) (
+    c.forbidden("you cannot comment on this project")
+    return
+  )
+  if !canViewProject(project, c) (
+    c.notFound("project not found")
+    return
+  )
+  if project.contains("commentsOff") and project.commentsOff == true (
+    c.json(403, {ok: false, error: "comments are disabled on this project"})
+    return
+  )
+
+  object body = requestJSON(c)
+  if !body.contains("content") or body.content == null (
+    c.badRequest("comment content is required")
+    return
+  )
+  string parentId = ""
+  if body.contains("parent") and body.parent != null (
+    parentId = body.parent.toStr()
+  )
+  string kind = "comment"
+  if parentId == "" and body.contains("kind") and body.kind != null (
+    string requestedKind = body.kind.toStr()
+    if ["comment", "bug", "suggestion", "question"].contains(requestedKind) (
+      kind = requestedKind
+    ) else (
+      c.badRequest("invalid comment type")
+      return
+    )
+  )
+
+  number donationAmount = 0
+  string donationPaymentId = ""
+  string donationKey = ""
+  if body.contains("donation") and body.donation != null (
+    if parentId != "" (
+      c.badRequest("donations can only be attached to top-level comments")
+      return
+    )
+    object donation = body.donation.assertElse(object, {})
+    donationKey = (donation.key ?? "").toStr().strip()
+    object pendingDonation = paidPurchase(donationKey)
+    donationPaymentId = (pendingDonation.requestId ?? "").toStr()
+    if !donationKey.startsWith("mwdonate_") (
+      c.badRequest("missing donation confirmation")
+      return
+    )
+
+    array existingComments = loadComments("project-" ++ project.id.toStr())
+    for i existingComments.len (
+      object existingComment = existingComments[i].assert(object)
+      if existingComment.contains("donationPaymentId") and existingComment.donationPaymentId.toStr() == donationPaymentId (
+        c.json(200, {ok: true, comment: commentResponse(existingComment, contextString(c, "username")), duplicate: true})
+        return
+      )
+    )
+
+    if donationPaymentId == "" (
+      c.json(402, {ok: false, pending: true, error: "donation not received yet, try again in a moment"})
+      return
+    )
+    if pendingDonation.projectId.toStr() != project.id.toStr() or normalizeUsername(pendingDonation.buyer.toStr()) != normalizeUsername(contextString(c, "username")) (
+      c.badRequest("this donation key does not match")
+      return
+    )
+    donationAmount = pendingDonation.amount.toNum()
+  )
+
+  object created = createComment("project-" ++ project.id.toStr(), contextString(c, "username"), contextString(c, "userId"), body.content.toStr(), parentId, kind, donationAmount, donationPaymentId)
+  if !created.ok (
+    c.badRequest(created.error.toStr())
+    return
+  )
+  if donationKey != "" (
+    forgetPurchase(donationKey)
+  )
+  if created.contains("duplicate") and created.duplicate == true (
+    created.comment = commentResponse(created.comment.assert(object), contextString(c, "username"))
+    c.json(200, created)
+    return
+  )
+  string commenter = contextString(c, "username")
+  string parentAuthor = created.parentAuthor.toStr()
+  string newCommentId = created.comment.id.toStr()
+  string preview = created.comment.content.toStr()
+  if parentAuthor != "" and normalizeUsername(parentAuthor) != normalizeUsername(commenter) (
+    addNotification(parentAuthor, commenter, "reply", {projectId: project.id, projectTitle: project.title, commentId: newCommentId, preview: preview})
+  )
+  if normalizeUsername(project.owner.toStr()) != normalizeUsername(parentAuthor) (
+    if donationAmount > 0 (
+      notifyContentOwnerExcept(project, commenter, "donation", {projectId: project.id, projectTitle: project.title, commentId: newCommentId, amount: donationAmount, preview: preview}, [parentAuthor])
+    ) else (
+      notifyContentOwnerExcept(project, commenter, "comment", {projectId: project.id, projectTitle: project.title, commentId: newCommentId, preview: preview}, [parentAuthor])
+    )
+  )
+  notifyMentions(created.comment.content.toStr(), commenter, [project.owner.toStr(), parentAuthor], {projectId: project.id, projectTitle: project.title, commentId: newCommentId, preview: preview})
+  created.comment = commentResponse(created.comment.assert(object), commenter)
+  created.comment.playtimeMs = authorPublicPlaytime(project.id.toStr(), commenter)
+  if !commentAuthorShadowed(created.comment.assert(object)) (
+    siteBroadcastProject(project.id.toStr(), {
+      type: "comment_created",
+      projectId: project.id,
+      comment: created.comment,
+      actor: commenter
+    })
+  )
+  c.json(201, created)
+)
+
+def handleDeleteProjectComment(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+
+  boolean requesterIsAdmin = contextBool(c, "isAdmin")
+  object deleted = deleteComment("project-" ++ project.id.toStr(), c.param("cid"), contextString(c, "username"), projectModerator(project, c), requesterIsAdmin)
+  if !deleted.ok (
+    c.json(deleted.status.toInt(), {ok: false, error: deleted.error})
+    return
+  )
+  siteBroadcastProject(project.id.toStr(), {
+    type: "comment_deleted",
+    projectId: project.id,
+    commentId: c.param("cid"),
+    actor: contextString(c, "username")
+  })
+  c.json(200, {ok: true})
+)
+
+def handleEditProjectComment(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object body = requestJSON(c)
+  if !body.contains("content") or body.content == null (
+    c.badRequest("comment content is required")
+    return
+  )
+  object edited = editComment("project-" ++ c.param("id"), c.param("cid"), contextString(c, "username"), body.content.toStr())
+  if !edited.ok (
+    c.json(edited.status.toInt(), {ok: false, error: edited.error})
+    return
+  )
+  edited.comment = commentResponse(edited.comment.assert(object), contextString(c, "username"))
+  edited.comment.playtimeMs = authorPublicPlaytime(c.param("id"), edited.comment.author.toStr())
+  if !commentAuthorShadowed(edited.comment.assert(object)) (
+    siteBroadcastProject(c.param("id"), {
+      type: "comment_edited",
+      projectId: c.param("id"),
+      comment: edited.comment,
+      actor: contextString(c, "username")
+    })
+  )
+  c.json(200, edited)
+)
+
+def handlePinProjectComment(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  object body = requestJSON(c)
+  boolean pinned = true
+  if body.contains("pinned") and body.pinned != null (
+    pinned = body.pinned == true
+  )
+  object updated = setCommentPin("project-" ++ project.id.toStr(), c.param("cid"), contextString(c, "username"), projectModerator(project, c), contextBool(c, "isAdmin"), pinned)
+  if !updated.ok (
+    c.json(updated.status.toInt(), {ok: false, error: updated.error})
+    return
+  )
+  updated.comment = commentResponse(updated.comment.assert(object), contextString(c, "username"))
+  updated.comment.playtimeMs = authorPublicPlaytime(project.id.toStr(), updated.comment.author.toStr())
+  if !commentAuthorShadowed(updated.comment.assert(object)) (
+    siteBroadcastProject(project.id.toStr(), {
+      type: "comment_edited",
+      projectId: project.id,
+      comment: updated.comment,
+      actor: contextString(c, "username")
+    })
+  )
+  c.json(200, updated)
+)
+
+def handleSetProjectCommentIssue(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  object body = requestJSON(c)
+  string state = (body.state ?? "").toStr()
+  if !validIssueState(state) (
+    c.badRequest("state must be open, done or none")
+    return
+  )
+  if state != "none" and project.contains("issuesOff") and project.issuesOff == true (
+    c.json(403, {ok: false, error: "issues are turned off for this project"})
+    return
+  )
+  string actor = contextString(c, "username")
+  object updated = setCommentIssue("project-" ++ project.id.toStr(), c.param("cid"), state, actor, canEditProject(project, c))
+  if !updated.ok (
+    c.json(updated.status.toInt(), {ok: false, error: updated.error})
+    return
+  )
+  object comment = commentResponse(updated.comment.assert(object), actor)
+  comment.playtimeMs = authorPublicPlaytime(project.id.toStr(), comment.author.toStr())
+  if updated.changed == true and !commentAuthorShadowed(comment) (
+    siteBroadcastProject(project.id.toStr(), {
+      type: "comment_edited",
+      projectId: project.id,
+      comment: comment,
+      actor: actor
+    })
+  )
+  c.json(200, {ok: true, comment: comment})
+)
+
+def handleReactProjectComment(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canViewProject(project, c) (
+    c.notFound("project not found")
+    return
+  )
+  reactToComment(c, "project-" ++ project.id.toStr(), "/project/" ++ project.id.toStr())
+)

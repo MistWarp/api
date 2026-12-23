@@ -1,0 +1,106 @@
+export {
+  handleCreateStudents
+}
+
+def registerStudentIdentity(string userId, string username) (
+  saveStudentIdentityLocked(userId, username)
+  userIdsCache.set(userId, username)
+  userIdsCache.set("username:" ++ normalizeUsername(username), userId)
+)
+
+def saveStudentIdentityLocked(string userId, string username) (
+  sync.lock("user-ids")
+  defer sync.unlock("user-ids")
+  object data = loadUserIds()
+  object users = data.users
+  users[userId] = username
+  saveUserIds(data)
+)
+
+def uniqueStudentUsername(string handle, string slug) string (
+  string candidate = studentUsername(handle, slug)
+  number suffix = 2
+  while userIdForUsername(candidate) != "" and suffix < 1000 (
+    candidate = studentUsername(handle ++ suffix.toStr(), slug)
+    suffix += 1
+  )
+  return candidate
+)
+
+def handleCreateStudents(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object body = requestJSON(c)
+  array names = (body.names ?? []).assertElse(array, [])
+  array cleaned = []
+  for i names.len (
+    string name = names[i].toStr().strip()
+    if name != "" (
+      if !validStudentDisplayName(name) (
+        c.badRequest("student names need a letter or number and at most 40 characters: " ++ name.trim(1, 40))
+        return
+      )
+      cleaned.append(name)
+    )
+  )
+  if cleaned.len == 0 (
+    c.badRequest("add at least one student name")
+    return
+  )
+  if cleaned.len > 100 (
+    c.badRequest("add up to 100 students at a time")
+    return
+  )
+  string ownerId = classDoc.ownerId.toStr()
+  object made = createStudentsLocked(c, classDoc, cleaned, ownerId)
+  if made.ok != true (
+    return
+  )
+  string classId = made.classId.toStr()
+  string loginMode = made.loginMode.toStr()
+  array created = made.created.assert(array)
+  recordClassroomAudit(classId, c, "students_created", {count: created.len})
+  c.json(201, {ok: true, class: classResponse(classDoc, c), loginMode: loginMode, students: created})
+)
+
+def createStudentsLocked(*serve.Context c, object classDoc, array cleaned, string ownerId) object (
+  string lockName = classroomPlanLock(ownerId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object plan = classroomPlanFor(ownerId)
+  number seatsUsed = studentsForPlanOwner(ownerId).len
+  if seatsUsed + cleaned.len > plan.seats.toNum() (
+    number free = plan.seats.toNum() - seatsUsed
+    if free < 0 (
+      free = 0
+    )
+    c.json(413, {ok: false, code: "seat_limit", error: "This plan has " ++ free.toStr() ++ " free student seats. Remove students or add seats to your plan.", seats: plan.seats, used: seatsUsed})
+    return {ok: false}
+  )
+  string classId = classDoc["_id"].toStr()
+  string loginMode = classDoc.loginMode.toStr()
+  array created = []
+  for i cleaned.len (
+    string displayName = cleaned[i].toStr()
+    string username = uniqueStudentUsername(studentHandleFromName(displayName), classDoc.slug.toStr())
+    string studentId = studentIdPrefix ++ randomString(20)
+    object student = {
+      _id: studentId,
+      classId: classId,
+      displayName: displayName,
+      displayKey: displayName.toLower(),
+      username: username,
+      disabled: false,
+      failedLogins: 0,
+      lockedUntil: 0,
+      createdAt: timestamp,
+      createdBy: contextString(c, "userId"),
+      lastLoginAt: 0
+    }
+    object credentials = issueStudentCredentials(student, loginMode)
+    registerStudentIdentity(studentId, username)
+    void studentDocs.insertOne(student)
+    created.append({id: studentId, displayName: displayName, username: username, credentials: credentials})
+  )
+  return {ok: true, classId: classId, loginMode: loginMode, created: created}
+)

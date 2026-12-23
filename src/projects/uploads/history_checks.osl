@@ -1,0 +1,88 @@
+export {}
+
+def invalidHistoryArchiveRefusal() Refusal (
+  return refuseWithBody(400, {ok: false, code: "invalid_workspace", error: "invalid or unsafe MistWarp history archive"})
+)
+
+def unsafeProjectHistoryRefusal() Refusal (
+  return refuseWithBody(400, {ok: false, error: "invalid or unsafe MistWarp project history", code: "invalid_workspace"})
+)
+
+def isSafeHistoryArchive(byte[] body, UploadArchive archive, boolean readContents) boolean (
+  return validateZipArchive(body, maxWorkspaceBytes, archive.expandedLimit, maxWorkspaceFiles, readContents)
+)
+
+def checkUploadedWorkspace(object project, UploadRequest request, UploadHistory history, UploadArchive archive) Refusal (
+  if !history.hasWorkspace (
+    return noRefusal()
+  )
+  if history.workspaceSize > maxWorkspaceBytes or !isSafeHistoryArchive(history.workspace, archive, true) (
+    return invalidHistoryArchiveRefusal()
+  )
+  object materialized = materializeWorktreeAssets(project, history.workspace, archive.extractDir, request.replaceHistory)
+  if !materialized.ok (
+    return refuseWithBody(409, {ok: false, code: "worktree_assets_unavailable", error: "some project files could not be found on the server; save again to upload them"})
+  )
+  if materialized.refs.toNum() > 0 (
+    if materialized.size.toNum() > maxWorkspaceBytes or !isSafeHistoryArchive(materialized.data.assertElse(byte[], []), archive, false) (
+      return invalidHistoryArchiveRefusal()
+    )
+    history.workspace = materialized.data.assertElse(byte[], [])
+    history.workspaceSize = materialized.size.toNum()
+  )
+  object checked = validateUploadedHistoryMode(project, history.workspace, history.metadata, history.currentHead, request.replaceHistory)
+  if !checked.ok (
+    return refuseWithBody(409, {ok: false, code: (checked.code ?? "invalid_workspace").toStr(), error: checked.error})
+  )
+  history.baseHead = (checked.previousHead ?? history.currentHead).toStr()
+  history.workspace = checked.data.assertElse(byte[], [])
+  history.workspaceSize = checked.size.toNum()
+  history.info = checked.manifest.assert(object)
+  history.metadata = json.stringify(history.info)
+  return noRefusal()
+)
+
+def unchangedVersionCheck(object project, UploadRequest request, UploadHistory history, UploadArchive archive) Refusal (
+  if !isOrdinaryVersionSave(request, history) (
+    return noRefusal()
+  )
+  string incomingHead = canonicalHistoryHead(history.info)
+  if incomingHead == history.baseHead (
+    return unchangedVersionRefusal()
+  )
+  if incomingHead == "" (
+    return noRefusal()
+  )
+  if history.workspaceSize > maxWorkspaceBytes or !isSafeHistoryArchive(history.workspace, archive, false) (
+    return unsafeProjectHistoryRefusal()
+  )
+  string compareIncomingPath = tmpDir ++ archive.workId ++ ".compare-incoming.mwp"
+  boolean compareReady = fs.writeFileBytes(compareIncomingPath, history.workspace)
+  string comparisonJson = ""
+  if compareReady (
+    comparisonJson = gitinspection.CommitTreesDiffer(compareIncomingPath, history.baseHead, compareIncomingPath, incomingHead)
+  )
+  void fs.remove(compareIncomingPath)
+  auto parsedComparison = json.parse(comparisonJson, {type: "object"})
+  if !compareReady or parsedComparison.isErr() or parsedComparison.unwrap().assert(object).ok != true (
+    return refuseWithBody(400, {ok: false, error: "could not validate the MistWarp project history", code: "invalid_workspace"})
+  )
+  if parsedComparison.unwrap().assert(object).changed != true (
+    return unchangedVersionRefusal()
+  )
+  return noRefusal()
+)
+
+def checkGeneratedHistory(object project, UploadHistory history) Refusal (
+  if !history.generated (
+    return noRefusal()
+  )
+  object checked = validateUploadedHistory(project, history.generatedWorkspace, history.metadata, history.baseHead)
+  if !checked.ok (
+    return refuseWithBody(409, {ok: false, code: (checked.code ?? "invalid_workspace").toStr(), error: checked.error})
+  )
+  history.generatedWorkspace = checked.data.assert(byte[])
+  history.info = checked.manifest.assert(object)
+  history.metadata = json.stringify(history.info)
+  return noRefusal()
+)

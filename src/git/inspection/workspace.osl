@@ -1,0 +1,82 @@
+export {
+  cachedProjectWorkspacePath,
+  projectWorkspaceFingerprint,
+  writeForkHistoryArchive
+}
+
+*cache.Cache gitInspectionPruneCache = cache.new({capacity: 4, ttl: 300000})
+
+def projectWorkspaceFingerprint(object project) string (
+  array keys = projectWorkspaceKeys(project)
+  string identity = ""
+  for i keys.len (
+    identity ++= keys[i].toStr().toBytes().len.toStr() ++ ":" ++ keys[i].toStr() ++ ";"
+  )
+  return identity.hashSHA256()
+)
+
+def gitInspectionCacheVersion() string (
+  return "v3"
+)
+
+def pruneGitInspectionCache(string cacheDir, string preserveName) (
+  number calls = 0
+  if gitInspectionPruneCache.has(cacheDir) (
+    calls = gitInspectionPruneCache.get(cacheDir).toNum()
+  )
+  calls += 1
+  gitInspectionPruneCache.set(cacheDir, calls)
+  if !shouldPruneGitInspectionCache(calls) (
+    return
+  )
+  storagefs.PruneCacheDir(cacheDir, preserveName)
+)
+
+def cachedProjectWorkspacePath(object project) string (
+  array keys = projectWorkspaceKeys(project)
+  if keys.len == 0 (
+    return ""
+  )
+  if keys.len == 1 (
+    string localPath = localBlobPath(keys[1].toStr())
+    if fs.exists(localPath) (
+      return localPath
+    )
+  )
+  string cacheDir = tmpDir ++ "git-inspection/"
+  void fs.mkdir(cacheDir, {recursive: true})
+  string cacheName = projectWorkspaceFingerprint(project) ++ ".mwp"
+  pruneGitInspectionCache(cacheDir, cacheName)
+  string cachedPath = cacheDir ++ cacheName
+  if fs.exists(cachedPath) (
+    return cachedPath
+  )
+  string lockName = "git-inspection-workspace-" ++ cacheName
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  if fs.exists(cachedPath) (
+    return cachedPath
+  )
+  string temporaryPath = cachedPath ++ ".tmp." ++ randomString(8)
+  if !copyProjectWorkspaceToPath(project, temporaryPath) (
+    void fs.remove(temporaryPath)
+    return ""
+  )
+  if !fs.rename(temporaryPath, cachedPath) (
+    void fs.remove(temporaryPath)
+    if !fs.exists(cachedPath) (
+      return ""
+    )
+  )
+  return cachedPath
+)
+
+def writeForkHistoryArchive(object project, string branch, string forkId, string outputPath) object (
+  string forkJson = gitinspection.ForkHistoryArchiveJSON(cachedProjectWorkspacePath(project), outputPath, branch, forkId, project.id.toStr())
+  auto parsed = json.parse(forkJson, {type: "object"})
+  if parsed.isErr() or parsed.unwrap().assert(object).ok != true (
+    void fs.remove(outputPath)
+    return {ok: false}
+  )
+  return {ok: true, manifest: parsed.unwrap().assert(object).manifest.assert(object)}
+)

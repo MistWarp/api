@@ -1,0 +1,278 @@
+export {
+  handleCreateNews,
+  handleDeleteNews,
+  handleGetNews,
+  handleGetNewsItem,
+  handleUpdateNews,
+  handleViewNews
+}
+
+string newsLock = "news"
+
+def handleGetNews(*serve.Context c) (
+  array items = loadNews()
+  array visible = []
+  for i items.len (
+    object item = items[i].assert(object)
+    boolean archived = item.contains("archived") and item.archived == true
+    if !archived or contextBool(c, "isAdmin") (
+      visible.append(newsResponse(item, contextString(c, "username"), contextBool(c, "isAdmin")))
+    )
+  )
+  c.json(200, {ok: true, news: visible})
+)
+
+def handleGetNewsItem(*serve.Context c) (
+  string id = c.param("id")
+  array items = loadNews()
+  for i items.len (
+    object item = items[i].assert(object)
+    if item.id.toStr() == id (
+      if item.contains("archived") and item.archived == true and !contextBool(c, "isAdmin") (
+        c.notFound("news post not found")
+        return
+      )
+      c.json(200, {ok: true, item: newsResponse(item, contextString(c, "username"), contextBool(c, "isAdmin"))})
+      return
+    )
+  )
+  c.notFound("news post not found")
+)
+
+def handleCreateNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleCreateNewsLocked(c)
+)
+
+def handleCreateNewsLocked(*serve.Context c) (
+  object body = requestJSON(c)
+  string title = body.title.toStr().strip()
+  string content = body.body.toStr().strip()
+  if title == "" or title.len > 120 (
+    c.badRequest("invalid title")
+    return
+  )
+  if content == "" or content.len > 20000 (
+    c.badRequest("invalid body")
+    return
+  )
+  string category = "update"
+  if body.contains("category") (
+    category = body.category.toStr().toLower().strip()
+  )
+  if !isValidNewsCategory(category) (
+    c.badRequest("invalid post type")
+    return
+  )
+  object link = {}
+  if body.contains("linkUrl") and body.linkUrl.toStr().strip() != "" (
+    string linkUrl = body.linkUrl.toStr().strip()
+    string linkLabel = body.linkLabel.toStr().strip()
+    if (!linkUrl.startsWith("https://") and !linkUrl.startsWith("/")) or linkLabel == "" or linkLabel.len > 60 or linkUrl.len > 500 (
+      c.badRequest("invalid post link")
+      return
+    )
+    link = {label: linkLabel, url: linkUrl}
+  )
+  object poll = {}
+  if category == "poll" (
+    if !body.contains("options") or body.options == null (
+      c.badRequest("polls need at least two options")
+      return
+    )
+    array rawOptions = body.options.assert(array)
+    array options = []
+    for i rawOptions.len (
+      string optionText = rawOptions[i].toStr().strip()
+      if optionText != "" and optionText.len <= 120 and options.len < 6 (
+        options.append({id: "po" ++ randomString(8), text: optionText, voters: []})
+      )
+    )
+    if options.len < 2 (
+      c.badRequest("polls need at least two options")
+      return
+    )
+    poll = {options: options}
+  )
+  object item = {
+    id: "nw" ++ randomString(12),
+    title: title,
+    body: content,
+    format: "markdown",
+    category: category,
+    author: contextString(c, "username"),
+    authorId: contextString(c, "userId"),
+    created: timestamp,
+    views: 0,
+    viewHistory: {},
+    reactions: {}
+  }
+  if link.len > 0 (
+    item.link = link
+  )
+  if category == "poll" (
+    item.poll = poll
+  )
+  array items = loadNews()
+  array next = [item]
+  for i items.len (
+    next.append(items[i])
+  )
+  if !saveNews(next) (
+    c.internalError("could not save news post")
+    return
+  )
+  startNewsAnnouncement(item.author.toStr(), item.id.toStr(), item.title.toStr())
+  c.json(201, {ok: true, item: newsResponse(item, contextString(c, "username"), contextBool(c, "isAdmin"))})
+)
+
+def handleUpdateNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleUpdateNewsLocked(c)
+)
+
+def handleUpdateNewsLocked(*serve.Context c) (
+  string id = c.param("id")
+  object body = requestJSON(c)
+  string title = body.title.toStr().strip()
+  string content = body.body.toStr().strip()
+  if title == "" or title.len > 120 (
+    c.badRequest("invalid title")
+    return
+  )
+  if content == "" or content.len > 20000 (
+    c.badRequest("invalid body")
+    return
+  )
+  string category = (body.category ?? "update").toStr().toLower().strip()
+  if !isValidNewsCategory(category) (
+    c.badRequest("invalid post type")
+    return
+  )
+  object link = {}
+  if body.contains("linkUrl") and body.linkUrl.toStr().strip() != "" (
+    string linkUrl = body.linkUrl.toStr().strip()
+    string linkLabel = body.linkLabel.toStr().strip()
+    if (!linkUrl.startsWith("https://") and !linkUrl.startsWith("/")) or linkLabel == "" or linkLabel.len > 60 or linkUrl.len > 500 (
+      c.badRequest("invalid post link")
+      return
+    )
+    link = {label: linkLabel, url: linkUrl}
+  )
+  array items = loadNews()
+  for i items.len (
+    object item = items[i].assert(object)
+    if item.id.toStr() == id (
+      item.title = title
+      item.body = content
+      item.format = "markdown"
+      item.category = category
+      item.updated = timestamp
+      if link.len == 0 (
+        if item.contains("link") (
+          item.delete("link")
+        )
+      ) else (
+        item.link = link
+      )
+      if body.contains("archived") and body.archived != null (
+        item.archived = body.archived == true
+      )
+      if category != "poll" and item.contains("poll") (
+        item.delete("poll")
+      )
+      if category == "poll" (
+        if !body.contains("options") or body.options == null (
+          c.badRequest("polls need at least two options")
+          return
+        )
+        array oldOptions = []
+        if item.contains("poll") and item.poll != null (
+          oldOptions = item.poll.assert(object).options.assertElse(array, [])
+        )
+        array rawOptions = body.options.assert(array)
+        array options = []
+        for p rawOptions.len (
+          string optionText = rawOptions[p].toStr().strip()
+          if optionText != "" and optionText.len <= 120 and options.len < 6 (
+            object pollOption = {id: "po" ++ randomString(8), text: optionText, voters: []}
+            if p < oldOptions.len (
+              object oldOption = oldOptions[p].assert(object)
+              if oldOption.text.toStr() == optionText (
+                pollOption = oldOption
+              )
+            )
+            options.append(pollOption)
+          )
+        )
+        if options.len < 2 (
+          c.badRequest("polls need at least two options")
+          return
+        )
+        item.poll = {options: options}
+      )
+      items[i] = item
+      if !saveNews(items) (
+        c.internalError("could not save news post")
+        return
+      )
+      c.json(200, {ok: true, item: newsResponse(item, contextString(c, "username"), true)})
+      return
+    )
+  )
+  c.notFound("news post not found")
+)
+
+def handleViewNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleViewNewsLocked(c)
+)
+
+def handleViewNewsLocked(*serve.Context c) (
+  string id = c.param("id")
+  array items = loadNews()
+  for i items.len (
+    object item = items[i].assert(object)
+    if item.id.toStr() == id and !(item.contains("archived") and item.archived == true) (
+      item.views = item.views.toNum() + 1
+      object viewHistory = {}
+      if item.contains("viewHistory") and item.viewHistory != null (
+        viewHistory = item.viewHistory.assert(object)
+      )
+      string day = (timestamp / 86400000).toInt().toStr()
+      viewHistory[day] = viewHistory[day].toNum() + 1
+      item.viewHistory = viewHistory
+      items[i] = item
+      if !saveNews(items) (
+        c.internalError("could not record news view")
+        return
+      )
+      c.json(200, {ok: true})
+      return
+    )
+  )
+  c.notFound("news post not found")
+)
+
+def handleDeleteNews(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleDeleteNewsLocked(c)
+)
+
+def handleDeleteNewsLocked(*serve.Context c) (
+  string id = c.param("id")
+  array items = loadNews()
+  array next = []
+  for i items.len (
+    object item = items[i]
+    if item.id.toStr() != id (
+      next.append(item)
+    )
+  )
+  saveNews(next)
+  c.json(200, {ok: true})
+)

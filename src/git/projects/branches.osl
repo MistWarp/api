@@ -1,0 +1,173 @@
+export {
+  handleCreateProjectBranch,
+  handleDeleteProjectBranch,
+  handleListProjectBranches,
+  handlePrepareBranchMerge,
+  handleProjectBranchMutation,
+  handleRenameProjectBranch
+}
+
+def handleListProjectBranches(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  c.json(200, {ok: true, current: projectVersionHistory(project).branch, branches: projectBranchResponse(project)})
+)
+
+def handleProjectBranchMutation(*serve.Context c, string action) (
+  object response = mutateProjectBranchesLocked(c, action)
+  if response.len > 0 (
+    c.json(200, response)
+  )
+)
+
+def mutateProjectBranchesLocked(*serve.Context c, string action) object (
+  warmProjectOrgAccess(c.param("id"), c)
+  string lockName = "project-history-" ++ c.param("id")
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return {}
+  )
+  object project = res.project.assert(object)
+  if !canEditProject(project, c) or !canSeeInsideProject(project, c) (
+    c.forbidden("only project maintainers can manage branches")
+    return {}
+  )
+  object body = requestJSON(c)
+  string branch = (body.branch ?? "").toStr().strip()
+  string name = (body.name ?? "").toStr().strip()
+  string from = (body.from ?? "").toStr().strip()
+  if action == "create" and from == "" (
+    from = projectVersionHistory(project).branch.toStr()
+  )
+  string sourcePath = tmpDir ++ project.id.toStr() ++ ".branches-source." ++ randomString(8) ++ ".mwp"
+  string outputPath = tmpDir ++ project.id.toStr() ++ ".branches-output." ++ randomString(8) ++ ".mwp"
+  if !copyProjectWorkspaceToPath(project, sourcePath) (
+    void fs.remove(sourcePath)
+    c.json(409, {ok: false, error: "save the project before managing its branches", code: "branch_history_unavailable"})
+    return {}
+  )
+  object history = projectVersionHistory(project)
+  history.head = projectGitHead(project)
+  string historyJson = json.stringify(history)
+  string rewriteJson = gitinspection.ManageBranchArchiveJSON(sourcePath, outputPath, action, branch, name, from, historyJson)
+  auto parsedRewrite = json.parse(rewriteJson, {type: "object"})
+  void fs.remove(sourcePath)
+  if parsedRewrite.isErr() or parsedRewrite.unwrap().assert(object).ok != true or !fs.exists(outputPath) (
+    string message = if parsedRewrite.isErr() then "could not update the branch" else (parsedRewrite.unwrap().assert(object).error ?? "could not update the branch").toStr()
+    void fs.remove(outputPath)
+    c.json(409, {ok: false, error: message, code: "branch_update_unavailable"})
+    return {}
+  )
+  object rewrite = parsedRewrite.unwrap().assert(object)
+  object manifest = rewrite.manifest.assert(object)
+  byte[] workspaceBody = fs.readFileBytes(outputPath).unwrapOr("".toBytes())
+  void fs.remove(outputPath)
+  if workspaceBody.len > maxWorkspaceBytes (
+    c.json(413, {ok: false, error: "MistWarp project history exceeds the 512 MB limit", code: "workspace_too_large"})
+    return {}
+  )
+  string workspaceKey = projectWorkspaceSnapshotKey(contentHash(workspaceBody))
+  if !stageR2Blob(workspaceKey, workspaceBody, "application/x-mistwarp-project", "") (
+    c.internalError("could not store the updated branch history")
+    return {}
+  )
+  array previousWorkspaceKeys = projectWorkspaceKeys(project)
+  project.workspaceKey = workspaceKey
+  project.workspaceLayers = [workspaceKey]
+  project.historyBytes = workspaceBody.len
+  project.gitHead = manifest.head
+  project.gitBranch = manifest.branch
+  if manifest.contains("commits") and manifest.commits != null (
+    project.gitCommits = paginate(manifest.commits.assert(array), 0, 50)
+  )
+  project.gitGraph = manifest.graph.assertElse(object, {branches: [], branchLogs: [], nodes: []})
+  project.edited = timestamp
+  if !saveProject(project) (
+    removeProjectStorageKeyIfOrphaned(workspaceKey, project.id.toStr(), true)
+    c.internalError("could not save the updated branches")
+    return {}
+  )
+  for i previousWorkspaceKeys.len (
+    string previousKey = previousWorkspaceKeys[i].toStr()
+    if previousKey != workspaceKey (
+      removeProjectStorageKeyIfOrphaned(previousKey, project.id.toStr(), true)
+    )
+  )
+  object response = {
+    ok: true,
+    current: project.gitBranch,
+    branches: projectBranchResponse(project)
+  }
+  return response
+)
+
+def handleCreateProjectBranch(*serve.Context c) (
+  handleProjectBranchMutation(c, "create")
+)
+
+def handleRenameProjectBranch(*serve.Context c) (
+  handleProjectBranchMutation(c, "rename")
+)
+
+def handleDeleteProjectBranch(*serve.Context c) (
+  handleProjectBranchMutation(c, "delete")
+)
+
+def handlePrepareBranchMerge(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canEditProject(res.project.assert(object), c) or !canSeeInsideProject(res.project.assert(object), c) (
+    c.forbidden("only project maintainers can merge branches")
+    return
+  )
+  object project = res.project.assert(object)
+  object body = requestJSON(c)
+  string sourceBranch = (body.source ?? "").toStr().strip()
+  string targetBranch = (body.target ?? "").toStr().strip()
+  if sourceBranch == "" or targetBranch == "" or sourceBranch == targetBranch (
+    c.badRequest("choose two different branches")
+    return
+  )
+  string sourceHead = projectBranchHead(project, sourceBranch)
+  string targetHead = projectBranchHead(project, targetBranch)
+  if sourceHead == "" or targetHead == "" (
+    c.notFound("branch not found")
+    return
+  )
+  if projectUncommittedSummary(project).len > 0 (
+    c.json(409, {ok: false, error: "Commit the changes saved in this project before merging branches.", code: "uncommitted_changes"})
+    return
+  )
+  string workspacePath = cachedProjectWorkspacePath(project)
+  if workspacePath == "" (
+    c.internalError("could not assemble project history")
+    return
+  )
+  string mergeJson = gitinspection.PrepareBranchMergeJSON(workspacePath, targetHead, sourceHead)
+  auto parsedMerge = json.parse(mergeJson, {type: "object"})
+  if parsedMerge.isErr() or parsedMerge.unwrap().assert(object).ok != true (
+    string message = if parsedMerge.isErr() then "could not prepare the branch merge" else (parsedMerge.unwrap().assert(object).error ?? "could not prepare the branch merge").toStr()
+    c.json(409, {ok: false, error: message, code: "branch_merge_unavailable"})
+    return
+  )
+  object merge = parsedMerge.unwrap().assert(object)
+  c.json(200, {
+    ok: true,
+    merge: merge,
+    targetProjectId: project.id,
+    sourceBranch: sourceBranch,
+    targetBranch: targetBranch,
+    sourceHead: sourceHead,
+    targetHead: targetHead,
+    expectedHead: targetHead,
+    expectedRevision: projectSaveRevision(project)
+  })
+)

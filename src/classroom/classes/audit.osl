@@ -1,0 +1,24 @@
+export {
+  handleGetClassAudit,
+  recordClassroomAudit
+}
+
+def recordClassroomAudit(string classId,*serve.Context c, string action, object detail) (
+  string id = "ca" ++ storagefs.UniqueTimestamp() ++ randomString(4)
+  void classroomAuditDocs.insertOne({
+    _id: id,
+    classId: classId,
+    actorId: contextString(c, "userId"),
+    actor: contextString(c, "username"),
+    action: action,
+    detail: detail,
+    at: timestamp
+  })
+)
+
+def handleGetClassAudit(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  array events = classroomAuditDocs.where("classId", "==", classDoc["_id"].toStr()).sort("at", "desc").limit(200).all()
+  c.json(200, {ok: true, events: events})
+)

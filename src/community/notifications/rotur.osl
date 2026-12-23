@@ -1,0 +1,45 @@
+export {}
+
+def notifyRequestBody(string target, string actor, string notifType, object extra) object (
+  object data = {}
+  array keys = extra.getKeys()
+  for i keys.len (
+    string key = keys[i].toStr()
+    data[key] = extra[key]
+  )
+  data.from = actor
+  return {
+    source: "mistwarp",
+    title: actor,
+    body: notificationBody(actor, notifType, extra),
+    data: data,
+    users: [target]
+  }
+)
+
+def notifyHeaders() object (
+  return {
+    "Authorization": "Bearer " ++ mistwarpRoturToken,
+    "Content-Type": "application/json"
+  }
+)
+
+def postRoturNotification(string target, string targetId, string actor, string actorId, string notifType, object extra) boolean (
+  if mistwarpRoturToken == "" (
+    return false
+  )
+  object payload = sanitizeNotificationPayload(extra, notifType, actor)
+  object requestBody = {target: target, actor: actor, type: notifType, data: payload, platform: "mistwarp", platform_data: payload}
+  if targetId != "" (
+    requestBody.target_id = targetId
+  )
+  if actorId != "" (
+    requestBody.actor_id = actorId
+  )
+  object resp = requests.post(roturBase ++ "/v2/notifications", {
+    timeoutMs: 5000,
+    headers: notifyHeaders(),
+    body: json.stringify(requestBody)
+  }).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  return resp.status == 200
+)

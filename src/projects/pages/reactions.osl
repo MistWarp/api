@@ -1,0 +1,91 @@
+export {
+  handleReactProject
+}
+
+def handleReactProject(*serve.Context c) (
+  runLocked("project-reactions:" ++ c.param("id"), def() -> (
+    handleReactProjectLocked(c)
+  ))
+)
+
+def handleReactProjectLocked(*serve.Context c) (
+  object body = requestJSON(c)
+  string reactionType = body.type.toStr()
+  if !isValidReaction(reactionType) (
+    c.badRequest("invalid reaction")
+    return
+  )
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canViewProject(project, c) (
+    c.notFound("project not found")
+    return
+  )
+
+  string viewer = normalizeUsername(contextString(c, "username"))
+  array loves = project.loves.assert(array)
+  array broken = []
+  if project.contains("brokenhearts") (
+    broken = project.brokenhearts.assert(array)
+  )
+  number previousLikes = loves.len
+  if !project.contains("everLoved") or project.everLoved == null (
+    project.everLoved = loves.clone()
+  )
+  boolean hadHeart = loves.contains(viewer)
+  boolean hadBroken = broken.contains(viewer)
+  loves = removeString(loves, viewer)
+  broken = removeString(broken, viewer)
+  boolean addedHeart = false
+  boolean firstLove = false
+  if reactionType == "heart" and !hadHeart (
+    loves.append(viewer)
+    addedHeart = true
+    array everLoved = (project.everLoved ?? []).assertElse(array, [])
+    if !everLoved.contains(viewer) (
+      everLoved.append(viewer)
+      project.everLoved = everLoved
+      firstLove = true
+    )
+  )
+  if reactionType == "brokenheart" and !hadBroken (
+    broken.append(viewer)
+  )
+  project.loves = loves
+  project.brokenhearts = broken
+  if !saveProject(project) (
+    c.internalError("could not save reaction")
+    return
+  )
+  upsertIndexEntry(project)
+
+  if !isOrgOwned(project) (
+    notifyLikeMilestones(project.owner.toStr(), "project", project.id.toStr(), previousLikes, loves.len, "/project/" ++ project.id.toStr(), {projectId: project.id, projectTitle: project.title})
+  )
+  if addedHeart (
+    notifyContentOwner(project, viewer, "love", {projectId: project.id, projectTitle: project.title})
+    if firstLove and normalizeUsername(viewer) != normalizeUsername(project.owner.toStr()) and !isOrgOwned(project) (
+      roturBadgeEvent(project.owner.toStr(), "love_received", 0)
+    )
+    addActivity(viewer, "love", {projectId: project.id, projectTitle: project.title, projectOwner: project.owner})
+  )
+
+  string myReaction = ""
+  if loves.contains(viewer) (
+    myReaction = "heart"
+  )
+  if broken.contains(viewer) (
+    myReaction = "brokenheart"
+  )
+  siteBroadcastStats(project.id.toStr(), contextString(c, "username"), {reaction: myReaction})
+  c.json(200, {
+    ok: true,
+    hearts: loves.len,
+    brokenHearts: broken.len,
+    myReaction: myReaction
+  })
+)

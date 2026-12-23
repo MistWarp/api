@@ -1,0 +1,128 @@
+export {
+  ensureUserIdentity,
+  forgetUserIdMapping,
+  identityMatches,
+  loadUserIds,
+  saveUserIds,
+  userIdForUsername,
+  userIdsCache,
+  usernameOwnedByOtherUser
+}
+
+*cache.Cache userIdsCache = cache.new({capacity: 10000, ttl: 300000})
+
+def loadUserIds() object (
+  auto res = readFile(userIdsFile)
+  if !res.ok (
+    return {users: {}}
+  )
+  return res.data.assert(object)
+)
+
+def saveUserIds(object data) boolean (
+  return writeFile(userIdsFile, data)
+)
+
+def userIdForUsername(string username) string (
+  string wanted = normalizeUsername(username)
+  if wanted == "" (
+    return ""
+  )
+  string cacheKey = "username:" ++ wanted
+  if userIdsCache.has(cacheKey) (
+    return userIdsCache.get(cacheKey).toStr()
+  )
+  object data = loadUserIds()
+  object users = data.users
+  array ids = users.getKeys()
+  for i ids.len (
+    string userId = ids[i].toStr()
+    if normalizeUsername(users[userId].toStr()) == wanted (
+      userIdsCache.set(cacheKey, userId)
+      return userId
+    )
+  )
+  userIdsCache.set(cacheKey, "")
+  return ""
+)
+
+def identityMatches(string storedId, string storedUsername, string userId, string username) boolean (
+  if storedId != "" and userId != "" (
+    return storedId == userId
+  )
+  return normalizeUsername(storedUsername) == normalizeUsername(username)
+)
+
+def ensureUserIdentity(string userId, string username) (
+  if userId == "" or username == "" (
+    return
+  )
+  string targetKey = normalizeUsername(username)
+  object data = loadUserIds()
+  object users = data.users
+  boolean staleRemoved = false
+  array existingIds = users.getKeys()
+  for i existingIds.len (
+    string otherId = existingIds[i].toStr()
+    if otherId != userId and normalizeUsername(users[otherId].toStr()) == targetKey (
+      users.delete(otherId)
+      userIdsCache.set(otherId, "")
+      staleRemoved = true
+    )
+  )
+  string current = ""
+  if users.contains(userId) (
+    current = users[userId].toStr()
+  )
+  if current != "" and current != username (
+    renameUser(userId, current, username)
+  ) else (
+    backfillOwnerIdForUserProjects(userId, username)
+  )
+  if current != username or staleRemoved (
+    users[userId] = username
+    saveUserIds(data)
+    userIdsCache.set(userId, username)
+  )
+  userIdsCache.set("username:" ++ targetKey, userId)
+)
+
+def usernameOwnedByOtherUser(string userId, string username) boolean (
+  string key = normalizeUsername(username)
+  if userId == "" or key == "" (
+    return false
+  )
+  if isSafePathPart(key) (
+    auto profileRes = readFile(usersDir ++ key ++ ".json")
+    if profileRes.ok (
+      object profile = profileRes.data.assert(object)
+      string profileUserId = (profile.userId ?? "").toStr()
+      if profileUserId != "" and profileUserId != userId (
+        return true
+      )
+    )
+  )
+  object idUsers = loadUserIds().users.assertElse(object, {})
+  array ids = idUsers.getKeys()
+  for i ids.len (
+    string otherId = ids[i].toStr()
+    if otherId != userId and normalizeUsername(idUsers[otherId].toStr()) == key (
+      return true
+    )
+  )
+  return false
+)
+
+def forgetUserIdMapping(string userId) (
+  if userId == "" (
+    return
+  )
+  object idData = loadUserIds()
+  object idUsers = idData.users
+  if idUsers.contains(userId) (
+    idUsers.delete(userId)
+    saveUserIds(idData)
+  )
+  userIdsCache.set(userId, "")
+  identityRefreshCache.set(userId, "")
+)

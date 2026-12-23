@@ -1,0 +1,62 @@
+export {
+  handleSetAdminNote
+}
+
+def adminNotesFile() string (
+  return "data/admin-notes.json"
+)
+
+def loadAdminNotes() object (
+  auto res = readFile(adminNotesFile())
+  if !res.ok (
+    return {notes: {}}
+  )
+  object data = res.data.assertElse(object, {})
+  if !data.contains("notes") (
+    data.notes = {}
+  )
+  return data
+)
+
+def adminNoteFor(string key) object (
+  object notes = loadAdminNotes().notes.assertElse(object, {})
+  if notes.contains(key) (
+    return notes[key].assertElse(object, {text: "", by: "", updated: 0})
+  )
+  return {text: "", by: "", updated: 0}
+)
+
+def handleSetAdminNote(*serve.Context c) (
+  object body = requestJSON(c)
+  string key = normalizeUsername(body.username.toStr())
+  string text = (body.note ?? "").toStr().strip()
+  if key == "" or !isSafePathPart(key) (
+    c.badRequest("username is required")
+    return
+  )
+  if text.len > 4000 (
+    c.badRequest("note is too long")
+    return
+  )
+  boolean saved = saveAdminNoteLocked(c, key, text)
+  if !saved (
+    c.internalError("could not save the note")
+    return
+  )
+  c.json(200, {ok: true, note: adminNoteFor(key)})
+)
+
+def saveAdminNoteLocked(*serve.Context c, string key, string text) boolean (
+  sync.lock("admin-notes")
+  defer sync.unlock("admin-notes")
+  object data = loadAdminNotes()
+  object notes = data.notes.assertElse(object, {})
+  if text == "" (
+    notes.delete(key)
+  ) else (
+    notes[key] = {text: text, by: contextString(c, "username"), updated: timestamp}
+  )
+  data.notes = notes
+  boolean saved = writeFile(adminNotesFile(), data)
+  return saved
+)

@@ -1,0 +1,142 @@
+export {
+  handleDeleteProject,
+  handleGetMyTrash,
+  handlePurgeTrashedProject,
+  handleRestoreProject
+}
+
+def handleDeleteProject(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if projectRoleFor(project, c) != "owner" and !contextBool(c, "isAdmin") (
+    c.forbidden("not your project")
+    return
+  )
+  if contextString(c, "sessionScope") == "editor" and !editorCanDeleteProject(project) (
+    c.json(403, {ok: false, code: "editor_scope", error: "Open MistWarp to do this."})
+    return
+  )
+  if project.shared == true and !contextBool(c, "isAdmin") (
+    c.badRequest("unshare the project before deleting it")
+    return
+  )
+
+  number recoveryDays = mistwarpBenefitsForProject(project).recoveryDays.toNum()
+  project.deletedAt = timestamp
+  project.purgeAt = timestamp + (recoveryDays * 86400000)
+  project.recoveryDays = recoveryDays
+  project.shared = false
+  project.visibility = "private"
+  if !writeFile(trashDir ++ project.id.toStr() ++ ".json", project) (
+    c.internalError("failed to move the project to trash")
+    return
+  )
+  deleteProjectFile(project.id.toStr())
+  removeFromIndex(project.id.toStr())
+  removeProjectFromSpaces(project.id.toStr())
+  object profile = loadProfile(project.owner.toStr())
+  if profile.featuredProject.toStr() == project.id.toStr() (
+    profile.featuredProject = ""
+    saveProfile(profile)
+  )
+  c.json(200, {ok: true, recoverableUntil: project.purgeAt, recoveryDays: recoveryDays})
+)
+
+def loadTrashedProject(string id) object (
+  if !isSafePathPart(id) (
+    return {ok: false, error: "invalid project id"}
+  )
+  auto res = readFile(trashDir ++ id ++ ".json")
+  if !res.ok (
+    return {ok: false, error: "trashed project not found"}
+  )
+  return {ok: true, project: res.data.assert(object)}
+)
+
+def canManageTrashedProject(object project,*serve.Context c) boolean (
+  if contextBool(c, "isAdmin") or canManageOrgContent(project, c) (
+    return true
+  )
+  return identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), contextString(c, "userId"), contextString(c, "username"))
+)
+
+def handleGetMyTrash(*serve.Context c) (
+  purgeExpiredTrash()
+  array projects = []
+  string userId = contextString(c, "userId")
+  string username = contextString(c, "username")
+  array files = fs.readDir(trashDir).unwrapOr([])
+  for i files.len (
+    string file = files[i].toStr()
+    if file.endsWith(".json") (
+      auto res = readFile(trashDir ++ file)
+      if res.ok (
+        object project = res.data.assert(object)
+        string ownerId = (project.ownerId ?? "").toStr()
+        if identityMatches(ownerId, project.owner.toStr(), userId, username) or orgContentPublisherAccess(project, c) == "yes" (
+          projects.append({
+            id: project.id,
+            title: project.title,
+            deletedAt: project.deletedAt,
+            purgeAt: project.purgeAt,
+            recoveryDays: project.recoveryDays,
+            thumbUrl: keyedThumbUrlFor(project)
+          })
+        )
+      )
+    )
+  )
+  projects.sortBy("deletedAt", "descending")
+  c.json(200, {ok: true, projects: projects})
+)
+
+def handleRestoreProject(*serve.Context c) (
+  auto res = loadTrashedProject(c.param("id"))
+  if !res.ok (
+    c.notFound("trashed project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canManageTrashedProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
+  if project.purgeAt.toNum() <= timestamp (
+    purgeProject(project)
+    c.notFound("the recovery period has ended")
+    return
+  )
+  if fs.exists(projectsDir ++ project.id.toStr() ++ ".json") (
+    c.json(409, {ok: false, error: "a project with this id already exists"})
+    return
+  )
+  project.delete("deletedAt")
+  project.delete("purgeAt")
+  project.delete("recoveryDays")
+  if !saveProject(project) (
+    c.internalError("failed to restore the project")
+    return
+  )
+  void fs.remove(trashDir ++ project.id.toStr() ++ ".json")
+  upsertIndexEntry(project)
+  c.json(200, {ok: true, project: projectResponse(project, c)})
+)
+
+def handlePurgeTrashedProject(*serve.Context c) (
+  auto res = loadTrashedProject(c.param("id"))
+  if !res.ok (
+    c.notFound("trashed project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canManageTrashedProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
+  purgeProject(project)
+  c.json(200, {ok: true})
+)

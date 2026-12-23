@@ -1,0 +1,188 @@
+export {
+  ledgerAllowance,
+  ledgerFreeAll,
+  logLedgerSetup,
+  usesRoturStorage
+}
+
+string ledgerSecret = configValue("ROTUR_SERVICE_SECRET", "")
+string ledgerBaseSetting = configValue("ROTUR_LOCAL_API_URL", "")
+
+def ledgerBase() string (
+  string base = ledgerBaseSetting.strip()
+  while base.endsWith("/") (
+    base = base.left(base.len - 1)
+  )
+  if base == "" (
+    return "http://127.0.0.1:5602"
+  )
+  return base
+)
+
+def ledgerIsLoopback(string base) boolean (
+  array prefixes = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+  for i prefixes.len (
+    string prefix = prefixes[i].toStr()
+    if base.startsWith(prefix) (
+      string port = base.right(base.len - prefix.len)
+      return port != "" and port.toNum() > 0 and port.toNum().toInt().toStr() == port
+    )
+  )
+  return false
+)
+
+def ledgerReady() boolean (
+  return ledgerSecret.strip() != "" and ledgerIsLoopback(ledgerBase())
+)
+
+def logLedgerSetup() (
+  if ledgerSecret.strip() == "" (
+    log "WARNING: ROTUR_SERVICE_SECRET isn't set, so MistWarp storage isn't counted against anyone's Rotur storage"
+  ) else if !ledgerIsLoopback(ledgerBase()) (
+    log "WARNING: ROTUR_LOCAL_API_URL has to be a loopback address such as http://127.0.0.1:5602, so MistWarp storage isn't counted"
+  )
+)
+
+def usesRoturStorage(string userId) boolean (
+  return userId != "" and !isStudentUserId(userId)
+)
+
+def ledgerCall(string method, string path, object body) object (
+  if !ledgerReady() (
+    return {status: 0, body: {}}
+  )
+  object options = {timeout: 10, headers: {
+    "Content-Type": "application/json",
+    "X-Rotur-Service-Secret": ledgerSecret.strip(),
+    "X-Rotur-App": "mistwarp"
+  }}
+  if body.getKeys().len > 0 (
+    options.body = json.stringify(body)
+  )
+  string target = ledgerBase() ++ path
+  object failed = {body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false}
+  object resp = {}
+  if method == "GET" (
+    resp = requests.get(target, options).unwrapOr(failed)
+  ) else if method == "POST" (
+    resp = requests.post(target, options).unwrapOr(failed)
+  ) else (
+    resp = requests.delete(target, options).unwrapOr(failed)
+  )
+  number status = (resp.status ?? 0).toNum().toInt()
+  object data = {}
+  auto parsed = json.parse((resp.body ?? "").toStr(), {type: "object"})
+  if !parsed.isErr() (
+    data = parsed.unwrap().assertElse(object, {})
+  )
+  return {status: status, body: data}
+)
+
+def ledgerAllowance(string userId) object (
+  object resp = ledgerCall("GET", "/v2/storage-ledger/usage?user_id=" ++ url.escape(userId), {})
+  if resp.status != 200 (
+    return {ok: false}
+  )
+  object body = resp.body
+  return {
+    ok: true,
+    used: (body.usage ?? 0).toNum(),
+    max: (body.max ?? 0).toNum(),
+    available: (body.available ?? 0).toNum(),
+    bytes: (body.bytes ?? 0).toNum(),
+    reserved: (body.reserved ?? 0).toNum()
+  }
+)
+
+def ledgerCounted(string userId) object (
+  object resp = ledgerCall("GET", "/v2/storage-ledger/objects?user_id=" ++ url.escape(userId), {})
+  if resp.status != 200 (
+    return {ok: false, objects: {}, status: resp.status}
+  )
+  object objects = {}
+  array listed = (resp.body.objects ?? []).assertElse(array, [])
+  for i listed.len (
+    object entry = listed[i].assertElse(object, {})
+    objects[(entry.object ?? "").toStr()] = (entry.bytes ?? 0).toNum()
+  )
+  return {ok: true, objects: objects}
+)
+
+def ledgerReserve(string userId, string reservation, string objectName, number bytes, number ttl) object (
+  object body = {id: reservation, user_id: userId, object: objectName, bytes: bytes}
+  if ttl > 0 (
+    body.ttl_seconds = ttl
+  )
+  object resp = ledgerCall("POST", "/v2/storage-ledger/reservations", body)
+  if resp.status == 200 or resp.status == 201 (
+    return {ok: true, status: resp.status}
+  )
+  object answer = resp.body
+  if resp.status == 413 (
+    return {
+      ok: false,
+      status: 413,
+      used: (answer.usage ?? 0).toNum(),
+      max: (answer.max ?? 0).toNum(),
+      available: (answer.available ?? 0).toNum(),
+      needed: (answer.needed ?? 0).toNum()
+    }
+  )
+  if resp.status != 0 (
+    log "[ledger] reserving " ++ objectName ++ " for " ++ userId ++ " failed: " ++ resp.status.toStr() ++ " " ++ (answer.code ?? "").toStr()
+  )
+  return {ok: false, status: resp.status}
+)
+
+def ledgerCommit(string userId, string reservation, number bytes) boolean (
+  for attempt 3 (
+    object resp = ledgerCall("POST", "/v2/storage-ledger/reservations/" ++ reservation ++ "/commit", {user_id: userId, bytes: bytes})
+    if resp.status == 200 (
+      return true
+    )
+    if resp.status != 0 and resp.status < 500 (
+      log "[ledger] committing " ++ reservation ++ " for " ++ userId ++ " failed: " ++ resp.status.toStr() ++ " " ++ (resp.body.code ?? "").toStr()
+      return false
+    )
+    if !ledgerReady() (
+      return false
+    )
+    wait 0.5
+  )
+  log "[ledger] couldn't reach Rotur to commit " ++ reservation ++ " for " ++ userId
+  return false
+)
+
+def ledgerRelease(string userId, string reservation) (
+  object resp = ledgerCall("DELETE", "/v2/storage-ledger/reservations/" ++ reservation ++ "?user_id=" ++ url.escape(userId), {})
+  if resp.status != 200 and resp.status != 0 (
+    log "[ledger] releasing " ++ reservation ++ " for " ++ userId ++ " failed: " ++ resp.status.toStr()
+  )
+)
+
+def ledgerRemove(string userId, object body) boolean (
+  body.user_id = userId
+  for attempt 3 (
+    object resp = ledgerCall("POST", "/v2/storage-ledger/objects/remove", body)
+    if resp.status == 200 or (resp.status == 404 and (resp.body.code ?? "").toStr() == "account_not_found") (
+      return true
+    )
+    if resp.status != 0 and resp.status < 500 (
+      log "[ledger] freeing storage for " ++ userId ++ " failed: " ++ resp.status.toStr() ++ " " ++ (resp.body.code ?? "").toStr()
+      return false
+    )
+    if !ledgerReady() (
+      return false
+    )
+    wait 0.5
+  )
+  log "[ledger] couldn't reach Rotur to free storage for " ++ userId ++ "; the next settle will"
+  return false
+)
+
+def ledgerFreeAll(string userId) boolean (
+  if !usesRoturStorage(userId) (
+    return true
+  )
+  return ledgerRemove(userId, {all: true})
+)

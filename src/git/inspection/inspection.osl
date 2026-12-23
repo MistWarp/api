@@ -1,0 +1,139 @@
+export {
+  handleGetCommitChanges,
+  handleGetCommitFile,
+  handleGetCommitInspection,
+  handleGetCommitLastCommits,
+  handleGetCommitTree
+}
+
+def cachedWorkspaceGitInspectionJSON(object project, string workspacePath, string sha, string operation, string requestedPath, string allowedHeads) string (
+  string cacheDir = tmpDir ++ "git-inspection-results/"
+  void fs.mkdir(cacheDir, {recursive: true})
+  string cacheKey = projectWorkspaceFingerprint(project) ++ "." ++ allowedHeads.hashSHA256() ++ "." ++ sha ++ "." ++ operation ++ "." ++ requestedPath.hashSHA256()
+  string cacheName = gitInspectionCacheVersion() ++ "." ++ cacheKey.hashSHA256() ++ ".json"
+  pruneGitInspectionCache(cacheDir, cacheName)
+  string cachePath = cacheDir ++ cacheName
+  if fs.exists(cachePath) and fs.size(cachePath).unwrapOr(0) <= 33554432 (
+    return fs.readFile(cachePath).unwrapOr("")
+  )
+  string resultJson = if sha == "worktree" then gitinspection.InspectWorktree(workspacePath, projectGitHead(project), operation, requestedPath, allowedHeads) else gitinspection.Inspect(workspacePath, sha, operation, requestedPath, allowedHeads)
+  if resultJson.toBytes().len <= 1048576 and gitinspection.InspectionError(resultJson) == "" (
+    string temporaryPath = cachePath ++ ".tmp." ++ randomString(8)
+    if !fs.writeFile(temporaryPath, resultJson) or !fs.rename(temporaryPath, cachePath) (
+      void fs.remove(temporaryPath)
+    )
+  )
+  return resultJson
+)
+
+def gitInspectionResponse(*serve.Context c, object project, string sha, string operation, string requestedPath) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  string pullIndex = (c.query("pull") ?? "")
+  string pullTarget = (c.query("pullTarget") ?? "")
+  boolean isWorktree = sha == "worktree" and pullIndex == "" and pullTarget == "" and operation != "last-commits"
+  boolean pullCommit = !isWorktree and pullIndex != "" and pullTarget != "" and canAccessPullProjectCommit(project, pullTarget, pullIndex, sha, c)
+  if !canSeeInsideProject(project, c) and !pullCommit (
+    c.notFound("commit not found")
+    return
+  )
+  if !isWorktree and !validGitObjectId(sha) (
+    c.notFound("commit not found")
+    return
+  )
+  if !isWorktree and !projectRecordsCommit(project, sha) and !pullCommit (
+    c.notFound("commit not found")
+    return
+  )
+  if isWorktree and projectGitHead(project) == "" (
+    c.notFound("commit not found")
+    return
+  )
+  if operation == "file" and !validGitFilePath(requestedPath) (
+    c.badRequest("invalid file path")
+    return
+  )
+  string allowedHeads = projectGitAllowedHeadsString(project)
+  if allowedHeads == "" (
+    c.notFound("commit not found")
+    return
+  )
+  string fingerprint = projectWorkspaceFingerprint(project)
+  string historyFingerprint = allowedHeads.hashSHA256()
+  string etag = "\"git-" ++ gitInspectionCacheVersion() ++ "-" ++ fingerprint ++ "-" ++ historyFingerprint ++ "-" ++ sha ++ "-" ++ operation ++ "-" ++ requestedPath.hashSHA256() ++ "\""
+  c.setHeader("ETag", etag)
+  c.setHeader("Vary", "Authorization, Cookie")
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  if (c.header("If-None-Match") ?? "").contains(etag) (
+    c.status(304)
+    return
+  )
+  string workspacePath = cachedProjectWorkspacePath(project)
+  if workspacePath == "" (
+    c.notFound("workspace not found")
+    return
+  )
+  string resultJson = ""
+  if operation == "file" (
+    resultJson = if isWorktree then gitinspection.InspectWorktree(workspacePath, projectGitHead(project), operation, requestedPath, allowedHeads) else gitinspection.Inspect(workspacePath, sha, operation, requestedPath, allowedHeads)
+  ) else (
+    resultJson = cachedWorkspaceGitInspectionJSON(project, workspacePath, sha, operation, requestedPath, allowedHeads)
+  )
+  string problem = gitinspection.InspectionError(resultJson)
+  if problem == "could not inspect project history" (
+    c.internalError(problem)
+    return
+  )
+  if problem != "" (
+    c.notFound(problem)
+    return
+  )
+  c.send(200, "application/json; charset=utf-8", resultJson)
+)
+
+def handleGetCommitInspection(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  string operation = if (c.query("inline") ?? "") == "1" then "commit-inline" else "commit"
+  gitInspectionResponse(c, res.project.assert(object), c.param("sha"), operation, "")
+)
+
+def handleGetCommitChanges(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  gitInspectionResponse(c, res.project.assert(object), c.param("sha"), "changes", "")
+)
+
+def handleGetCommitTree(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  gitInspectionResponse(c, res.project.assert(object), c.param("sha"), "tree", "")
+)
+
+def handleGetCommitLastCommits(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  gitInspectionResponse(c, res.project.assert(object), c.param("sha"), "last-commits", "")
+)
+
+def handleGetCommitFile(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  gitInspectionResponse(c, res.project.assert(object), c.param("sha"), "file", (c.query("path") ?? ""))
+)

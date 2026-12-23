@@ -1,0 +1,110 @@
+export {
+  backpackStoredBytes,
+  collectBackpackForUser,
+  loadBackpackItems,
+  purgeBackpackForUser
+}
+
+def backpackUserKey(string userId) string (
+  return ("backpack:" ++ userId).hashSHA256()
+)
+
+def backpackIndexPath(string userId) string (
+  return backpackDir ++ backpackUserKey(userId) ++ ".json"
+)
+
+def backpackLockName(string userId) string (
+  return "backpack-" ++ backpackUserKey(userId)
+)
+
+def loadBackpackItems(string userId) array (
+  if userId == "" (
+    return []
+  )
+  auto loaded = readFile(backpackIndexPath(userId))
+  if !loaded.ok (
+    return []
+  )
+  object data = loaded.data.assertElse(object, {})
+  return (data.items ?? []).assertElse(array, [])
+)
+
+def saveBackpackItems(string userId, array items) boolean (
+  return writeFile(backpackIndexPath(userId), {items: items})
+)
+
+def backpackStoredBytes(string userId) number (
+  return backpackTotalBytes(loadBackpackItems(userId))
+)
+
+def backpackItemView(object item) object (
+  string thumbnailKey = (item.thumbnailKey ?? "").toStr()
+  return {
+    id: item.id,
+    type: item.type,
+    mime: item.mime,
+    name: item.name,
+    bytes: backpackItemBytes(item),
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    bodyUrl: publicUrl(item.bodyKey.toStr()),
+    thumbnailUrl: if thumbnailKey == "" then "" else publicUrl(thumbnailKey)
+  }
+)
+
+def removeBackpackBlobs(object item) (
+  r2Remove(item.bodyKey.toStr())
+  string thumbnailKey = (item.thumbnailKey ?? "").toStr()
+  if thumbnailKey != "" (
+    r2Remove(thumbnailKey)
+  )
+)
+
+def deleteBackpackItems(string userId, array ids) object (
+  object split = removeBackpackItemsLocked(userId, ids)
+  if split.ok != true (
+    return {ok: false}
+  )
+  array removed = split.removed.assert(array)
+  if removed.len == 0 (
+    return {ok: true, deleted: 0, freedBytes: 0}
+  )
+  for i removed.len (
+    removeBackpackBlobs(removed[i].assert(object))
+  )
+  storageSettleSoon(userId)
+  return {ok: true, deleted: removed.len, freedBytes: backpackTotalBytes(removed)}
+)
+
+def removeBackpackItemsLocked(string userId, array ids) object (
+  sync.lock(backpackLockName(userId))
+  defer sync.unlock(backpackLockName(userId))
+  object split = backpackWithout(loadBackpackItems(userId), ids)
+  array removed = split.removed.assert(array)
+  if removed.len == 0 (
+    return {ok: true, removed: removed}
+  )
+  if !saveBackpackItems(userId, split.kept.assert(array)) (
+    return {ok: false}
+  )
+  return {ok: true, removed: removed}
+)
+
+def collectBackpackForUser(string userId) array (
+  array items = loadBackpackItems(userId)
+  array views = []
+  for i items.len (
+    views.append(backpackItemView(items[i].assert(object)))
+  )
+  return views
+)
+
+def purgeBackpackForUser(string userId) (
+  sync.lock(backpackLockName(userId))
+  defer sync.unlock(backpackLockName(userId))
+  array items = loadBackpackItems(userId)
+  for i items.len (
+    removeBackpackBlobs(items[i].assert(object))
+  )
+  void fs.remove(backpackIndexPath(userId))
+)

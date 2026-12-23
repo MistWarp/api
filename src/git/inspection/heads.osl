@@ -1,0 +1,89 @@
+export {
+  projectRecordsCommit,
+  validGitObjectId
+}
+
+def validGitObjectId(string oid) boolean (
+  return regex.match("^[a-f0-9]{40}$", oid)
+)
+
+def projectGitAllowedHeads(object project) array (
+  array heads = []
+  string head = projectGitHead(project)
+  if validGitObjectId(head) (
+    heads.append(head)
+  )
+  if project.contains("gitGraph") and project.gitGraph != null (
+    object graph = project.gitGraph.assertElse(object, {})
+    if graph.contains("branchLogs") and graph.branchLogs != null (
+      array logs = graph.branchLogs.assertElse(array, [])
+      for i logs.len (
+        object branchLog = logs[i].assertElse(object, {})
+        if branchLog.contains("oids") and branchLog.oids != null (
+          array oids = branchLog.oids.assertElse(array, [])
+          if oids.len > 0 (
+            string branchHead = oids[1].toStr()
+            if validGitObjectId(branchHead) and !heads.contains(branchHead) (
+              heads.append(branchHead)
+            )
+          )
+        )
+      )
+    )
+  )
+  return heads
+)
+
+def projectGitAllowedHeadsString(object project) string (
+  array heads = projectGitAllowedHeads(project)
+  string joined = ""
+  for i heads.len (
+    if joined != "" (
+      joined ++= ","
+    )
+    joined ++= heads[i].toStr()
+  )
+  return joined
+)
+
+def projectRecordsCommit(object project, string sha) boolean (
+  if projectGitHead(project) == sha (
+    return true
+  )
+  if project.contains("gitCommits") and project.gitCommits != null (
+    array commits = project.gitCommits.assertElse(array, [])
+    for i commits.len (
+      object commit = commits[i].assertElse(object, {})
+      if commit.contains("sha") and commit.sha.toStr() == sha (
+        return true
+      )
+    )
+  )
+  if project.contains("gitGraph") and project.gitGraph != null (
+    object graph = project.gitGraph.assertElse(object, {})
+    if graph.contains("nodes") and graph.nodes != null (
+      array nodes = graph.nodes.assertElse(array, [])
+      for i nodes.len (
+        object node = nodes[i].assertElse(object, {})
+        if node.contains("sha") and node.sha.toStr() == sha (
+          return true
+        )
+      )
+    )
+  )
+  return false
+)
+
+def validGitFilePath(string path) boolean (
+  if path == "" or path.len > 1024 or path.startsWith("/") or path.contains("\\") or path.contains("\x00") (
+    return false
+  )
+  array parts = path.split("/")
+  for i parts.len (
+    string part = parts[i].toStr()
+    if part == "" or part == "." or part == ".." (
+      return false
+    )
+  )
+  return true
+)

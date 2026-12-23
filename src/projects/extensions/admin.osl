@@ -1,0 +1,228 @@
+export {
+  handleAdminGetExtensions,
+  handleAdminGetExtensionSource,
+  handleAdminIndexProjectExtensions,
+  handleAdminSetExtensionPolicy,
+  handleAdminSetExtensionUrlPolicy
+}
+
+def handleAdminGetExtensions(*serve.Context c) (
+  object policy = loadExtensionPolicy()
+  if !ensureExtensionRecords(policy) (
+    c.internalError("could not prepare extension index")
+    return
+  )
+  array extensions = []
+  array files = fs.readDir(extensionsDir).unwrapOr([])
+  for i files.len (
+    string fileName = files[i].toStr()
+    if fileName.endsWith(".json") (
+      string hash = fileName.split(".")[1]
+      if isExtensionHash(hash) (
+        object record = readExtensionRecord(hash)
+        array urls = []
+        array projects = []
+        if record.contains("urls") (
+          urls = extensionReviewUrls(record.urls.assert(array))
+        )
+        if record.contains("projects") (
+          projects = record.projects.assert(array)
+        )
+        string status = "untrusted"
+        if record.contains("status") (
+          status = record.status.toStr()
+        )
+        number firstSeen = 0
+        if record.contains("firstSeen") (
+          firstSeen = record.firstSeen.toNum()
+        )
+        boolean gallery = extensionRecordIsGallery(record)
+        if gallery (
+          status = "trusted"
+        )
+        extensions.append({
+          hash: hash,
+          status: status,
+          urls: urls,
+          projects: projects,
+          projectCount: projects.len,
+          firstSeen: firstSeen,
+          sourceAvailable: fs.exists(extensionSourcePath(hash)),
+          metadata: extensionMetadata(hash),
+          gallery: gallery
+        })
+      )
+    )
+  )
+  array blockedUrls = []
+  array storedBlockedUrls = policy.blockedUrls.assert(array)
+  for i storedBlockedUrls.len (
+    if !isGalleryExtensionUrl(storedBlockedUrls[i].toStr()) (
+      blockedUrls.append(storedBlockedUrls[i])
+    )
+  )
+  c.json(200, {ok: true, extensions: extensions, blockedUrls: blockedUrls, unindexedProjects: []})
+)
+
+def handleAdminGetExtensionSource(*serve.Context c) (
+  string hash = c.param("hash")
+  string path = extensionSourcePath(hash)
+  if !isExtensionHash(hash) or !fs.exists(path) (
+    c.notFound("extension source not found")
+    return
+  )
+  c.setHeader("Content-Type", "application/javascript; charset=utf-8")
+  c.file(path)
+)
+
+def handleAdminSetExtensionPolicy(*serve.Context c) (
+  object body = requestJSON(c)
+  if !body.contains("hash") or !body.contains("status") (
+    c.badRequest("hash and status are required")
+    return
+  )
+  string hash = body.hash.toStr()
+  string status = body.status.toStr()
+  if !isExtensionHash(hash) or (status != "untrusted" and status != "ignored" and status != "trusted" and status != "blocked") (
+    c.badRequest("invalid extension policy")
+    return
+  )
+  object record = readExtensionRecord(hash)
+  if record.getKeys().len == 0 (
+    c.notFound("extension not found")
+    return
+  )
+  if extensionRecordIsGallery(record) and status != "trusted" (
+    c.badRequest("gallery extensions are always trusted")
+    return
+  )
+  if !saveExtensionStatusLocked(c, hash, status) (
+    return
+  )
+  number affectedCount = 0
+  if status == "blocked" (
+    object affected = unshareProjectsUsingHash(hash)
+    affectedCount = affected.affected.toNum()
+    if !affected.ok (
+      c.internalError("could not unshare every affected project")
+      return
+    )
+  )
+  c.json(200, {ok: true, affected: affectedCount})
+)
+
+def saveExtensionStatusLocked(*serve.Context c, string hash, string status) boolean (
+  string lockName = "extension-" ++ hash
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object record = readExtensionRecord(hash)
+  record.status = status
+  if !writeFile(extensionRecordPath(hash), record) (
+    c.internalError("could not save extension policy")
+    return false
+  )
+  return true
+)
+
+def setExtensionUrlBlocked(object policy, string extensionUrl, boolean blocked) (
+  array blockedUrls = policy.blockedUrls.assert(array)
+  if blocked and !blockedUrls.contains(extensionUrl) (
+    blockedUrls.append(extensionUrl)
+  )
+  if !blocked (
+    blockedUrls = removeString(blockedUrls, extensionUrl)
+  )
+  policy.blockedUrls = blockedUrls
+)
+
+def saveExtensionUrlPolicyLocked(string extensionUrl, boolean blocked) boolean (
+  sync.lock("extension-policy")
+  defer sync.unlock("extension-policy")
+  object policy = loadExtensionPolicy()
+  setExtensionUrlBlocked(policy, extensionUrl, blocked)
+  return saveExtensionPolicy(policy)
+)
+
+def handleAdminSetExtensionUrlPolicy(*serve.Context c) (
+  object body = requestJSON(c)
+  if !body.contains("url") or !body.contains("blocked") (
+    c.badRequest("URL and blocked state are required")
+    return
+  )
+  string extensionUrl = body.url.toStr()
+  boolean blocked = body.blocked == true
+  if !extensionUrl.startsWith("https://") and !extensionUrl.startsWith("http://") (
+    c.badRequest("an HTTP extension URL is required")
+    return
+  )
+  if isGalleryExtensionUrl(extensionUrl) (
+    c.badRequest("gallery extensions are always allowed")
+    return
+  )
+  if !saveExtensionUrlPolicyLocked(extensionUrl, blocked) (
+    c.internalError("could not save URL policy")
+    return
+  )
+  number affectedCount = 0
+  if blocked (
+    object affected = unshareProjectsUsingUrl(extensionUrl)
+    affectedCount = affected.affected.toNum()
+    if !affected.ok (
+      c.internalError("could not unshare every affected project")
+      return
+    )
+  )
+  c.json(200, {ok: true, affected: affectedCount})
+)
+
+def handleAdminIndexProjectExtensions(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  string workId = project.id.toStr() ++ "." ++ randomString(8)
+  string gzipPath = tmpDir ++ workId ++ ".json.gz"
+  string jsonPath = tmpDir ++ workId ++ ".json"
+  if !copyStoredProjectJsonToPath(project, gzipPath) or !zip.gunzip(gzipPath, jsonPath) (
+    void fs.remove(gzipPath)
+    void fs.remove(jsonPath)
+    c.internalError("could not inspect project")
+    return
+  )
+  object body = requestJSON(c)
+  if !body.contains("sources") or body.sources == null (
+    void fs.remove(gzipPath)
+    void fs.remove(jsonPath)
+    c.badRequest("extension sources are required")
+    return
+  )
+  object collected = collectProjectExtensions(jsonPath, json.stringify(body.sources))
+  void fs.remove(gzipPath)
+  void fs.remove(jsonPath)
+  if !collected.ok (
+    if collected.contains("code") and collected.code.toStr() == "blocked_extension" (
+      if !unshareProjectForBlockedExtension(project) (
+        c.internalError("could not unshare the affected project")
+        return
+      )
+    )
+    c.json(400, collected)
+    return
+  )
+  array extensions = collected.extensions.assert(array)
+  object sources = collected.sources.assert(object)
+  if !storeProjectExtensions(project.id.toStr(), storedProjectExtensions(project), extensions, sources) (
+    c.internalError("could not store extension sources")
+    return
+  )
+  project.extensions = extensions
+  project.extensionsIndexed = true
+  project.delete("pendingExtensionUrls")
+  if !saveProject(project) (
+    c.internalError("could not save project extension index")
+    return
+  )
+  c.json(200, {ok: true})
+)

@@ -1,0 +1,217 @@
+export {
+  forkFailureResponse,
+  forkProjectFor
+}
+
+class ForkRequest (
+  string id = ""
+  string username = ""
+  string userId = ""
+  object benefits = {}
+  string title = ""
+  string branch = ""
+  boolean enforceLimits = true
+)
+
+class PreparedFork (
+  object failure = {}
+  object parent = {}
+  byte[] history = []
+  object manifest = {}
+  object hold = {}
+  string holdKey = ""
+)
+
+class ForkOutcome (
+  Refusal refusal = Refusal()
+  object forked = {}
+  string keptHoldKey = ""
+)
+
+def remixForkRequest(*serve.Context c, object body, object benefits, string forkId, object parent) ForkRequest (
+  string forkTitle = parent.title.toStr() ++ " fork"
+  if body.contains("title") and body.title != null and body.title.toStr().strip() != "" (
+    forkTitle = body.title.toStr().strip().trim(1, 100)
+  )
+  string forkBranch = ""
+  if body.contains("branch") and body.branch != null (
+    forkBranch = body.branch.toStr().strip()
+  )
+  return ForkRequest{id: forkId, username: contextString(c, "username"), userId: contextString(c, "userId"), benefits: benefits, title: forkTitle, branch: forkBranch, enforceLimits: !contextBool(c, "isAdmin")}
+)
+
+def forkFailureResponse(*serve.Context c, object forked) (
+  if forked.code == "storage_full" and forked.contains("refusal") (
+    roturStorageFullResponse(c, forked.refusal.assertElse(object, {}))
+    return
+  )
+  if forked.code == "storage_full" (
+    object details = storageDetails(forked.username.toStr())
+    storageFullResponse(c, details, forked.bytes.toNum() - details.remaining.toNum())
+    return
+  )
+  c.json(forked.status.toNum().toInt(), {ok: false, code: forked.code, error: forked.error})
+)
+
+def forkProjectFor(object source, string username, string userId, object benefits, string forkTitle, string requestedBranch, boolean enforceLimits) object (
+  UpdateLookups lookups = UpdateLookups()
+  ForkOutcome outcome = ForkOutcome()
+  defer (
+    releaseStorageHolds(lookups, outcome.keptHoldKey)
+  )
+  ForkRequest request = ForkRequest{id: generateId(), username: username, userId: userId, benefits: benefits, title: forkTitle, branch: requestedBranch, enforceLimits: enforceLimits}
+  forkProjectWith(source, request, lookups, outcome)
+  return outcome.forked
+)
+
+def forkProjectWith(object source, ForkRequest request, UpdateLookups lookups, ForkOutcome outcome) (
+  PreparedFork prepared = prepareFork(source, request, lookups)
+  if lookups.missed or prepared.failure.len > 0 (
+    outcome.forked = prepared.failure
+    return
+  )
+  outcome.forked = createFork(prepared, request, outcome)
+)
+
+def forkRefused(number status, string code, string message) PreparedFork (
+  return PreparedFork{failure: {ok: false, status: status, code: code, error: message}}
+)
+
+def forkStorageChanges(object parent, string forkId, number historyBytes) object (
+  object forkSummary = projectStorageSummary(parent, loadAssetsIndex().assets.assertElse(object, {}))
+  object forkHistoryBlob = {}
+  forkHistoryBlob["incoming:" ++ forkId] = historyBytes
+  forkSummary.history = forkHistoryBlob
+  object saving = {}
+  saving[forkId] = forkSummary
+  return {projects: saving}
+)
+
+def prepareFork(object source, ForkRequest request, UpdateLookups lookups) PreparedFork (
+  object parent = source
+  number projectLimit = request.benefits.maxProjects.toNum()
+  if request.enforceLimits and ownedProjectSlotCount(request.userId, request.username) >= projectLimit (
+    return forkRefused(413, "project_limit", "project limit reached; delete a trashed project permanently or upgrade your plan")
+  )
+  string forkBranch = "main"
+  if parent.contains("gitBranch") and parent.gitBranch != null and parent.gitBranch.toStr() != "" (
+    forkBranch = parent.gitBranch.toStr()
+  )
+  if request.branch != "" (
+    forkBranch = request.branch
+  )
+  if forkBranch.len > 100 or forkBranch.contains(" ") or forkBranch.contains("\\") or forkBranch.contains("..") or forkBranch.startsWith("/") (
+    return forkRefused(400, "invalid_branch", "invalid branch name")
+  )
+
+  object jsonSnapshot = ensureProjectJsonSnapshot(parent)
+  if !jsonSnapshot.ok (
+    return forkRefused(500, "copy_failed", "could not copy the original project, try again")
+  )
+  parent = jsonSnapshot.project.assert(object)
+  object workspaceSnapshots = ensureProjectWorkspaceSnapshots(parent)
+  if !workspaceSnapshots.ok (
+    return forkRefused(500, "history_failed", "could not prepare the original project history, try again")
+  )
+  parent = workspaceSnapshots.project.assert(object)
+
+  if !projectHasWorkspace(parent) (
+    return forkRefused(409, "history_unavailable", "prepare the original project's history before remixing")
+  )
+  string forkPath = tmpDir ++ request.id ++ ".fork.mwp"
+  object archived = writeForkHistoryArchive(parent, forkBranch, request.id, forkPath)
+  if archived.ok != true (
+    return forkRefused(409, "history_unavailable", "requested branch history is unavailable")
+  )
+  object forkHistory = archived.manifest.assert(object)
+  byte[] forkBody = fs.readFileBytes(forkPath).unwrapOr("".toBytes())
+  void fs.remove(forkPath)
+  PreparedFork prepared = PreparedFork{parent: parent, history: forkBody, manifest: forkHistory, hold: noStorageHold()}
+  number forkBytes = projectSizeBytes(parent) + forkBody.len
+  if usesRoturStorage(request.userId) (
+    object changes = forkStorageChanges(parent, request.id, forkBody.len)
+    prepared.holdKey = storageHoldKey(request.userId, changes, request.enforceLimits)
+    prepared.hold = lookupStorageHold(lookups, request.userId, changes, request.enforceLimits)
+    if prepared.hold.ok != true (
+      prepared.failure = {ok: false, status: 413, code: "storage_full", error: "storage full", refusal: prepared.hold.refusal}
+    )
+  ) else if request.enforceLimits and storageAllowance(request.benefits.storageBytes.toNum(), ownerStorageBytes(request.username), 0) < forkBytes (
+    prepared.failure = {ok: false, status: 413, code: "storage_full", error: "storage full", username: request.username, bytes: forkBytes}
+  )
+  return prepared
+)
+
+def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) object (
+  object parent = prepared.parent
+  string id = request.id
+  string parentId = parent.id.toStr()
+  byte[] forkBody = prepared.history
+  object forkHistory = prepared.manifest
+  string forkKey = projectWorkspaceSnapshotKey(contentHash(forkBody))
+  if !stageR2Blob(forkKey, forkBody, "application/x-mistwarp-project", "") (
+    return {ok: false, status: 500, code: "store_failed", error: "could not store fork history"}
+  )
+
+  object project = {
+    id: id,
+    owner: request.username,
+    ownerId: request.userId,
+    title: request.title,
+    description: "",
+    instructions: "",
+    repo: null,
+    workspaceKey: forkKey,
+    workspaceLayers: [forkKey],
+    jsonKey: parent.jsonKey,
+    viewKey: randomString(16),
+    created: timestamp,
+    edited: timestamp,
+    sharedAt: 0,
+    shared: false,
+    lastUploadAt: timestamp,
+    jsonGzip: true,
+    inheritedJson: true,
+    storedJsonBytes: parent.storedJsonBytes ?? 0,
+    remixParent: parent.id,
+    remixRoot: parent.id,
+    remixShare: 10,
+    remixNotified: false,
+    scratchOrigin: "",
+    views: 0,
+    loves: [],
+    brokenhearts: [],
+    assets: parent.assets,
+    sizeBytes: projectSizeBytes(parent),
+    historyBytes: forkBody.len,
+    gitHead: forkHistory.head,
+    remixBaseCommit: forkHistory.head,
+    gitBranch: forkHistory.branch,
+    gitCommits: forkHistory.commits,
+    gitGraph: forkHistory.graph,
+    collaborators: []
+  }
+  object parentEntry = (projectSearchDocs.findById(parentId) ?? {})
+  if parentEntry.len > 0 and parentEntry.contains("remixRoot") and parentEntry.remixRoot.toStr() != "" (
+    project.remixRoot = parentEntry.remixRoot
+  )
+  array inheritedFields = ["jsonBytes", "assetBytes", "extensions", "extensionsIndexed"]
+  for i inheritedFields.len (
+    string field = inheritedFields[i].toStr()
+    if parent.contains(field) (
+      project[field] = parent[field]
+    )
+  )
+
+  if !storeProjectExtensions(id, [], storedProjectExtensions(project), {}) (
+    return {ok: false, status: 500, code: "extensions_failed", error: "could not index project extensions"}
+  )
+  if !saveProject(project) (
+    return {ok: false, status: 500, code: "save_failed", error: "could not save fork"}
+  )
+  outcome.keptHoldKey = prepared.holdKey
+  upsertIndexEntry(project)
+  if usesRoturStorage(request.userId) (
+    thread.new(storageSettle, request.userId, prepared.hold)
+  )
+  return {ok: true, project: project}
+)

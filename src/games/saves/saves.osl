@@ -1,0 +1,112 @@
+export {
+  handleDeleteMyGameSave,
+  handleGetMyProjectSave,
+  handleListMyGameSaves,
+  handlePutMyProjectSave,
+  validGameSaveRequestId
+}
+
+number gameSaveMaxBytes = 65536
+
+def handleGetMyProjectSave(*serve.Context c) (
+  object access = loadGameDataProject(c)
+  if rejectGameDataCapability(c, access) (
+    return
+  )
+  object capability = access.capability.assert(object)
+  object save = loadGameSave(c.param("id"), contextString(c, "userId"), capability.context.toStr())
+  c.json(200, {ok: true, save: gameSaveResponse(save)})
+)
+
+def validGameSaveRequestId(string requestId) boolean (
+  return requestId.len >= 8 and requestId.len <= 100 and regex.match("^[A-Za-z0-9_-]+$", requestId)
+)
+
+def validGameSaveKeys(object value) boolean (
+  array keys = value.getKeys()
+  if keys.len > 128 (
+    return false
+  )
+  for i keys.len (
+    string key = keys[i].toStr()
+    if key.len < 1 or key.len > 64 or key.startsWith("$") or key == "__proto__" or key == "prototype" or key == "constructor" (
+      return false
+    )
+  )
+  return true
+)
+
+def handlePutMyProjectSave(*serve.Context c) (
+  object access = loadGameDataProject(c)
+  if rejectGameDataCapability(c, access) (
+    return
+  )
+  object body = requestJSON(c)
+  object value = body.value.assertElse(object, {})
+  if !body.contains("value") or body.value == null (
+    c.badRequest("save value must be a JSON object")
+    return
+  )
+  if !validGameSaveKeys(value) (
+    c.badRequest("save keys must be safe 1 to 64 character names")
+    return
+  )
+  string serialized = json.stringify(value)
+  if serialized.toBytes().len > gameSaveMaxBytes (
+    c.badRequest("project save exceeds 64 KiB")
+    return
+  )
+  string requestId = body.requestId.toStr().strip()
+  if !validGameSaveRequestId(requestId) (
+    c.badRequest("a valid request id is required")
+    return
+  )
+
+  object capability = access.capability.assert(object)
+  string projectId = c.param("id")
+  string userId = contextString(c, "userId")
+  string context = capability.context.toStr()
+  object stored = storeGameSaveLocked(c, body, value, requestId, projectId, userId, context)
+  if stored.stored != true (
+    return
+  )
+  object current = stored.save.assert(object)
+  c.json(200, {ok: true, save: gameSaveResponse(current)})
+)
+
+def handleListMyGameSaves(*serve.Context c) (
+  string userId = contextString(c, "userId")
+  string filename = gameDataUserKey(userId) ++ ".json"
+  array saves = []
+  array projects = fs.readDir(gameSavesDir).unwrapOr([])
+  for i projects.len (
+    string projectId = projects[i].toStr()
+    if isSafePathPart(projectId) (
+      string path = gameSavesDir ++ projectId ++ "/production/" ++ filename
+      auto loaded = readFile(path)
+      if loaded.ok (
+        object record = loaded.data.assert(object)
+        string title = projectId
+        string owner = ""
+        auto project = loadProject(projectId)
+        if project.ok (
+          title = project.project.assert(object).title.toStr()
+          owner = project.project.assert(object).owner.toStr()
+        )
+        saves.append({projectId: projectId, title: title, owner: owner, revision: record.revision, updatedAt: record.updatedAt, bytes: json.stringify(record.value).toBytes().len})
+      )
+    )
+  )
+  c.json(200, {ok: true, saves: saves})
+)
+
+def handleDeleteMyGameSave(*serve.Context c) (
+  string projectId = c.param("project")
+  if !isSafePathPart(projectId) (
+    c.badRequest("invalid project id")
+    return
+  )
+  string userId = contextString(c, "userId")
+  boolean deleted = deleteGameSavesLocked(projectId, userId)
+  c.json(200, {ok: true, deleted: deleted})
+)

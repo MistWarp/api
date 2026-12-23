@@ -1,0 +1,132 @@
+export {
+  handleCreateProfileComment,
+  handleDeleteProfileComment,
+  handleEditProfileComment,
+  handleGetProfileComments,
+  handlePinProfileComment,
+  handleReactProfileComment
+}
+
+def profileCommentKey(string name) string (
+  return "profile-" ++ normalizeUsername(name)
+)
+
+def profileCommentsOff(string name) boolean (
+  return effectiveProfileCommentsOff(loadProfile(name))
+)
+
+def handleGetProfileComments(*serve.Context c) (
+  string name = c.param("name")
+  object page = commentPage(loadComments(profileCommentKey(name)), c)
+  page.ok = true
+  page.commentsOff = profileCommentsOff(name)
+  c.json(200, page)
+)
+
+def handleCreateProfileComment(*serve.Context c) (
+  string name = c.param("name")
+  string nameKey = normalizeUsername(name)
+  if !isSafePathPart(nameKey) or !fs.exists(usersDir ++ nameKey ++ ".json") (
+    c.notFound("this user is not on MistWarp")
+    return
+  )
+  if usersAreBlocked(contextString(c, "username"), name) (
+    c.forbidden("you cannot comment on this profile")
+    return
+  )
+  if profileCommentsOff(name) (
+    c.json(403, {ok: false, error: "comments are disabled on this profile"})
+    return
+  )
+
+  object body = requestJSON(c)
+  if !body.contains("content") or body.content == null (
+    c.badRequest("comment content is required")
+    return
+  )
+  string parentId = ""
+  if body.contains("parent") and body.parent != null (
+    parentId = body.parent.toStr()
+  )
+
+  object created = createComment(profileCommentKey(name), contextString(c, "username"), contextString(c, "userId"), body.content.toStr(), parentId, "comment", 0, "")
+  if !created.ok (
+    c.badRequest(created.error.toStr())
+    return
+  )
+  string commenter = contextString(c, "username")
+  string parentAuthor = created.parentAuthor.toStr()
+  string newCommentId = created.comment.id.toStr()
+  string preview = created.comment.content.toStr()
+  if parentAuthor != "" and normalizeUsername(parentAuthor) != normalizeUsername(commenter) (
+    addNotification(parentAuthor, commenter, "reply", {profile: name, commentId: newCommentId, preview: preview})
+  )
+  if normalizeUsername(name) != normalizeUsername(commenter) and normalizeUsername(name) != normalizeUsername(parentAuthor) (
+    addNotification(name, commenter, "profile_comment", {profile: name, commentId: newCommentId, preview: preview})
+  )
+  notifyMentions(created.comment.content.toStr(), commenter, [name, parentAuthor], {profile: name, commentId: newCommentId, preview: preview})
+  c.json(201, created)
+)
+
+def handleDeleteProfileComment(*serve.Context c) (
+  boolean requesterIsAdmin = contextBool(c, "isAdmin")
+  object deleted = deleteComment(profileCommentKey(c.param("name")), c.param("cid"), contextString(c, "username"), c.param("name"), requesterIsAdmin)
+  if !deleted.ok (
+    c.json(deleted.status.toInt(), {ok: false, error: deleted.error})
+    return
+  )
+  c.json(200, {ok: true})
+)
+
+def handleEditProfileComment(*serve.Context c) (
+  string name = c.param("name")
+  if !profileExists(name) (
+    c.notFound("this user is not on MistWarp")
+    return
+  )
+  object body = requestJSON(c)
+  if !body.contains("content") or body.content == null (
+    c.badRequest("comment content is required")
+    return
+  )
+  object edited = editComment(profileCommentKey(name), c.param("cid"), contextString(c, "username"), body.content.toStr())
+  if !edited.ok (
+    c.json(edited.status.toInt(), {ok: false, error: edited.error})
+    return
+  )
+  edited.comment = commentResponse(edited.comment.assert(object), contextString(c, "username"))
+  c.json(200, edited)
+)
+
+def handlePinProfileComment(*serve.Context c) (
+  string name = c.param("name")
+  if !profileExists(name) (
+    c.notFound("this user is not on MistWarp")
+    return
+  )
+  object body = requestJSON(c)
+  boolean pinned = true
+  if body.contains("pinned") and body.pinned != null (
+    pinned = body.pinned == true
+  )
+  object updated = setCommentPin(profileCommentKey(name), c.param("cid"), contextString(c, "username"), name, contextBool(c, "isAdmin"), pinned)
+  if !updated.ok (
+    c.json(updated.status.toInt(), {ok: false, error: updated.error})
+    return
+  )
+  updated.comment = commentResponse(updated.comment.assert(object), contextString(c, "username"))
+  c.json(200, updated)
+)
+
+def handleReactProfileComment(*serve.Context c) (
+  string name = c.param("name")
+  if !profileExists(name) (
+    c.notFound("this user is not on MistWarp")
+    return
+  )
+  if usersAreBlocked(contextString(c, "username"), name) (
+    c.forbidden("you cannot react to comments on this profile")
+    return
+  )
+  reactToComment(c, profileCommentKey(name), "/users/" ++ name)
+)

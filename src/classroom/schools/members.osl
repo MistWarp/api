@@ -1,0 +1,159 @@
+export {
+  classroomPlanKey,
+  handleAddSchoolTeacher,
+  handleRemoveSchoolTeacher,
+  handleSetSchoolAdmin,
+  planMemberIds,
+  schoolForTeacher
+}
+
+def schoolForTeacher(string userId) object (
+  if userId == "" or isStudentUserId(userId) (
+    return {}
+  )
+  array schools = schoolDocs.all()
+  for i schools.len (
+    object school = schools[i].assert(object)
+    if schoolMemberIds(school).contains(userId) (
+      return school
+    )
+  )
+  return {}
+)
+
+def schoolMemberIds(object school) array (
+  array ids = []
+  array admins = (school.adminIds ?? []).assertElse(array, [])
+  array teachers = (school.teacherIds ?? []).assertElse(array, [])
+  for i admins.len (
+    if !ids.contains(admins[i].toStr()) (
+      ids.append(admins[i].toStr())
+    )
+  )
+  for i teachers.len (
+    if !ids.contains(teachers[i].toStr()) (
+      ids.append(teachers[i].toStr())
+    )
+  )
+  return ids
+)
+
+def classroomPlanKey(string ownerId) string (
+  object school = schoolForTeacher(ownerId)
+  if school.len == 0 (
+    return ownerId
+  )
+  return school["_id"].toStr()
+)
+
+def planMemberIds(string key) array (
+  object school = (schoolDocs.findById(key) ?? {})
+  if school.len == 0 (
+    return [key]
+  )
+  return schoolMemberIds(school)
+)
+
+def isSchoolAdmin(object school, string userId) boolean (
+  return userId != "" and (school.adminIds ?? []).assertElse(array, []).contains(userId)
+)
+
+def schoolTeacherRows(object school) array (
+  array rows = []
+  array ids = schoolMemberIds(school)
+  for i ids.len (
+    string teacherId = ids[i].toStr()
+    array classes = classesOwnedBy(teacherId)
+    number students = 0
+    for j classes.len (
+      students += studentDocs.where("classId", "==", classes[j].assert(object)["_id"].toStr()).count()
+    )
+    rows.append({userId: teacherId, username: usernameForId(teacherId), isAdmin: isSchoolAdmin(school, teacherId), classes: classes.len, students: students})
+  )
+  return rows
+)
+
+def handleAddSchoolTeacher(*serve.Context c) (
+  object school = adminSchoolOrFail(c)
+  if school.len == 0 (
+    return
+  )
+  object body = requestJSON(c)
+  string teacherId = teacherIdForUsername((body.username ?? "").toStr())
+  if teacherId == "" (
+    c.badRequest("Rotur user not found")
+    return
+  )
+  object existing = schoolForTeacher(teacherId)
+  if existing.len > 0 (
+    c.badRequest("this teacher already belongs to a school")
+    return
+  )
+  object plan = classroomPlanFor(contextString(c, "userId"))
+  object usage = classroomUsage(contextString(c, "userId"))
+  number incomingStudents = studentsForPlanOwner(teacherId).len
+  number incomingClasses = classesOwnedBy(teacherId).len
+  if usage.seats.toNum() + incomingStudents > plan.seats.toNum() or usage.classes.toNum() + incomingClasses > plan.maxClasses.toNum() (
+    c.json(413, {ok: false, code: "seat_limit", error: "The school plan does not have room for this teacher's classes and students."})
+    return
+  )
+  array teachers = (school.teacherIds ?? []).assertElse(array, [])
+  teachers.append(teacherId)
+  school.teacherIds = teachers
+  putDocument(schoolDocs, school["_id"].toStr(), school)
+  invalidateClassroomPool(teacherId)
+  addNotification(usernameForId(teacherId), contextString(c, "username"), "classroom_school_joined", {schoolId: school["_id"], schoolName: school.name})
+  c.json(200, {ok: true, teachers: schoolTeacherRows(school)})
+)
+
+def handleRemoveSchoolTeacher(*serve.Context c) (
+  object school = adminSchoolOrFail(c)
+  if school.len == 0 (
+    return
+  )
+  string teacherId = c.param("teacher")
+  array admins = (school.adminIds ?? []).assertElse(array, [])
+  if admins.contains(teacherId) and admins.len == 1 (
+    c.badRequest("a school needs at least one admin")
+    return
+  )
+  school.teacherIds = (school.teacherIds ?? []).assertElse(array, []).filter((any id) boolean -> id.toStr() != teacherId)
+  school.adminIds = admins.filter((any id) boolean -> id.toStr() != teacherId)
+  putDocument(schoolDocs, school["_id"].toStr(), school)
+  invalidateClassroomPool(teacherId)
+  classroomPoolCache.delete(school["_id"].toStr())
+  c.json(200, {ok: true, teachers: schoolTeacherRows(school)})
+)
+
+def handleSetSchoolAdmin(*serve.Context c) (
+  object school = adminSchoolOrFail(c)
+  if school.len == 0 (
+    return
+  )
+  string teacherId = c.param("teacher")
+  if !schoolMemberIds(school).contains(teacherId) (
+    c.notFound("teacher not found")
+    return
+  )
+  object body = requestJSON(c)
+  array admins = (school.adminIds ?? []).assertElse(array, [])
+  if body.admin == true (
+    if !admins.contains(teacherId) (
+      admins.append(teacherId)
+    )
+  ) else (
+    if admins.len == 1 and admins.contains(teacherId) (
+      c.badRequest("a school needs at least one admin")
+      return
+    )
+    admins = admins.filter((any id) boolean -> id.toStr() != teacherId)
+    array teachers = (school.teacherIds ?? []).assertElse(array, [])
+    if !teachers.contains(teacherId) (
+      teachers.append(teacherId)
+      school.teacherIds = teachers
+    )
+  )
+  school.adminIds = admins
+  putDocument(schoolDocs, school["_id"].toStr(), school)
+  c.json(200, {ok: true, teachers: schoolTeacherRows(school)})
+)

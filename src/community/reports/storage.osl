@@ -1,0 +1,86 @@
+export {
+  anonymiseReportsBy,
+  loadReports,
+  saveReports
+}
+
+def loadReports() array (
+  auto res = readFile(reportsFile)
+  if !res.ok (
+    return []
+  )
+  object data = res.data.assert(object)
+  return data.reports.assert(array)
+)
+
+def compactReports(array reports) array (
+  array unresolved = []
+  array resolved = []
+  for i reports.len (
+    object report = reports[i].assert(object)
+    if report.resolved == true (
+      resolved.append(report)
+    ) else (
+      unresolved.append(report)
+    )
+  )
+  number resolvedLimit = 5000 - unresolved.len
+  if resolvedLimit < 0 (
+    resolvedLimit = 0
+  )
+  number resolvedOffset = resolved.len - resolvedLimit
+  if resolvedOffset < 0 (
+    resolvedOffset = 0
+  )
+  array kept = unresolved
+  array recentResolved = paginate(resolved, resolvedOffset, resolvedLimit)
+  for i recentResolved.len (
+    kept.append(recentResolved[i])
+  )
+  return kept
+)
+
+def saveReports(array reports) boolean (
+  return writeFile(reportsFile, {reports: compactReports(reports)})
+)
+
+def updateReport(string id, object fields) boolean (
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array reports = loadReports()
+  boolean changed = false
+  array keys = fields.getKeys()
+  for i reports.len (
+    object stored = reports[i].assertElse(object, {})
+    if (stored.id ?? "").toStr() == id (
+      for k keys.len (
+        stored[keys[k].toStr()] = fields[keys[k].toStr()]
+      )
+      reports[i] = stored
+      changed = true
+    )
+  )
+  boolean saved = changed and saveReports(reports)
+  return saved
+)
+
+def anonymiseReportsBy(string username, string userId) (
+  string key = normalizeUsername(username)
+  string sourceKey = "user:" ++ userId
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array reports = loadReports()
+  boolean changed = false
+  for i reports.len (
+    object report = reports[i].assert(object)
+    if normalizeUsername((report.reporter ?? "").toStr()) == key or (report.sourceKey ?? "").toStr() == sourceKey (
+      report.reporter = "Deleted User"
+      report.sourceKey = ""
+      reports[i] = report
+      changed = true
+    )
+  )
+  if changed (
+    saveReports(reports)
+  )
+)

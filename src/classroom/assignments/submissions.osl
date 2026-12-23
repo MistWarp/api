@@ -1,0 +1,163 @@
+export {
+  createBlankStudentProject,
+  handleStartAssignment,
+  handleTurnInAssignment,
+  handleUnsubmitAssignment
+}
+
+def createBlankStudentProject(object student, string title) object (
+  string id = generateId()
+  object project = {
+    id: id,
+    owner: student.username,
+    ownerId: student["_id"],
+    ownerType: "",
+    branding: {},
+    vanitySlug: "",
+    title: title,
+    description: "",
+    instructions: "",
+    repo: null,
+    jsonKey: projectJsonKey(id),
+    workspaceKey: "",
+    gitHead: "",
+    gitBranch: "main",
+    gitCommits: [],
+    gitGraph: {branches: [], branchLogs: [], nodes: []},
+    viewKey: randomString(16),
+    created: timestamp,
+    edited: timestamp,
+    sharedAt: 0,
+    shared: false,
+    lastUploadAt: 0,
+    remixParent: "",
+    contributionOnly: false,
+    remixShare: 0,
+    remixNotified: false,
+    scratchOrigin: "",
+    views: 0,
+    loves: [],
+    brokenhearts: [],
+    assets: [],
+    tags: [],
+    collaborators: []
+  }
+  if !saveProject(project) (
+    return {ok: false, status: 500, code: "save_failed", error: "failed to save project"}
+  )
+  upsertIndexEntry(project)
+  return {ok: true, project: project}
+)
+
+def handleStartAssignment(*serve.Context c) (
+  object found = studentAssignmentOrFail(c)
+  if found.len == 0 return
+  object student = found.student.assert(object)
+  object assignment = found.assignment.assert(object)
+  string submissionId = assignment["_id"].toStr() ++ ":" ++ student["_id"].toStr()
+  object started = startSubmissionLocked(c, student, assignment, submissionId)
+  if started.len == 0 (
+    return
+  )
+  object submission = started.submission.assert(object)
+  invalidateClassroomPool(classForStudentId(student["_id"].toStr()).ownerId.toStr())
+  c.json(201, {ok: true, submission: submission, projectId: started.projectId})
+)
+
+def startSubmissionLocked(*serve.Context c, object student, object assignment, string submissionId) object (
+  string lockName = "classroom-submission-" ++ submissionId
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object existing = (submissionDocs.findById(submissionId) ?? {})
+  if existing.len > 0 (
+    auto loaded = loadProject(existing.projectId.toStr())
+    if loaded.ok (
+      c.json(200, {ok: true, submission: existing, projectId: existing.projectId})
+      return {}
+    )
+  )
+  string title = assignment.title.toStr().trim(1, 100)
+  object created = {}
+  string starterId = (assignment.starterProjectId ?? "").toStr()
+  if starterId != "" (
+    auto starter = loadProject(starterId)
+    if !starter.ok (
+      c.json(409, {ok: false, code: "starter_missing", error: "The starter project for this assignment is missing. Ask your teacher."})
+      return {}
+    )
+    object starterProject = starter.project.assert(object)
+    if projectHasWorkspace(starterProject) (
+      created = forkProjectFor(starterProject, student.username.toStr(), student["_id"].toStr(), mistwarpBenefitsForUserId(student["_id"].toStr()), title, "", true)
+    ) else (
+      created = createBlankStudentProject(student, title)
+    )
+  ) else (
+    created = createBlankStudentProject(student, title)
+  )
+  if created.ok != true (
+    forkFailureResponse(c, created)
+    return {}
+  )
+  object project = created.project.assert(object)
+  object submission = {
+    _id: submissionId,
+    assignmentId: assignment["_id"],
+    classId: student.classId,
+    studentId: student["_id"],
+    projectId: project.id,
+    state: "started",
+    startedAt: timestamp,
+    turnedInAt: 0,
+    turnedInHead: "",
+    late: false,
+    feedback: "",
+    grade: ""
+  }
+  putDocument(submissionDocs, submissionId, submission)
+  return {submission: submission, projectId: project.id}
+)
+
+def handleTurnInAssignment(*serve.Context c) (
+  object found = studentAssignmentOrFail(c)
+  if found.len == 0 return
+  object student = found.student.assert(object)
+  object assignment = found.assignment.assert(object)
+  object submission = (submissionDocs.findById(assignment["_id"].toStr() ++ ":" ++ student["_id"].toStr()) ?? {})
+  if submission.len == 0 or !submissionCanTurnIn(submission) (
+    c.badRequest("start the assignment before turning it in")
+    return
+  )
+  auto loaded = loadProject(submission.projectId.toStr())
+  if !loaded.ok (
+    c.json(409, {ok: false, code: "project_missing", error: "Your project for this assignment was deleted. Restore it from the trash first."})
+    return
+  )
+  object project = loaded.project.assert(object)
+  object turnedIn = {
+    state: "turned_in",
+    turnedInAt: timestamp,
+    turnedInHead: (project.gitHead ?? "").toStr(),
+    late: submissionIsLate((assignment.dueAt ?? 0).toNum(), timestamp)
+  }
+  submission = updateGroupSubmissions(submission, turnedIn)
+  object classDoc = loadClass(student.classId.toStr())
+  array teachers = classTeacherIds(classDoc)
+  for i teachers.len (
+    addNotification(usernameForId(teachers[i].toStr()), student.username.toStr(), "classroom_turned_in", {assignmentId: assignment["_id"], assignmentTitle: assignment.title, classId: classDoc["_id"], studentName: student.displayName})
+  )
+  c.json(200, {ok: true, submission: submission})
+)
+
+def handleUnsubmitAssignment(*serve.Context c) (
+  object found = studentAssignmentOrFail(c)
+  if found.len == 0 return
+  object student = found.student.assert(object)
+  object assignment = found.assignment.assert(object)
+  object submission = (submissionDocs.findById(assignment["_id"].toStr() ++ ":" ++ student["_id"].toStr()) ?? {})
+  if submission.len == 0 or !submissionCanUnsubmit(submission) (
+    c.badRequest("this work is not waiting for your teacher")
+    return
+  )
+  submission = updateGroupSubmissions(submission, {state: "started", turnedInAt: 0, turnedInHead: "", late: false})
+  c.json(200, {ok: true, submission: submission})
+)

@@ -1,0 +1,123 @@
+export {
+  deleteStudentAccount,
+  handleDeleteClassStudent,
+  handleGetClassStudent,
+  handleMoveClassStudent,
+  handleResetStudentLogin,
+  handleUpdateClassStudent
+}
+
+def handleGetClassStudent(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object student = classStudentOrFail(c, classDoc)
+  if student.len == 0 return
+  array entries = ownerIndexEntries(student.username.toStr(), true)
+  array projects = []
+  for i entries.len (
+    object entry = entries[i].assert(object)
+    projects.append({id: entry.id, title: entry.title, edited: entry.edited, bytes: (entry.sizeBytes ?? 0).toNum() + (entry.historyBytes ?? 0).toNum()})
+  )
+  array submissions = submissionDocs.where("studentId", "==", student["_id"].toStr()).all()
+  object claim = pendingClaimForStudent(student["_id"].toStr())
+  c.json(200, {ok: true, student: studentResponse(student), projects: projects, submissions: submissions, release: if claim.len == 0 then null else claimResponse(claim)})
+)
+
+def handleUpdateClassStudent(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object student = classStudentOrFail(c, classDoc)
+  if student.len == 0 return
+  object body = requestJSON(c)
+  if body.contains("displayName") (
+    string displayName = body.displayName.toStr().strip()
+    if !validStudentDisplayName(displayName) (
+      c.badRequest("student names need a letter or number and at most 40 characters")
+      return
+    )
+    student.displayName = displayName
+    student.displayKey = displayName.toLower()
+  )
+  if body.contains("disabled") (
+    student.disabled = body.disabled == true
+    if student.disabled == true (
+      purgeUserSessions(student["_id"].toStr())
+    )
+  )
+  if body.unlock == true (
+    student.failedLogins = 0
+    student.lockedUntil = 0
+  )
+  putDocument(studentDocs, student["_id"].toStr(), student)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "student_updated", {studentId: student["_id"], disabled: student.disabled})
+  c.json(200, {ok: true, student: studentResponse(student)})
+)
+
+def handleResetStudentLogin(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object student = classStudentOrFail(c, classDoc)
+  if student.len == 0 return
+  object credentials = issueStudentCredentials(student, classDoc.loginMode.toStr())
+  student.failedLogins = 0
+  student.lockedUntil = 0
+  putDocument(studentDocs, student["_id"].toStr(), student)
+  purgeUserSessions(student["_id"].toStr())
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "student_login_reset", {studentId: student["_id"]})
+  c.json(200, {ok: true, student: studentResponse(student), loginMode: classDoc.loginMode, credentials: credentials})
+)
+
+def handleMoveClassStudent(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object student = classStudentOrFail(c, classDoc)
+  if student.len == 0 return
+  object body = requestJSON(c)
+  object target = loadClass((body.classId ?? "").toStr())
+  if target.len == 0 or !isClassTeacher(target, contextString(c, "userId")) (
+    c.badRequest("choose one of your classes")
+    return
+  )
+  if target["_id"].toStr() == classDoc["_id"].toStr() (
+    c.badRequest("the student is already in this class")
+    return
+  )
+  if target.loginMode.toStr() != classDoc.loginMode.toStr() (
+    c.badRequest("both classes need the same sign-in method")
+    return
+  )
+  string targetOwner = target.ownerId.toStr()
+  if classroomPlanKey(targetOwner) != classroomPlanKey(classDoc.ownerId.toStr()) (
+    object plan = classroomPlanFor(targetOwner)
+    if studentsForPlanOwner(targetOwner).len + 1 > plan.seats.toNum() (
+      c.json(413, {ok: false, code: "seat_limit", error: "The other class's plan has no free student seats."})
+      return
+    )
+  )
+  student.classId = target["_id"]
+  putDocument(studentDocs, student["_id"].toStr(), student)
+  invalidateClassroomPool(classDoc.ownerId.toStr())
+  invalidateClassroomPool(targetOwner)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "student_moved", {studentId: student["_id"], to: target["_id"]})
+  recordClassroomAudit(target["_id"].toStr(), c, "student_moved", {studentId: student["_id"], from: classDoc["_id"]})
+  c.json(200, {ok: true})
+)
+
+def deleteStudentAccount(object student) (
+  string studentId = student["_id"].toStr()
+  purgeUser(studentId, student.username.toStr())
+  deleteDocumentsByField(submissionDocs, "studentId", studentId)
+  deleteDocumentsByField(classroomClaimDocs, "studentId", studentId)
+  void studentDocs.deleteOne({_id: studentId})
+)
+
+def handleDeleteClassStudent(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object student = classStudentOrFail(c, classDoc)
+  if student.len == 0 return
+  deleteStudentAccount(student)
+  invalidateClassroomPool(classDoc.ownerId.toStr())
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "student_deleted", {studentId: student["_id"], displayName: student.displayName})
+  c.json(200, {ok: true})
+)

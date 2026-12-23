@@ -1,0 +1,95 @@
+export {}
+
+def applyOwnerTransfer(*serve.Context c, object project, object body, OwnerTransfer transfer, UpdateLookups lookups) Refusal (
+  if !body.contains("owner") (
+    return noRefusal()
+  )
+  boolean canTransfer = contextBool(c, "isAdmin") or projectRole(project, contextString(c, "username")) == "owner" or lookupOrgContentAccess(lookups, c, project) == "yes"
+  if !canTransfer (
+    return refuse(403, "you cannot transfer this project")
+  )
+  string requestedOwner = (body.owner ?? "").toStr().strip()
+  object identity = lookupIdentity(lookups, requestedOwner)
+  if identity.outcome == "unavailable" (
+    return roturUnavailableRefusal(requestedOwner)
+  )
+  string nextOwnerId = identity.id.toStr()
+  if nextOwnerId == "" (
+    return refuse(400, "Rotur user not found")
+  )
+  string nextOwner = usernameForId(nextOwnerId)
+  if nextOwner == "" (
+    return refuse(400, "Rotur user not found")
+  )
+  number nextOwnerLimit = lookupBenefits(lookups, nextOwnerId).maxProjects.toNum()
+  boolean sameOwner = identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), nextOwnerId, nextOwner)
+  if !sameOwner and ownedProjectSlotCount(nextOwnerId, nextOwner) >= nextOwnerLimit (
+    return refuse(400, "the new owner has reached their project limit")
+  )
+  if isOrgOwned(project) and !sameOwner (
+    string ownerKey = if (project.ownerId ?? "").toStr() != "" then project.ownerId.toStr() else project.owner.toStr()
+    string moveOut = orgAdminAccess(lookupOrgSnapshot(lookups, ownerKey), (project.ownerId ?? "").toStr(), c)
+    if moveOut == "unavailable" (
+      return roturUnavailableRefusal(project.owner.toStr())
+    )
+    if moveOut != "yes" (
+      return refuse(403, "only an admin of the organisation can move this project out of it")
+    )
+  )
+  object nextOrg = lookupOrgSnapshot(lookups, nextOwner)
+  if !nextOrg.ok and (identity.accountType ?? "").toStr() == "org" (
+    if nextOrg.contains("notOrg") and nextOrg.notOrg == true (
+      return refuseWithBody(403, {ok: false, code: "org_unavailable", error: "that organisation can't own projects right now"})
+    )
+    return roturUnavailableRefusal(requestedOwner)
+  )
+  boolean nextOwnerIsOrg = nextOrg.ok
+  if nextOwnerIsOrg and (nextOrg.org.assertElse(object, {}).id ?? "").toStr() != nextOwnerId (
+    return roturUnavailableRefusal(requestedOwner)
+  )
+  if nextOwnerIsOrg and !sameOwner (
+    string access = lookupOrgAccess(lookups, c, nextOwner, nextOwnerId)
+    if access == "unavailable" (
+      return roturUnavailableRefusal(requestedOwner)
+    )
+    if access != "yes" (
+      return refuse(403, "you cannot move this project into that organisation")
+    )
+  )
+  if !sameOwner (
+    transfer.fromId = projectOwnerId(project)
+  )
+  project.owner = nextOwner
+  project.ownerId = nextOwnerId
+  project.ownerType = if nextOwnerIsOrg then "org" else ""
+  return noRefusal()
+)
+
+def holdTransferredStorage(*serve.Context c, object project, OwnerTransfer transfer, UpdateLookups lookups) Refusal (
+  transfer.hold = noStorageHold()
+  transfer.toId = projectOwnerId(project)
+  if transfer.fromId == "" or !usesRoturStorage(transfer.toId) (
+    return noRefusal()
+  )
+  object moving = {}
+  moving[project.id.toStr()] = projectStorageSummary(project, loadAssetsIndex().assets.assertElse(object, {}))
+  object changes = {projects: moving}
+  boolean enforce = !contextBool(c, "isAdmin")
+  transfer.holdKey = storageHoldKey(transfer.toId, changes, enforce)
+  transfer.hold = lookupStorageHold(lookups, transfer.toId, changes, enforce)
+  if transfer.hold.ok != true (
+    object storageRefusal = transfer.hold.refusal.assertElse(object, {})
+    return refuseWithBody(413, {ok: false, code: "storage_full", error: "The new owner's Rotur storage doesn't have room for this project.", needed: (storageRefusal.needed ?? 0).toNum()})
+  )
+  return noRefusal()
+)
+
+def settleTransferredStorage(OwnerTransfer transfer) (
+  if transfer.fromId == "" (
+    return
+  )
+  storageSettleSoon(transfer.fromId)
+  if usesRoturStorage(transfer.toId) (
+    thread.new(storageSettle, transfer.toId, transfer.hold)
+  )
+)

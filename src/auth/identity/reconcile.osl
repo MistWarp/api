@@ -1,0 +1,104 @@
+export {
+  handleReconcileDeletions,
+  reconcileLoop
+}
+
+def reconcileDeletedUsers() (
+  object idData = loadUserIds()
+  object idUsers = idData.users
+  array ids = idUsers.getKeys()
+  object fallbackUsernames = {}
+  array profileFiles = fs.readDir(usersDir).unwrapOr([])
+  for i profileFiles.len (
+    string name = profileFiles[i].toStr()
+    if name.endsWith(".json") (
+      string uname = name.replace(".json", "")
+      string uid = userIdForUsername(uname)
+      if uid != "" (
+        fallbackUsernames[uid] = uname
+        if !ids.contains(uid) (
+          ids.append(uid)
+        )
+      )
+    )
+  )
+  array projectDirectories = [projectsDir, trashDir]
+  for d projectDirectories.len (
+    string directory = projectDirectories[d].toStr()
+    array projectFiles = fs.readDir(directory).unwrapOr([])
+    for i projectFiles.len (
+      string name = projectFiles[i].toStr()
+      if name.endsWith(".json") (
+        auto res = readFile(directory ++ name)
+        if res.ok (
+          object project = res.data.assert(object)
+          if (project.ownerType ?? "").toStr() == "org" (
+            continue
+          )
+          string uid = (project.ownerId ?? "").toStr()
+          string uname = project.owner.toStr()
+          if uid != "" (
+            if !ids.contains(uid) (
+              ids.append(uid)
+            )
+            if uname != "" (
+              fallbackUsernames[uid] = uname
+            )
+          )
+        )
+      )
+    )
+  )
+  ids = ids.filter((any id) boolean -> !isStudentUserId(id.toStr()))
+  if ids.len == 0 (
+    return
+  )
+  object resp = requests.post(roturBase ++ "/accounts/deleted_check", {headers: {"Content-Type": "application/json"}, body: json.stringify({ids: ids})}).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  if resp.status == 0 (
+    log "reconcileDeletedUsers: rotur request failed"
+    return
+  )
+  auto parsed = json.parse(resp.body, {type: "object"})
+  if parsed.isErr() (
+    log "reconcileDeletedUsers: invalid response from rotur"
+    return
+  )
+  object data = parsed.unwrap().assert(object)
+  if !data.contains("deleted") or data.deleted == null (
+    return
+  )
+  array deleted = data.deleted.assert(array)
+  for i deleted.len (
+    string uid = deleted[i].toStr()
+    string uname = ""
+    if idUsers.contains(uid) (
+      uname = idUsers[uid].toStr()
+    )
+    if uname == "" (
+      uname = usernameForId(uid)
+    )
+    if uname == "" and fallbackUsernames.contains(uid) (
+      uname = fallbackUsernames[uid].toStr()
+    )
+    if uname != "" and usernameOwnedByOtherUser(uid, uname) (
+      uname = ""
+    )
+    log "Erasing deleted rotur account " ++ uid ++ " (" ++ uname ++ ")"
+    eraseUser(uid, uname)
+  )
+)
+
+def reconcileLoop() (
+  while true (
+    reconcileDeletedUsers()
+    syncRoturBans()
+    fileUnfiledRoturReports()
+    syncEscalatedRoturReports()
+    wait 300
+  )
+)
+
+def handleReconcileDeletions(*serve.Context c) (
+  reconcileDeletedUsers()
+  c.json(200, {ok: true})
+)

@@ -1,0 +1,87 @@
+export {}
+
+def handleUploadProjectAsset(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canSaveLiveProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
+  string name = c.param("name")
+  if !isValidMd5Ext(name) (
+    c.badRequest("invalid asset name")
+    return
+  )
+  auto fileResult = c.formFile("asset")
+  if fileResult.isErr() (
+    c.badRequest("missing asset file")
+    return
+  )
+  object file = fileResult.unwrap()
+  object benefits = mistwarpBenefitsForUserId(contextString(c, "userId"))
+  number assetLimit = benefits.maxProjectAssetBytes.toNum()
+  if assetLimit > maxWorkspaceBytes (
+    assetLimit = maxWorkspaceBytes
+  )
+  if file.size.toNum() > assetLimit (
+    c.json(413, {ok: false, error: "asset exceeds the 90 MB upload limit", code: "asset_too_large"})
+    return
+  )
+  string content = file.data.toStr()
+  if content.hashMD5() != md5PartOf(name) (
+    c.badRequest("asset filename does not match its content")
+    return
+  )
+
+  if storeProjectAssetLocked(c, project, name, file) (
+    c.json(201, {ok: true, uploaded: true, name: name})
+  )
+)
+
+def storeProjectAssetLocked(*serve.Context c, object project, string name, object file) boolean (
+  string assetLock = "asset-upload-" ++ name
+  sync.lock(assetLock)
+  defer sync.unlock(assetLock)
+  object assetsIndex = loadAssetsIndex()
+  object knownAssets = assetsIndex.assets
+  if knownAssets.contains(name) (
+    c.json(200, {ok: true, uploaded: false, name: name})
+    return false
+  )
+  if !holdUploadAhead(c, project, name, file.size.toNum()) (
+    return false
+  )
+  if !stageR2Blob(assetObjectKey(name), file.data, contentTypeForExt(extPartOf(name)), "") (
+    releaseUploadAhead(c, project, [name])
+    c.internalError("asset upload failed")
+    return false
+  )
+  knownAssets[name] = file.size
+  if !saveAssetsIndex(assetsIndex) (
+    r2Remove(assetObjectKey(name))
+    c.internalError("asset index update failed")
+    return false
+  )
+  return true
+)
+
+def storeStagedAssetLocked(string name, byte[] data, number size) boolean (
+  string assetLock = "asset-upload-" ++ name
+  sync.lock(assetLock)
+  defer sync.unlock(assetLock)
+  object assetsIndex = loadAssetsIndex()
+  object knownAssets = assetsIndex.assets
+  boolean stored = knownAssets.contains(name)
+  if !stored (
+    stored = stageR2Blob(assetObjectKey(name), data, contentTypeForExt(extPartOf(name)), "")
+    if stored (
+      knownAssets[name] = size
+      stored = saveAssetsIndex(assetsIndex)
+    )
+  )
+  return stored
+)

@@ -1,0 +1,65 @@
+export {
+  handleGetPullDiff
+}
+
+def pullInspectionJSON(string view, string inline, string targetWorkspacePath, string baseCommit, string sourceWorkspacePath, string headCommit) string (
+  if view == "changes" (
+    return gitinspection.CompareArchivesChangesJSON(targetWorkspacePath, baseCommit, sourceWorkspacePath, headCommit)
+  )
+  if inline == "1" (
+    return gitinspection.CompareArchivesInlineJSON(targetWorkspacePath, baseCommit, sourceWorkspacePath, headCommit)
+  )
+  return gitinspection.CompareArchivesJSON(targetWorkspacePath, baseCommit, sourceWorkspacePath, headCommit)
+)
+
+def handleGetPullDiff(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 (
+    c.notFound("pull request not found")
+    return
+  )
+  auto targetResult = loadProject(pull.targetProjectId.toStr())
+  auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+  if !targetResult.ok or !sourceResult.ok (
+    c.notFound("project not found")
+    return
+  )
+  object target = targetResult.project.assert(object)
+  object source = sourceResult.project.assert(object)
+  if !canInspectPullWithSource(pull, target, source, c) (
+    c.forbidden("only the fork owner and project maintainers can inspect this pull request")
+    return
+  )
+  string targetWorkspacePath = cachedProjectWorkspacePath(target)
+  string sourceWorkspacePath = cachedProjectWorkspacePath(source)
+  if targetWorkspacePath == "" or sourceWorkspacePath == "" (
+    c.internalError("could not assemble pull request history")
+    return
+  )
+  string headCommit = livePullHead(pull, source)
+  string baseCommit = livePullBase(pull, targetWorkspacePath, pullTargetHead(pull, target), sourceWorkspacePath, headCommit)
+  string inspectionJson = pullInspectionJSON((c.query("view") ?? ""), (c.query("inline") ?? ""), targetWorkspacePath, baseCommit, sourceWorkspacePath, headCommit)
+  auto parsedInspection = json.parse(inspectionJson, {type: "object"})
+  if parsedInspection.isErr() (
+    c.internalError("could not inspect pull request changes")
+    return
+  )
+  object inspection = parsedInspection.unwrap().assert(object)
+  if !inspection.contains("ok") or inspection.ok != true (
+    c.json(409, {ok: false, error: (inspection.error ?? "could not inspect pull request changes").toStr(), code: "pull_history_unavailable"})
+    return
+  )
+  string suffix = "?pull=" ++ pull.index.toStr()
+  c.json(200, {
+    ok: true,
+    pull: livePullResponse(pull, baseCommit, headCommit),
+    inspection: inspection,
+    targetProjectId: target.id,
+    sourceProjectId: source.id,
+    targetWorkspaceUrl: appURL ++ "/v1/projects/" ++ target.id.toStr() ++ "/workspace.mwp" ++ suffix,
+    sourceWorkspaceUrl: appURL ++ "/v1/projects/" ++ source.id.toStr() ++ "/workspace.mwp" ++ suffix,
+    expectedHead: projectGitHead(target)
+  })
+)

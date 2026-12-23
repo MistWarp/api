@@ -1,0 +1,112 @@
+export {
+  handleScoreChallengeEntry
+}
+
+def validChallengeCriterion(object space, string criterionId) boolean (
+  array criteria = challengeCriteria(space)
+  for i criteria.len (
+    object criterion = criteria[i].assert(object)
+    if criterion.id.toStr() == criterionId (
+      return true
+    )
+  )
+  return false
+)
+
+def handleScoreChallengeEntry(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  string projectId = c.param("project")
+  if space.len == 0 or space.kind.toStr() != "challenge" or !spaceProjectIds(space).contains(projectId) (
+    c.notFound("challenge entry not found")
+    return
+  )
+  object judgeSnapshot = if isOrgOwned(space) and !challengeAudienceJudged(space) then ownerOrgSnapshot(space) else {ok: true}
+  if !isChallengeJudge(space, contextString(c, "username")) (
+    if !judgeSnapshot.ok and judgeSnapshot.contains("unavailable") and judgeSnapshot.unavailable == true (
+      c.json(503, {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."})
+      return
+    )
+    c.forbidden("only invited judges can score entries")
+    return
+  )
+  if challengePhase(space) != "judging" (
+    c.badRequest("judging is not open")
+    return
+  )
+  object project = (projectSearchDocs.findById(projectId) ?? {})
+  string ownership = if project.len > 0 then searchEntryOwnership(project, c) else "no"
+  if ownership == "unavailable" (
+    c.json(503, {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."})
+    return
+  )
+  if ownership == "yes" (
+    c.forbidden("you cannot score your own entry")
+    return
+  )
+  object body = requestJSON(c)
+  array rawRatings = body.ratings.assertElse(array, [])
+  array ratings = []
+  array ratedCriteria = []
+  for i rawRatings.len (
+    object rawRating = rawRatings[i].assert(object)
+    string criterionId = rawRating.criterionId.toStr()
+    number value = rawRating.value.toNum()
+    if validChallengeCriterion(space, criterionId) and !ratedCriteria.contains(criterionId) and value >= 1 and value <= 10 (
+      ratings.append({criterionId: criterionId, value: value})
+      ratedCriteria.append(criterionId)
+    )
+  )
+  if ratings.len != challengeCriteria(space).len (
+    c.badRequest("score every criterion from 1 to 10")
+    return
+  )
+  string feedback = body.feedback.toStr().strip()
+  if feedback.len > 2000 (
+    c.badRequest("feedback is too long")
+    return
+  )
+  object score = {projectId: projectId, judge: contextString(c, "username"), ratings: ratings, feedback: feedback, edited: timestamp}
+  if !saveChallengeScore(space["_id"].toStr(), score) (
+    c.json(409, {ok: false, code: "challenge_changed", error: "The challenge changed while your score was being saved. Try again."})
+    return
+  )
+  c.json(200, {ok: true, score: score})
+)
+
+def ratingsMatchCriteria(object space, array ratings) boolean (
+  if ratings.len != challengeCriteria(space).len (
+    return false
+  )
+  for i ratings.len (
+    if !validChallengeCriterion(space, ratings[i].assertElse(object, {}).criterionId.toStr()) (
+      return false
+    )
+  )
+  return true
+)
+
+def saveChallengeScore(string spaceId, object score) boolean (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  object space = (spaceDocs.findById(spaceId) ?? {})
+  string projectId = score.projectId.toStr()
+  if space.len == 0 or challengePhase(space) != "judging" or !spaceProjectIds(space).contains(projectId) (
+    return false
+  )
+  if !stillChallengeJudge(space, score.judge.toStr()) or !ratingsMatchCriteria(space, score.ratings.assertElse(array, [])) (
+    return false
+  )
+  array scores = challengeArray(space, "scores")
+  array nextScores = []
+  for i scores.len (
+    object existing = scores[i].assert(object)
+    if existing.projectId.toStr() != projectId or normalizeUsername(existing.judge.toStr()) != normalizeUsername(score.judge.toStr()) (
+      nextScores.append(existing)
+    )
+  )
+  nextScores.append(score)
+  space.scores = nextScores
+  space.edited = timestamp
+  putSpaceDocument(space)
+  return true
+)

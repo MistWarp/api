@@ -1,0 +1,40 @@
+export {
+  handleSitemap
+}
+
+def sitemapUrl(string path) string (
+  return "<url><loc>" ++ xmlEscape(editorOrigin ++ path) ++ "</loc></url>"
+)
+
+def handleSitemap(*serve.Context c) (
+  array entries = projectsVisibleToEveryone(sharedIndexEntries())
+  entries.sortBy("views", "descending")
+  array staticPaths = ["/", "/explore", "/spaces", "/themes", "/news", "/leaderboard", "/roadmap", "/compare"]
+  string sitemapXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+  for i staticPaths.len (
+    sitemapXml ++= sitemapUrl(staticPaths[i].toStr())
+  )
+  object owners = {}
+  number count = 0
+  for i entries.len (
+    object entry = entries[i]
+    if count < 20000 (
+      string path = "/project/" ++ entry.id.toStr()
+      if entry.contains("vanitySlug") and entry.vanitySlug != null and entry.vanitySlug.toStr() != "" (
+        path = "/p/" ++ entry.vanitySlug.toStr()
+      )
+      sitemapXml ++= sitemapUrl(path)
+      count += 1
+      string ownerKey = normalizeUsername(entry.owner.toStr())
+      if ownerKey != "" and !owners.contains(ownerKey) (
+        owners[ownerKey] = true
+        sitemapXml ++= sitemapUrl("/users/" ++ entry.owner.toStr())
+        count += 1
+      )
+    )
+  )
+  sitemapXml ++= "</urlset>"
+  c.setHeader("Content-Type", "application/xml; charset=utf-8")
+  c.setHeader("Cache-Control", "public, max-age=3600")
+  c.text(200, sitemapXml)
+)

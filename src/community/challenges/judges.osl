@@ -1,0 +1,223 @@
+export {
+  challengeJudgeCount,
+  challengeJudges,
+  handleInviteChallengeJudge,
+  handleRemoveChallengeJudge,
+  handleRespondChallengeJudgeInvite,
+  isChallengeJudge,
+  isChallengeJudgeInvitee
+}
+
+def challengeOrgJudges(object space) array (
+  object snapshot = challengeOrgSnapshot(space)
+  array listed = []
+  array publishers = orgPublisherNames(snapshot)
+  array visible = orgPublicMemberNames(snapshot)
+  for i publishers.len (
+    if stringArrayContainsUser(visible, publishers[i].toStr()) (
+      listed.append(publishers[i])
+    )
+  )
+  return listed
+)
+
+def challengeJudges(object space) array (
+  if challengeAudienceJudged(space) (
+    return []
+  )
+  array judges = challengeArray(space, "judges")
+  array members = challengeOrgJudges(space)
+  for i members.len (
+    string member = members[i].toStr()
+    if !stringArrayContainsUser(judges, member) (
+      judges.append(member)
+    )
+  )
+  return judges
+)
+
+def challengeJudgeCount(object space) number (
+  if challengeAudienceJudged(space) (
+    return 0
+  )
+  array judges = challengeArray(space, "judges")
+  array publishers = orgPublisherNames(challengeOrgSnapshot(space))
+  number count = judges.len
+  for i publishers.len (
+    if !stringArrayContainsUser(judges, publishers[i].toStr()) (
+      count += 1
+    )
+  )
+  return count
+)
+
+def isChallengeJudge(object space, string username) boolean (
+  if stringArrayContainsUser(challengeJudges(space), username) (
+    return true
+  )
+  return stringArrayContainsUser(orgPublisherNames(challengeOrgSnapshot(space)), username)
+)
+
+def isChallengeJudgeInvitee(object space, string username) boolean (
+  array invites = challengeArray(space, "judgeInvites")
+  for i invites.len (
+    object invite = invites[i].assert(object)
+    if normalizeUsername(invite.username.toStr()) == normalizeUsername(username) (
+      return true
+    )
+  )
+  return false
+)
+
+def handleInviteChallengeJudge(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 or space.kind.toStr() != "challenge" (
+    c.notFound("challenge not found")
+    return
+  )
+  if !canManageSpace(space, c) (
+    c.forbidden("you cannot manage this challenge")
+    return
+  )
+  if challengeAudienceJudged(space) (
+    c.badRequest("this challenge is decided by audience ratings")
+    return
+  )
+  string requested = requestJSON(c).username.toStr().strip()
+  string usernameKey = normalizeUsername(requested)
+  object profile = (profileSearchDocs.findById(usernameKey) ?? {})
+  if usernameKey == "" or profile.len == 0 (
+    c.notFound("user not found")
+    return
+  )
+  if normalizeUsername(space.owner.toStr()) == usernameKey or stringArrayContainsUser(challengeJudges(space), requested) or isChallengeJudgeInvitee(space, requested) (
+    c.badRequest("this user is already on the challenge team")
+    return
+  )
+  object invite = {username: profile.username, invitedBy: contextString(c, "username"), created: timestamp}
+  string invited = inviteChallengeJudgeLocked(space["_id"].toStr(), invite, spaceCuratorOnly(space, c))
+  if invited == "missing" (
+    c.notFound("challenge not found")
+    return
+  )
+  if invited == "curator" (
+    c.forbidden("you cannot manage this challenge")
+    return
+  )
+  if invited == "taken" (
+    c.badRequest("this user is already on the challenge team")
+    return
+  )
+  addNotification(profile.username.toStr(), contextString(c, "username"), "challenge_judge_invite", {spaceId: space["_id"], spaceTitle: space.title})
+  c.json(201, {ok: true, invitation: invite})
+)
+
+def inviteChallengeJudgeLocked(string spaceId, object invite, string curator) string (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  object space = (spaceDocs.findById(spaceId) ?? {})
+  string username = invite.username.toStr()
+  if space.len == 0 (
+    return "missing"
+  )
+  if !stillSpaceCurator(space, curator) (
+    return "curator"
+  )
+  if stringArrayContainsUser(challengeArray(space, "judges"), username) or isChallengeJudgeInvitee(space, username) (
+    return "taken"
+  )
+  array invites = challengeArray(space, "judgeInvites")
+  invites.append(invite)
+  space.judgeInvites = invites
+  space.edited = timestamp
+  putSpaceDocument(space)
+  return "saved"
+)
+
+def handleRespondChallengeJudgeInvite(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 or !isChallengeJudgeInvitee(space, contextString(c, "username")) (
+    c.notFound("judge invitation not found")
+    return
+  )
+  array invites = challengeArray(space, "judgeInvites")
+  array nextInvites = []
+  for i invites.len (
+    object invite = invites[i].assert(object)
+    if normalizeUsername(invite.username.toStr()) != normalizeUsername(contextString(c, "username")) (
+      nextInvites.append(invite)
+    )
+  )
+  space.judgeInvites = nextInvites
+  if requestJSON(c).accepted == true (
+    array judges = challengeArray(space, "judges")
+    if !stringArrayContainsUser(judges, contextString(c, "username")) (
+      judges.append(contextString(c, "username"))
+    )
+    space.judges = judges
+    notifyContentOwner(space, contextString(c, "username"), "challenge_judge_accepted", {spaceId: space["_id"], spaceTitle: space.title})
+  )
+  space.edited = timestamp
+  putSpaceDocument(space)
+  c.json(200, {ok: true, space: spaceResponse(space, c)})
+)
+
+def handleRemoveChallengeJudge(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 or !canManageSpace(space, c) (
+    c.forbidden("you cannot manage this challenge")
+    return
+  )
+  if !removeChallengeJudgeLocked(space["_id"].toStr(), c.param("username"), spaceCuratorOnly(space, c)) (
+    c.forbidden("you cannot manage this challenge")
+    return
+  )
+  c.json(200, {ok: true})
+)
+
+def removeChallengeJudgeLocked(string spaceId, string username, string curator) boolean (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  object space = (spaceDocs.findById(spaceId) ?? {})
+  if space.len == 0 or !stillSpaceCurator(space, curator) (
+    return false
+  )
+  array judges = challengeArray(space, "judges")
+  boolean changed = stringArrayContainsUser(judges, username)
+  space.judges = removeUser(judges, username)
+  array scores = challengeArray(space, "scores")
+  array nextScores = []
+  for i scores.len (
+    object score = scores[i].assert(object)
+    if normalizeUsername(score.judge.toStr()) != normalizeUsername(username) (
+      nextScores.append(score)
+    )
+  )
+  if nextScores.len != scores.len (
+    changed = true
+  )
+  space.scores = nextScores
+  if changed (
+    space.edited = timestamp
+    putSpaceDocument(space)
+  )
+  return true
+)
+
+def stillChallengeJudge(object space, string judge) boolean (
+  if challengeAudienceJudged(space) (
+    return false
+  )
+  if stringArrayContainsUser(challengeArray(space, "judges"), judge) (
+    return true
+  )
+  if !isOrgOwned(space) (
+    return false
+  )
+  object snapshot = ownerOrgSnapshotCached(space)
+  string ownerId = (space.ownerId ?? "").toStr()
+  if !snapshot.ok or (ownerId != "" and (snapshot.org.assertElse(object, {}).id ?? "").toStr() != ownerId) (
+    return false
+  )
+  return stringArrayContainsUser(orgPublisherNames(snapshot), judge)
+)

@@ -1,0 +1,43 @@
+export {
+  deleteProjectFile,
+  loadProject,
+  saveProject
+}
+
+def loadProject(string id) object (
+  if !isSafePathPart(id) (
+    return {ok: false, error: "invalid project id"}
+  )
+  auto res = readFile(projectsDir ++ id ++ ".json")
+  if !res.ok (
+    string projectPath = projectsDir ++ id ++ ".json"
+    boolean missing = storagefs.Missing(projectPath)
+    return {ok: false, error: if missing then "project not found" else "project read failed", missing: missing, retryable:!missing}
+  )
+  object project = res.data.assert(object)
+  if (!project.contains("ownerId") or project.ownerId == null or project.ownerId.toStr() == "") and project.contains("owner") and project.owner != null (
+    string uid = userIdForUsername(project.owner.toStr())
+    if uid != "" (
+      project.ownerId = uid
+    )
+  )
+  return {ok: true, project: project}
+)
+
+def saveProject(object project) boolean (
+  string id = project.id.toStr()
+  if !isSafePathPart(id) (
+    return false
+  )
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  boolean saved = writeFile(projectsDir ++ id ++ ".json", project)
+  return saved
+)
+
+def deleteProjectFile(string id) boolean (
+  if !isSafePathPart(id) (
+    return false
+  )
+  return fs.remove(projectsDir ++ id ++ ".json")
+)

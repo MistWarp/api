@@ -1,0 +1,178 @@
+export {
+  handleCreateClass,
+  handleDeleteClass,
+  handleGetClass,
+  handleGetClassroom,
+  handleResetClassCode,
+  handleUpdateClass
+}
+
+def handleGetClassroom(*serve.Context c) (
+  if contextBool(c, "isStudent") (
+    handleGetStudentClassroom(c)
+    return
+  )
+  string userId = contextString(c, "userId")
+  array classes = classesTaughtBy(userId)
+  array rows = []
+  for i classes.len (
+    touchClassroomActivity(classes[i].assert(object))
+    rows.append(classResponse(classes[i].assert(object), c))
+  )
+  c.json(200, {
+    ok: true,
+    role: "teacher",
+    terms: classroomTermsStatus(userId),
+    plan: classroomPlanFor(userId),
+    usage: classroomUsage(userId),
+    billing: classroomBillingInfo(userId),
+    school: if schoolForTeacher(userId).len == 0 then null else schoolSummary(schoolForTeacher(userId), userId),
+    classes: rows
+  })
+)
+
+def handleCreateClass(*serve.Context c) (
+  object body = requestJSON(c)
+  string name = (body.name ?? "").toStr().strip()
+  if !validClassName(name) (
+    c.badRequest("class names must be between 1 and 80 characters")
+    return
+  )
+  string loginMode = (body.loginMode ?? "password").toStr()
+  if !validClassLoginMode(loginMode) (
+    c.badRequest("invalid login mode")
+    return
+  )
+  string userId = contextString(c, "userId")
+  object classDoc = createClassLocked(c, userId, name, loginMode)
+  if classDoc.len == 0 (
+    return
+  )
+  string id = classDoc["_id"].toStr()
+  recordClassroomAudit(id, c, "class_created", {name: name})
+  c.json(201, {ok: true, class: classResponse(classDoc, c)})
+)
+
+def createClassLocked(*serve.Context c, string userId, string name, string loginMode) object (
+  string lockName = classroomPlanLock(userId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object plan = classroomPlanFor(userId)
+  if classesForPlanOwner(userId).len >= plan.maxClasses.toNum() (
+    string classWord = if plan.maxClasses.toNum() == 1 then " class" else " classes"
+    c.json(413, {ok: false, code: "class_limit", error: "Your plan allows " ++ plan.maxClasses.toStr() ++ classWord ++ ". Archive and delete a class or upgrade your plan."})
+    return {}
+  )
+  string code = generateClassCode()
+  string slug = generateClassSlug()
+  if code == "" or slug == "" (
+    c.internalError("could not create a class code, try again")
+    return {}
+  )
+  string id = "cls" ++ randomString(10)
+  object classDoc = {
+    _id: id,
+    name: name,
+    code: code,
+    slug: slug,
+    loginMode: loginMode,
+    archived: false,
+    ownerId: userId,
+    owner: contextString(c, "username"),
+    coTeachers: [],
+    createdAt: timestamp
+  }
+  void classDocs.insertOne(classDoc)
+  return classDoc
+)
+
+def handleGetClass(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  string classId = classDoc["_id"].toStr()
+  array students = studentsInClass(classId)
+  array studentRows = []
+  for i students.len (
+    studentRows.append(studentResponse(students[i].assert(object)))
+  )
+  array assignments = assignmentDocs.where("classId", "==", classId).all()
+  assignments.sortBy("createdAt", "descending")
+  array assignmentRows = []
+  for i assignments.len (
+    assignmentRows.append(assignmentSummary(assignments[i].assert(object), students.len))
+  )
+  string ownerId = classDoc.ownerId.toStr()
+  c.json(200, {
+    ok: true,
+    class: classResponse(classDoc, c),
+    presentation: if classPresentation(classId).len == 0 then null else classPresentation(classId),
+    students: studentRows,
+    assignments: assignmentRows,
+    plan: classroomPlanFor(ownerId),
+    usage: classroomUsage(ownerId),
+    pictures: classroomPictureNames
+  })
+)
+
+def handleUpdateClass(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object body = requestJSON(c)
+  if body.contains("name") (
+    string name = body.name.toStr().strip()
+    if !validClassName(name) (
+      c.badRequest("class names must be between 1 and 80 characters")
+      return
+    )
+    classDoc.name = name
+  )
+  if body.contains("loginMode") (
+    string loginMode = body.loginMode.toStr()
+    if !validClassLoginMode(loginMode) (
+      c.badRequest("invalid login mode")
+      return
+    )
+    if loginMode != classDoc.loginMode.toStr() (
+      c.badRequest("create new login details for each student to change how the class signs in")
+      return
+    )
+  )
+  if body.contains("archived") (
+    classDoc.archived = body.archived == true
+  )
+  putDocument(classDocs, classDoc["_id"].toStr(), classDoc)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "class_updated", {name: classDoc.name, archived: classDoc.archived})
+  c.json(200, {ok: true, class: classResponse(classDoc, c)})
+)
+
+def handleDeleteClass(*serve.Context c) (
+  object classDoc = ownedClassOrFail(c)
+  if classDoc.len == 0 return
+  string classId = classDoc["_id"].toStr()
+  if studentDocs.where("classId", "==", classId).count() > 0 (
+    c.json(409, {ok: false, code: "class_not_empty", error: "Move or delete every student before deleting the class."})
+    return
+  )
+  deleteDocumentsByField(classroomGroupDocs, "classId", classId)
+  deleteDocumentsByField(classroomPresentationDocs, "classId", classId)
+  deleteDocumentsByField(classroomClaimDocs, "classId", classId)
+  deleteDocumentsByField(assignmentDocs, "classId", classId)
+  deleteDocumentsByField(submissionDocs, "classId", classId)
+  deleteDocumentsByField(classroomAuditDocs, "classId", classId)
+  void classDocs.deleteOne({_id: classId})
+  c.json(200, {ok: true})
+)
+
+def handleResetClassCode(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  string code = generateClassCode()
+  if code == "" (
+    c.internalError("could not create a class code, try again")
+    return
+  )
+  classDoc.code = code
+  putDocument(classDocs, classDoc["_id"].toStr(), classDoc)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "class_code_reset", {})
+  c.json(200, {ok: true, code: code})
+)

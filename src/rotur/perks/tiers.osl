@@ -1,0 +1,67 @@
+export {
+  roturTierLookup
+}
+
+*cache.Cache lastKnownTiers = cache.new({capacity: 10000, ttl: 2592000000})
+*cache.Cache roturTierUnreachable = cache.new({capacity: 10000, ttl: 60000})
+
+def roturTierForUser(string userId) string (
+  return roturTierLookup(userId).tier.toStr()
+)
+
+def roturTierLookup(string userId) object (
+  if userId == "" or isStudentUserId(userId) (
+    return {tier: "Free", known: true}
+  )
+  if paidPerksCache.has(userId) (
+    object cached = paidPerksCache.get(userId).assertElse(object, {})
+    if cached.contains("expires") and cached.expires.toNum() > timestamp (
+      return {tier: cached.tier.toStr(), known: true}
+    )
+  )
+  if roturTierUnreachable.has(userId) (
+    return lastKnownRoturTier(userId)
+  )
+  object fetched = fetchRoturTier(userId)
+  if fetched.reached != true (
+    roturTierUnreachable.set(userId, true)
+    return lastKnownRoturTier(userId)
+  )
+  string tier = fetched.tier.toStr()
+  paidPerksCache.set(userId, {tier: tier, expires: timestamp + 300000})
+  lastKnownTiers.set(userId, tier)
+  return {tier: tier, known: true}
+)
+
+def profileRoturTier(string userId) object (
+  object response = requests.get(roturBase ++ "/profile?id=" ++ url.escape(userId) ++ "&include_posts=0", roturServiceOptions()).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  if response.status == 404 (
+    return {reached: true, tier: "Free"}
+  )
+  if response.status != 200 (
+    return {reached: false, tier: "Free"}
+  )
+  auto parsed = json.parse(response.body, {type: "object"})
+  if parsed.isErr() (
+    return {reached: false, tier: "Free"}
+  )
+  object profile = parsed.unwrap().assert(object)
+  if profile.contains("subscription") and profile.subscription != null (
+    return {reached: true, tier: normalizeRoturTier(profile.subscription.toStr())}
+  )
+  return {reached: true, tier: "Free"}
+)
+
+def lastKnownRoturTier(string userId) object (
+  if lastKnownTiers.has(userId) (
+    return {tier: lastKnownTiers.get(userId).toStr(), known: false}
+  )
+  return {tier: "Free", known: false}
+)
+
+def seenTierForProfile(object profile) string (
+  if profile.contains("seenTier") and profile.seenTier != null (
+    return normalizeRoturTier(profile.seenTier.toStr())
+  )
+  return "Free"
+)

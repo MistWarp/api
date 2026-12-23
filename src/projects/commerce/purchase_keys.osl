@@ -1,0 +1,54 @@
+export {
+  loadPurchaseKeys,
+  prunePurchaseKeys,
+  renameUserMonetization,
+  savePurchaseKeys
+}
+
+def loadPurchaseKeys() object (
+  auto res = readFile(purchaseKeysFile)
+  if !res.ok (
+    return {keys: {}}
+  )
+  return res.data.assert(object)
+)
+
+def savePurchaseKeys(object store) boolean (
+  return writeFile(purchaseKeysFile, store)
+)
+
+def renameUserMonetization(string oldKey, string newName) boolean (
+  string newKey = normalizeUsername(newName)
+  object purchaseStore = loadPurchaseKeys()
+  object keys = purchaseStore.keys
+  array purchaseKeys = keys.getKeys()
+  for i purchaseKeys.len (
+    string purchaseKey = purchaseKeys[i].toStr()
+    object purchase = keys[purchaseKey].assert(object)
+    if normalizeUsername(purchase.buyer.toStr()) == oldKey (
+      purchase.buyer = newKey
+      keys[purchaseKey] = purchase
+    )
+  )
+  purchaseStore.keys = keys
+  return savePurchaseKeys(purchaseStore)
+)
+
+number unpaidPurchaseKeyLifetimeMs = 3600000
+number paidPurchaseKeyLifetimeMs = 2592000000
+
+def prunePurchaseKeys(object store) object (
+  object keys = store.keys
+  array names = keys.getKeys()
+  object kept = {}
+  for i names.len (
+    string k = names[i].toStr()
+    object entry = keys[k]
+    number age = timestamp - entry.at.toNum()
+    if age < unpaidPurchaseKeyLifetimeMs or (entry.paid == true and age < paidPurchaseKeyLifetimeMs) (
+      kept[k] = entry
+    )
+  )
+  store.keys = kept
+  return store
+)

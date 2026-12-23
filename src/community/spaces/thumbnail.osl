@@ -1,0 +1,59 @@
+export {
+  handleSetSpaceThumbnail
+}
+
+def handleSetSpaceThumbnail(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 (
+    c.notFound("space not found")
+    return
+  )
+  if space.kind.toStr() != "studio" or !canManageSpace(space, c) (
+    c.forbidden("you cannot change this studio thumbnail")
+    return
+  )
+  string curator = spaceCuratorOnly(space, c)
+  auto fileResult = c.formFile("thumbnail")
+  if fileResult.isErr() (
+    c.badRequest("missing thumbnail file")
+    return
+  )
+  object thumbnail = fileResult.unwrap()
+  if thumbnail.size.toNum() > maxThumbBytes (
+    c.badRequest("thumbnail too large")
+    return
+  )
+  object saved = saveSpaceThumbnailLocked(space["_id"].toStr(), curator, thumbnail.data)
+  string outcome = saved.outcome.toStr()
+  if outcome == "missing" (
+    c.notFound("space not found")
+    return
+  )
+  if outcome == "curator" (
+    c.forbidden("you cannot change this studio thumbnail")
+    return
+  )
+  if outcome == "failed" (
+    c.internalError("thumbnail save failed")
+    return
+  )
+  c.json(200, {ok: true, thumbnailUrl: spaceThumbnailUrl(saved.space.assert(object))})
+)
+
+def saveSpaceThumbnailLocked(string spaceId, string curator, byte[] data) object (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  object space = (spaceDocs.findById(spaceId) ?? {})
+  if space.len == 0 (
+    return {outcome: "missing"}
+  )
+  if !stillSpaceCurator(space, curator) (
+    return {outcome: "curator"}
+  )
+  if !fs.writeFileBytes(spaceThumbnailPath(spaceId), data) (
+    return {outcome: "failed"}
+  )
+  space.edited = timestamp
+  putSpaceDocument(space)
+  return {outcome: "saved", space: space}
+)

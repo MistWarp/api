@@ -1,0 +1,149 @@
+export {
+  handleBlockUser,
+  handleGetMySafety,
+  handleMuteUser,
+  handleUnblockUser,
+  handleUnmuteUser,
+  loadSafety,
+  removeUserFromSafetyLists,
+  renameUserSafety,
+  userHasBlocked,
+  usersAreBlocked
+}
+
+def safetyPath(string username) string (
+  return safetyDir ++ normalizeUsername(username) ++ ".json"
+)
+
+def loadSafety(string username) object (
+  auto res = readFile(safetyPath(username))
+  if !res.ok (
+    return {blocked: [], muted: []}
+  )
+  object safety = res.data.assert(object)
+  if !safety.contains("blocked") or safety.blocked == null (
+    safety.blocked = []
+  )
+  if !safety.contains("muted") or safety.muted == null (
+    safety.muted = []
+  )
+  return safety
+)
+
+def saveSafety(string username, object safety) boolean (
+  return writeFile(safetyPath(username), safety)
+)
+
+def userHasBlocked(string owner, string other) boolean (
+  string otherKey = normalizeUsername(other)
+  if otherKey == "" (
+    return false
+  )
+  return loadSafety(owner).blocked.assert(array).contains(otherKey)
+)
+
+def usersAreBlocked(string first, string second) boolean (
+  return userHasBlocked(first, second) or userHasBlocked(second, first)
+)
+
+def updateSafetyList(*serve.Context c, string field, boolean add) (
+  string username = contextString(c, "username")
+  string target = normalizeUsername(c.param("name"))
+  if !isSafePathPart(target) or target == normalizeUsername(username) (
+    c.badRequest("choose another MistWarp user")
+    return
+  )
+  if add and !profileExists(target) (
+    c.notFound("user not found")
+    return
+  )
+  object safety = loadSafety(username)
+  array values = safety[field].assert(array)
+  values = removeString(values, target)
+  if add (
+    values.append(target)
+  )
+  safety[field] = values
+  if !saveSafety(username, safety) (
+    c.internalError("failed to save safety settings")
+    return
+  )
+  if field == "blocked" and add (
+    object mine = loadProfile(username)
+    object theirs = loadProfile(target)
+    mine.following = removeString(mine.following.assert(array), target)
+    mine.followers = removeString(mine.followers.assert(array), target)
+    theirs.following = removeString(theirs.following.assert(array), normalizeUsername(username))
+    theirs.followers = removeString(theirs.followers.assert(array), normalizeUsername(username))
+    saveProfile(mine)
+    saveProfile(theirs)
+  )
+  if add (
+    array notifications = loadNotifications(username)
+    array kept = []
+    for i notifications.len (
+      object item = notifications[i].assert(object)
+      if !item.contains("actor") or normalizeUsername(item.actor.toStr()) != target (
+        kept.append(item)
+      )
+    )
+    saveNotifications(username, kept)
+  )
+  c.json(200, {ok: true, blocked: safety.blocked, muted: safety.muted})
+)
+
+def removeUserFromSafetyLists(string username) (
+  string key = normalizeUsername(username)
+  array files = fs.readDir(safetyDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") and name != key ++ ".json" (
+      auto res = readFile(safetyDir ++ name)
+      if res.ok (
+        object safety = res.data.assert(object)
+        safety.blocked = removeString(safety.blocked.assert(array), key)
+        safety.muted = removeString(safety.muted.assert(array), key)
+        writeFile(safetyDir ++ name, safety)
+      )
+    )
+  )
+)
+
+def renameUserSafety(string oldKey, string newKey) boolean (
+  renameUserFile(safetyDir, oldKey, newKey)
+  array files = fs.readDir(safetyDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") (
+      auto res = readFile(safetyDir ++ name)
+      if res.ok (
+        object safety = res.data.assert(object)
+        safety.blocked = replaceUserInArray(safety.blocked.assertElse(array, []), oldKey, newKey)
+        safety.muted = replaceUserInArray(safety.muted.assertElse(array, []), oldKey, newKey)
+        writeFile(safetyDir ++ name, safety)
+      )
+    )
+  )
+  return true
+)
+
+def handleGetMySafety(*serve.Context c) (
+  object safety = loadSafety(contextString(c, "username"))
+  c.json(200, {ok: true, blocked: safety.blocked, muted: safety.muted})
+)
+
+def handleBlockUser(*serve.Context c) (
+  updateSafetyList(c, "blocked", true)
+)
+
+def handleUnblockUser(*serve.Context c) (
+  updateSafetyList(c, "blocked", false)
+)
+
+def handleMuteUser(*serve.Context c) (
+  updateSafetyList(c, "muted", true)
+)
+
+def handleUnmuteUser(*serve.Context c) (
+  updateSafetyList(c, "muted", false)
+)

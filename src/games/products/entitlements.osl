@@ -1,0 +1,63 @@
+export {}
+
+def gameEntitlementPath(string projectId, string userId) string (
+  return gameEntitlementsDir ++ projectId ++ "/" ++ gameDataUserKey(userId) ++ ".json"
+)
+
+def loadGameEntitlements(string projectId, string userId) object (
+  auto loaded = readFile(gameEntitlementPath(projectId, userId))
+  if !loaded.ok (
+    return {products: {}, updatedAt: 0}
+  )
+  return loaded.data.assert(object)
+)
+
+def ownsGameProduct(string projectId, string userId, string productId) boolean (
+  object entitlements = loadGameEntitlements(projectId, userId)
+  object products = entitlements.products.assertElse(object, {})
+  return products.contains(productId)
+)
+
+def grantGameProductItem(object project, object product, string userId, string paymentId) boolean (
+  string itemId = product.grantsItem.toStr()
+  if itemId == "" (
+    return true
+  )
+  object found = findProjectGameItem(project, itemId)
+  if !found.ok (
+    return false
+  )
+  object granted = grantInventoryItem(userId, project, found.item.assert(object), 1, "purchase", "payment:" ++ paymentId)
+  return granted.ok == true
+)
+
+def saveGameProductEntitlement(string projectId, string userId, string productId, string paymentId) boolean (
+  string lockName = "game-entitlement-" ++ projectId ++ "-" ++ gameDataUserKey(userId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object entitlements = loadGameEntitlements(projectId, userId)
+  object products = entitlements.products.assertElse(object, {})
+  products[productId] = {purchasedAt: timestamp, paymentId: paymentId}
+  entitlements.products = products
+  entitlements.updatedAt = timestamp
+  void fs.mkdir(gameEntitlementsDir ++ projectId ++ "/", {recursive: true})
+  boolean saved = writeFile(gameEntitlementPath(projectId, userId), entitlements)
+  return saved
+)
+
+def removeGameProductEntitlement(string projectId, string userId, string productId) boolean (
+  if !ownsGameProduct(projectId, userId, productId) (
+    return true
+  )
+  string lockName = "game-entitlement-" ++ projectId ++ "-" ++ gameDataUserKey(userId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object entitlements = loadGameEntitlements(projectId, userId)
+  object products = entitlements.products.assertElse(object, {})
+  products.delete(productId)
+  entitlements.products = products
+  entitlements.updatedAt = timestamp
+  void fs.mkdir(gameEntitlementsDir ++ projectId ++ "/", {recursive: true})
+  boolean saved = writeFile(gameEntitlementPath(projectId, userId), entitlements)
+  return saved
+)

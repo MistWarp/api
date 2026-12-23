@@ -1,0 +1,126 @@
+export {
+  deleteOrphanedAssets,
+  purgeProject,
+  purgeProjects
+}
+
+def collectAssetsUsedByOthers(string excludeId) object (
+  object used = {}
+  array directories = [projectsDir, trashDir]
+  for d directories.len (
+    string directory = directories[d].toStr()
+    array files = fs.readDir(directory).unwrapOr([])
+    for i files.len (
+      auto res = readFile(directory ++ files[i].toStr())
+      if res.ok (
+        object p = res.data.assert(object)
+        if p.id.toStr() != excludeId and p.contains("assets") and p.assets != null (
+          array a = p.assets.assert(array)
+          for j a.len (
+            used[a[j].toStr()] = true
+          )
+        )
+      )
+    )
+  )
+  array evidenceIds = fs.readDir(reportEvidenceDir).unwrapOr([])
+  for i evidenceIds.len (
+    object evidence = loadEvidenceMeta(evidenceIds[i].toStr())
+    if evidence.id.toStr() != excludeId and evidence.contains("assets") and evidence.assets != null (
+      array assets = evidence.assets.assertElse(array, [])
+      for j assets.len (
+        used[assets[j].toStr()] = true
+      )
+    )
+  )
+  return used
+)
+
+def deleteOrphanedAssets(object project) (
+  if !project.contains("assets") or project.assets == null (
+    return
+  )
+  array myAssets = project.assets.assert(array)
+  if myAssets.len == 0 (
+    return
+  )
+  object usedByOthers = collectAssetsUsedByOthers(project.id.toStr())
+  object assetsIndex = loadAssetsIndex()
+  object knownAssets = assetsIndex.assets
+  boolean indexChanged = false
+  for i myAssets.len (
+    string name = myAssets[i].toStr()
+    if !usedByOthers.contains(name) (
+      r2Remove(assetObjectKey(name))
+      if knownAssets.contains(name) (
+        knownAssets.delete(name)
+        indexChanged = true
+      )
+    )
+  )
+  if indexChanged (
+    saveAssetsIndex(assetsIndex)
+  )
+)
+
+def purgeProjectStorage(object project, boolean cleanAssets) (
+  string id = project.id.toStr()
+  removeProjectExtensionUsage(id, storedProjectExtensions(project))
+  deleteProjectFile(id)
+  removeFromIndex(id)
+  void fs.remove(stagingJsonPath(id))
+  removeThumbnail(id)
+  void fs.remove(commentsDir ++ "project-" ++ id ++ ".json")
+  void fs.remove(commentsDir ++ "project-" ++ id ++ ".jsonl")
+  removeProjectStorageKeyIfOrphaned(project.jsonKey.toStr(), id, false)
+  array workspaceKeys = projectWorkspaceKeys(project)
+  for i workspaceKeys.len (
+    removeProjectStorageKeyIfOrphaned(workspaceKeys[i].toStr(), id, true)
+  )
+  purgeGameDataForProject(id)
+  if cleanAssets (
+    deleteOrphanedAssets(project)
+  )
+  storageSettleProject(project)
+)
+
+def purgeProject(object project) (
+  purgeProjectStorage(project, true)
+  void fs.remove(trashDir ++ project.id.toStr() ++ ".json")
+  deleteProjectCommunityRecords(project.id.toStr())
+  removeProjectFromSpaces(project.id.toStr())
+)
+
+def purgeProjects(array projects) (
+  array assets = []
+  for i projects.len (
+    object project = projects[i].assert(object)
+    if project.contains("assets") and project.assets != null (
+      array projectAssets = project.assets.assert(array)
+      for j projectAssets.len (
+        string asset = projectAssets[j].toStr()
+        if !assets.contains(asset) (
+          assets.append(asset)
+        )
+      )
+    )
+    purgeProjectStorage(project, false)
+  )
+  deleteOrphanedAssets({id: "", assets: assets})
+)
+
+def purgeExpiredTrash() (
+  array files = fs.readDir(trashDir).unwrapOr([])
+  for i files.len (
+    string file = files[i].toStr()
+    if file.endsWith(".json") (
+      auto res = readFile(trashDir ++ file)
+      if res.ok (
+        object project = res.data.assert(object)
+        if project.contains("purgeAt") and project.purgeAt.toNum() <= timestamp (
+          purgeProject(project)
+        )
+      )
+    )
+  )
+)

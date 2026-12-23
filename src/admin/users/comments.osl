@@ -1,0 +1,63 @@
+export {
+  indexComment,
+  migrateCommentIndex,
+  unindexComment
+}
+
+def adminRecentComments(string key) array (
+  array out = []
+  array docs = commentIndexDocs.where("authorKey", "==", key).sort("created", "desc").limit(30).all()
+  for i docs.len (
+    object doc = docs[i].assertElse(object, {})
+    out.append({key: doc.key, id: doc.commentId, content: doc.content, created: doc.created, parent: doc.parent ?? ""})
+  )
+  return out
+)
+
+def indexComment(string key, object comment) (
+  string author = normalizeUsername((comment.author ?? "").toStr())
+  if author == "" (
+    return
+  )
+  putDocument(commentIndexDocs, key ++ ":" ++ comment.id.toStr(), {
+    key: key,
+    commentId: comment.id,
+    authorKey: author,
+    content: (comment.content ?? "").toStr().trim(1, 300),
+    parent: comment.parent ?? "",
+    created: comment.created ?? timestamp
+  })
+)
+
+def unindexComment(string key, string cid) (
+  void commentIndexDocs.deleteOne({_id: key ++ ":" ++ cid})
+)
+
+def migrateCommentIndex() boolean (
+  string migrationId = "migration:comment-index-v1"
+  if (diagnosticDocs.findById(migrationId) ?? {}).len > 0 (
+    return true
+  )
+  array files = fs.readDir(commentsDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    string key = if name.endsWith(".jsonl") then name.trim(1, name.len - 6) else if name.endsWith(".json") then name.trim(1, name.len - 5) else ""
+    if key != "" (
+      array comments = loadComments(key)
+      for j comments.len (
+        indexComment(key, comments[j].assertElse(object, {}))
+      )
+    )
+  )
+  array users = fs.readDir(usersDir).unwrapOr([])
+  for i users.len (
+    string file = users[i].toStr()
+    if file.endsWith(".json") (
+      object profile = loadProfile(file.replace(".json", ""))
+      if profile.contains("standing") and profile.standing != null and profile.standing.toStr() != "good" (
+        syncSearchProfile(profile)
+      )
+    )
+  )
+  return putDocument(diagnosticDocs, migrationId, {type: "migration", created: timestamp})
+)

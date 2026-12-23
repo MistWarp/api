@@ -1,0 +1,53 @@
+export {
+  handleGetReports,
+  handleResolveReport
+}
+
+def handleGetReports(*serve.Context c) (
+  c.json(200, {ok: true, reports: loadReports()})
+)
+
+def handleResolveReport(*serve.Context c) (
+  object body = requestJSON(c)
+  string id = body.id.toStr()
+  object res = resolveReportLocked(c, id)
+  if res.found != true (
+    return
+  )
+  if res.saved != true (
+    c.internalError("could not update report")
+    return
+  )
+  string projectTarget = res.projectTarget.toStr()
+  if projectTarget != "" (
+    maybeClearProjectEvidence(projectTarget)
+  )
+  closeRoturReport(res.resolved.assert(object), "resolved")
+  c.json(200, {ok: true})
+)
+
+def resolveReportLocked(*serve.Context c, string id) object (
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array reports = loadReports()
+  boolean found = false
+  string projectTarget = ""
+  object resolved = {}
+  for i reports.len (
+    object report = reports[i]
+    if report.id.toStr() == id (
+      report.resolved = true
+      found = true
+      resolved = report
+      if report.type.toStr() == "project" (
+        projectTarget = report.target.toStr()
+      )
+    )
+  )
+  if !found (
+    c.notFound("report not found")
+    return {found: false}
+  )
+  boolean saved = saveReports(reports)
+  return {found: true, saved: saved, projectTarget: projectTarget, resolved: resolved}
+)

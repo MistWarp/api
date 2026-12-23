@@ -1,0 +1,42 @@
+export {}
+
+def vanitySlugHeldElsewhere(object project, string slug, UpdateLookups lookups) boolean (
+  array matches = vanityClaimEntries(slug)
+  for i matches.len (
+    object holder = matches[i].assert(object)
+    string holderId = holder.id.toStr()
+    if holderId != project.id.toStr() and vanityHolderKeepsSlug(holderId, slug, lookupVanityEligibility(lookups, holder)) (
+      return true
+    )
+  )
+  return false
+)
+
+def vanityHolderKeepsSlug(string holderId, string slug, string eligibility) boolean (
+  string holderLock = projectSaveLock(holderId)
+  if !sync.tryLock(holderLock) (
+    return true
+  )
+  defer sync.unlock(holderLock)
+  return applyVanityLapseLocked(holderId, slug, eligibility) == slug
+)
+
+def applyVanitySlug(object project, object body, object creatorBenefits, UpdateLookups lookups) Refusal (
+  if !body.contains("vanitySlug") (
+    return noRefusal()
+  )
+  string slug = (body.vanitySlug ?? "").toStr().toLower().strip()
+  string currentSlug = if project.contains("vanitySlug") then project.vanitySlug.toStr() else ""
+  Refusal invalidSlug = vanitySlugRefusal(slug, currentSlug, creatorBenefits)
+  if isRefused(invalidSlug) (
+    return invalidSlug
+  )
+  if slug != "" and slug != currentSlug and vanitySlugHeldElsewhere(project, slug, lookups) (
+    return refuseWithBody(409, {ok: false, error: "that vanity URL is already taken"})
+  )
+  if slug != currentSlug (
+    project.delete("vanityLapsedAt")
+  )
+  project.vanitySlug = slug
+  return noRefusal()
+)

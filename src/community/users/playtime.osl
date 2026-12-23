@@ -1,0 +1,177 @@
+export {
+  authorPublicPlaytime,
+  handleGetUserPlaytimeLibrary
+}
+
+def authorPublicPlaytime(string projectId, string author) number (
+  if usernameIsMinor(author) (
+    return 0
+  )
+  return projectPlaytime(projectId, author)
+)
+
+def isViewerOwner(*serve.Context c, string name) boolean (
+  if !contextBool(c, "authenticated") (
+    return false
+  )
+  if contextBool(c, "isAdmin") (
+    return true
+  )
+  object profile = loadProfile(name)
+  string profileId = ""
+  if profile.contains("userId") and profile.userId != null (
+    profileId = profile.userId.toStr()
+  )
+  return identityMatches(profileId, name, contextString(c, "userId"), contextString(c, "username"))
+)
+
+def userPlaytimeRecords(string name) array (
+  string userId = userIdForUsername(name)
+  array records = []
+  object seen = {}
+  if userId != "" (
+    array idRecords = playtimeDocs.where("userId", "==", userId).all()
+    for i idRecords.len (
+      object record = idRecords[i].assert(object)
+      string recordId = record["_id"].toStr()
+      if !seen.contains(recordId) (
+        seen[recordId] = true
+        records.append(record)
+      )
+    )
+    array legacyIdRecords = playtimeDocs.where("_id", "contains", ":" ++ userId).all()
+    for i legacyIdRecords.len (
+      object record = legacyIdRecords[i].assert(object)
+      string recordId = record["_id"].toStr()
+      if recordId.endsWith(":" ++ userId) and !seen.contains(recordId) (
+        record.userId = userId
+        record.username = name
+        putDocument(playtimeDocs, recordId, record)
+        seen[recordId] = true
+        records.append(record)
+      )
+    )
+  )
+  array nameRecords = playtimeDocs.where("username", "==", name).all()
+  for i nameRecords.len (
+    object record = nameRecords[i].assert(object)
+    string recordId = record["_id"].toStr()
+    if !seen.contains(recordId) (
+      seen[recordId] = true
+      records.append(record)
+    )
+  )
+  string normalized = normalizeUsername(name)
+  if normalized != name (
+    array normalizedRecords = playtimeDocs.where("username", "==", normalized).all()
+    for i normalizedRecords.len (
+      object record = normalizedRecords[i].assert(object)
+      string recordId = record["_id"].toStr()
+      if !seen.contains(recordId) (
+        seen[recordId] = true
+        records.append(record)
+      )
+    )
+  )
+  array legacyNameRecords = playtimeDocs.where("_id", "contains", ":" ++ normalized).all()
+  for i legacyNameRecords.len (
+    object record = legacyNameRecords[i].assert(object)
+    string recordId = record["_id"].toStr()
+    if recordId.endsWith(":" ++ normalized) and !seen.contains(recordId) (
+      record.username = name
+      if userId != "" (
+        record.userId = userId
+      )
+      putDocument(playtimeDocs, recordId, record)
+      seen[recordId] = true
+      records.append(record)
+    )
+  )
+  array merged = []
+  for i records.len (
+    object record = records[i].assert(object)
+    string projectId = (record.projectId ?? "").toStr()
+    if projectId != "" (
+      number duration = (record.duration ?? 0).toNum()
+      number updated = (record.updated ?? 0).toNum()
+      boolean combined = false
+      for j merged.len (
+        object existing = merged[j].assert(object)
+        if existing.projectId.toStr() == projectId (
+          existing.duration = (existing.duration ?? 0).toNum() + duration
+          if updated > (existing.updated ?? 0).toNum() (
+            existing.updated = updated
+          )
+          merged[j] = existing
+          combined = true
+        )
+      )
+      if !combined (
+        record.duration = duration
+        record.updated = updated
+        merged.append(record)
+      )
+    )
+  )
+  merged.sortBy("duration", "descending")
+  return merged
+)
+
+def userPlaytimeLibrary(string name,*serve.Context c) array (
+  object profile = loadProfile(name)
+  array savedProjects = []
+  if profile.contains("library") and profile.library != null (
+    savedProjects = profile.library.assert(array)
+  )
+  array hiddenProjects = []
+  if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
+    hiddenProjects = profile.hiddenLibraryProjects.assert(array)
+  )
+  boolean ownsProfile = isViewerOwner(c, name)
+  array library = []
+  for i savedProjects.len (
+    string projectId = savedProjects[i].toStr()
+    object project = (projectSearchDocs.findById(projectId) ?? {})
+    boolean libraryPublic = !hiddenProjects.contains(projectId)
+    boolean include = libraryPublic and project.len > 0 and projectVisibility(project) == "public"
+    if !include and project.len > 0 (
+      include = ownsProfile
+    )
+    if include (
+      project.projectId = projectId
+      project.duration = projectPlaytime(projectId, name)
+      project.lastPlayed = projectLastPlayed(projectId, name)
+      project.libraryPublic = libraryPublic
+      library.append(project)
+    )
+  )
+  library = projectsVisibleTo(library, c)
+  library.sortBy("duration", "descending")
+  return library
+)
+
+def mostPlayedProjectActivity(string name,*serve.Context c, number limit) array (
+  return paginate(userPlaytimeLibrary(name, c), 0, limit)
+)
+
+def handleGetUserPlaytimeLibrary(*serve.Context c) (
+  string name = c.param("name")
+  object profile = loadProfile(name)
+  boolean visible = effectiveShowRecentActivity(profile)
+  boolean ownsProfile = isViewerOwner(c, name)
+  if !visible and !ownsProfile (
+    c.json(200, {ok: true, visible: false, projects: [], total: 0, nextOffset: 0})
+    return
+  )
+  array entries = userPlaytimeLibrary(profile.username.toStr(), c)
+  number total = entries.len
+  number offset = clampNumber(c.queryInt("offset", 0), 0, total)
+  number limit = clampNumber(c.queryInt("limit", 24), 1, 100)
+  c.json(200, {
+    ok: true,
+    visible: visible,
+    projects: paginate(entries, offset, limit),
+    total: total,
+    nextOffset: clampNumber(offset + limit, 0, total)
+  })
+)

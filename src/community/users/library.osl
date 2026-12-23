@@ -1,0 +1,212 @@
+export {
+  addPurchaseRecord,
+  addToLibrary,
+  handleGetMyLibrary,
+  handleGetMyPurchases,
+  handleSaveProject,
+  handleSetLibraryProjectVisibility,
+  handleUnsaveProject,
+  isInLibrary
+}
+
+def userLibrary(string userLower) array (
+  object profile = loadProfile(userLower)
+  if profile.contains("library") and profile.library != null (
+    return profile.library.assert(array)
+  )
+  return []
+)
+
+def isInLibrary(string userLower, string projectId) boolean (
+  if userLower == "" (
+    return false
+  )
+  return userLibrary(userLower).contains(projectId)
+)
+
+def addToLibrary(string userLower, string projectId) boolean (
+  object profile = loadProfile(userLower)
+  array lib = []
+  if profile.contains("library") and profile.library != null (
+    lib = profile.library.assert(array)
+  )
+  if lib.contains(projectId) (
+    return false
+  )
+  lib.append(projectId)
+  profile.library = lib
+  if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
+    profile.hiddenLibraryProjects = removeString(profile.hiddenLibraryProjects.assert(array), projectId)
+  )
+  saveProfile(profile)
+  return true
+)
+
+def bumpProjectSaves(string projectId, number delta) number (
+  auto res = loadProject(projectId)
+  if !res.ok (
+    return 0
+  )
+  object project = res.project.assert(object)
+  number current = 0
+  if project.contains("saves") and project.saves != null (
+    current = project.saves.toNum()
+  )
+  number next = current + delta
+  if next < 0 (
+    next = 0
+  )
+  project.saves = next
+  saveProject(project)
+  return next
+)
+
+def handleSaveProject(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !canViewProject(project, c) (
+    c.notFound("project not found")
+    return
+  )
+  boolean added = addToLibrary(normalizeUsername(contextString(c, "username")), project.id.toStr())
+  number saves = projectSaves(project)
+  if added (
+    saves = bumpProjectSaves(project.id.toStr(), 1)
+    addActivity(contextString(c, "username"), "favorite", {projectId: project.id, projectTitle: project.title, projectOwner: project.owner})
+  )
+  siteBroadcastStats(project.id.toStr(), contextString(c, "username"), {saved: true})
+  c.json(200, {ok: true, saved: true, saves: saves})
+)
+
+def handleUnsaveProject(*serve.Context c) (
+  string me = normalizeUsername(contextString(c, "username"))
+  object profile = loadProfile(me)
+  array lib = []
+  if profile.contains("library") and profile.library != null (
+    lib = profile.library.assert(array)
+  )
+  string pid = c.param("id")
+  boolean had = lib.contains(pid)
+  number saves = 0
+  auto res = loadProject(pid)
+  if res.ok (
+    saves = projectSaves(res.project.assert(object))
+  )
+  if had (
+    profile.library = removeString(lib, pid)
+    if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
+      profile.hiddenLibraryProjects = removeString(profile.hiddenLibraryProjects.assert(array), pid)
+    )
+    saveProfile(profile)
+    saves = bumpProjectSaves(pid,-1)
+  )
+  siteBroadcastStats(pid, contextString(c, "username"), {saved: false})
+  c.json(200, {ok: true, saved: false, saves: saves})
+)
+
+def addPurchaseRecord(string userLower, object entry) (
+  object profile = loadProfile(userLower)
+  array list = []
+  if profile.contains("purchases") and profile.purchases != null (
+    list = profile.purchases.assert(array)
+  )
+  array next = [entry]
+  for i list.len (
+    if next.len < 200 (
+      next.append(list[i])
+    )
+  )
+  profile.purchases = next
+  saveProfile(profile)
+)
+
+def handleGetMyPurchases(*serve.Context c) (
+  object profile = loadProfile(normalizeUsername(contextString(c, "username")))
+  array list = []
+  if profile.contains("purchases") and profile.purchases != null (
+    list = profile.purchases.assert(array)
+  )
+  c.json(200, {ok: true, purchases: list})
+)
+
+def handleGetMyLibrary(*serve.Context c) (
+  object profile = loadProfile(normalizeUsername(contextString(c, "username")))
+  string username = profile.username.toStr()
+  array ids = []
+  if profile.contains("library") and profile.library != null (
+    ids = profile.library.assert(array)
+  )
+  array entries = []
+  array validIds = []
+  array hiddenIds = []
+  if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
+    hiddenIds = profile.hiddenLibraryProjects.assert(array)
+  )
+  object seen = {}
+  for i ids.len (
+    string id = ids[i].toStr()
+    if !seen.contains(id) (
+      auto loaded = loadProject(id)
+      if loaded.ok and canViewProject(loaded.project.assert(object), c) (
+        seen[id] = true
+        validIds.append(id)
+        object entry = indexEntryFromProject(loaded.project.assert(object))
+        entry.thumbUrl = viewerThumbUrlFor(loaded.project.assert(object))
+        entry.libraryPublic = !hiddenIds.contains(id)
+        entry.duration = projectPlaytime(id, username)
+        entry.lastPlayed = projectLastPlayed(id, username)
+        entries.append(entry)
+      )
+    )
+  )
+  if validIds.len != ids.len (
+    profile.library = validIds
+    saveProfile(profile)
+  )
+  entries.reverse()
+  number total = entries.len
+  number offset = clampNumber(c.queryInt("offset", 0), 0, total)
+  number limit = clampNumber(c.queryInt("limit", 24), 1, 100)
+  c.json(200, {
+    ok: true,
+    projects: paginate(entries, offset, limit),
+    total: total,
+    nextOffset: clampNumber(offset + limit, 0, total)
+  })
+)
+
+def handleSetLibraryProjectVisibility(*serve.Context c) (
+  string username = normalizeUsername(contextString(c, "username"))
+  object profile = loadProfile(username)
+  string projectId = c.param("project")
+  array library = []
+  if profile.contains("library") and profile.library != null (
+    library = profile.library.assert(array)
+  )
+  if !library.contains(projectId) (
+    c.notFound("project is not in your library")
+    return
+  )
+  object body = requestJSON(c)
+  if !body.contains("public") (
+    c.badRequest("public must be true or false")
+    return
+  )
+  boolean libraryPublic = body.public == true
+  array hidden = []
+  if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
+    hidden = profile.hiddenLibraryProjects.assert(array)
+  )
+  if libraryPublic (
+    hidden = removeString(hidden, projectId)
+  ) else if !hidden.contains(projectId) (
+    hidden.append(projectId)
+  )
+  profile.hiddenLibraryProjects = hidden
+  saveProfile(profile)
+  c.json(200, {ok: true, projectId: projectId, public: libraryPublic})
+)

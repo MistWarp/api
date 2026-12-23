@@ -1,0 +1,164 @@
+export {
+  completeGameProductPurchase,
+  handleGameProductConfirm,
+  handleGameProductIntent,
+  handleGameProductRefundIntent
+}
+
+def handleGameProductIntent(*serve.Context c) (
+  if refuseOldPaymentClient(c) (
+    return
+  )
+  auto loaded = loadProject(c.param("id"))
+  if !loaded.ok or !projectIsViewable(loaded.project.assert(object)) (
+    c.notFound("project not found")
+    return
+  )
+  object project = loaded.project.assert(object)
+  object found = findGameProduct(project, c.param("product"))
+  if !found.ok (
+    c.notFound("game product not found")
+    return
+  )
+  object product = found.product.assert(object)
+  if product.price.toNum() <= 0 (
+    if !saveGameProductEntitlement(project.id.toStr(), contextString(c, "userId"), product.id.toStr(), "free-claim") (
+      c.internalError("failed to grant game product")
+      return
+    )
+    if !grantGameProductItem(project, product, contextString(c, "userId"), "free-claim") (
+      c.internalError("failed to grant the product's portable item")
+      return
+    )
+    c.json(200, {ok: true, already: true, product: gameProductResponse(project, product, c)})
+    return
+  )
+  if ownsGameProduct(project.id.toStr(), contextString(c, "userId"), product.id.toStr()) (
+    object entitlements = loadGameEntitlements(project.id.toStr(), contextString(c, "userId"))
+    object products = entitlements.products.assertElse(object, {})
+    object ownedProduct = products[product.id.toStr()].assertElse(object, {})
+    if !grantGameProductItem(project, product, contextString(c, "userId"), ownedProduct.paymentId.toStr()) (
+      c.internalError("failed to grant the product's portable item")
+      return
+    )
+    c.json(200, {ok: true, already: true, product: gameProductResponse(project, product, c)})
+    return
+  )
+  string refusal = roturPurchaseRefusal(contextString(c, "username"), product.price.toNum(), (product.name ?? product.id).toStr())
+  if refusal != "" (
+    c.json(403, {ok: false, error: refusal})
+    return
+  )
+
+  array splits = projectCommerceSplits(project)
+  if splits.len == 0 (
+    c.json(503, {ok: false, error: "MistWarp can't take payments right now. Try again in a few minutes."})
+    return
+  )
+  object entry = {type: "game_product", projectId: project.id.toStr(), productId: product.id.toStr(), buyer: normalizeUsername(contextString(c, "username")), userId: contextString(c, "userId"), price: product.price}
+  object started = startPurchase("mwgame_", entry, contextString(c, "username"), project.owner.toStr(), splits, product.price.toNum(), (product.name ?? product.id).toStr() ++ " in " ++ project.title.toStr(), (requestJSON(c).returnUrl ?? "").toStr())
+  if !started.ok (
+    c.json(503, started)
+    return
+  )
+  started.amount = product.price
+  started.title = product.name
+  c.json(200, started))
+
+def completeGameProductPurchase(string key) object (
+  sync.lock("purchase:" ++ key)
+  defer sync.unlock("purchase:" ++ key)
+  object entry = paidPurchase(key)
+  auto loaded = loadProject((entry.projectId ?? "").toStr())
+  if !entry.contains("paid") or !loaded.ok (
+    return {ok: false}
+  )
+  object project = loaded.project.assert(object)
+  object found = findGameProduct(project, entry.productId.toStr())
+  if !found.ok (
+    return {ok: false}
+  )
+  object product = found.product.assert(object)
+  string userId = entry.userId.toStr()
+  string buyer = entry.buyer.toStr()
+  string paymentId = entry.requestId.toStr()
+  if !ownsGameProduct(project.id.toStr(), userId, product.id.toStr()) (
+    if !saveGameProductEntitlement(project.id.toStr(), userId, product.id.toStr(), paymentId) or !grantGameProductItem(project, product, userId, paymentId) (
+      return {ok: false, error: "failed to grant game product"}
+    )
+    number paid = (entry.price ?? product.price).toNum()
+    addPurchaseRecord(buyer, {projectId: project.id.toStr(), productId: product.id, title: product.name, seller: project.owner, amount: paid, at: timestamp, type: "game_product"})
+    notifyContentOwner(project, buyer, "purchase", {projectId: project.id, projectTitle: project.title, productId: product.id, productName: product.name, amount: paid})
+  )
+  forgetPurchase(key)
+  return {ok: true, project: project, product: product}
+)
+
+def handleGameProductConfirm(*serve.Context c) (
+  string key = (requestJSON(c).key ?? "").toStr().strip()
+  object pending = loadPurchaseKeys().keys[key] ?? {}
+  boolean mine = key.startsWith("mwgame_") and (pending.userId ?? "").toStr() == contextString(c, "userId") and (pending.productId ?? "").toStr() == c.param("product")
+  object completed = {ok: false}
+  if mine (
+    completed = completeGameProductPurchase(key)
+  )
+  if !completed.ok and ownsGameProduct(c.param("id"), contextString(c, "userId"), c.param("product")) (
+    auto loaded = loadProject(c.param("id"))
+    object found = findGameProduct(loaded.project.assertElse(object, {}), c.param("product"))
+    if loaded.ok and found.ok (
+      c.json(200, {ok: true, already: true, product: gameProductResponse(loaded.project.assert(object), found.product.assert(object), c)})
+      return
+    )
+  )
+  if !mine (
+    c.badRequest("this purchase expired, start again")
+    return
+  )
+  if !completed.ok (
+    c.json(402, {ok: false, pending: true, error: (completed.error ?? "payment not received yet, try again in a moment").toStr()})
+    return
+  )
+  c.json(200, {ok: true, product: gameProductResponse(completed.project.assert(object), completed.product.assert(object), c)})
+)
+
+def gameProductAmountPaid(string buyer, string projectId, string productId) number (
+  object profile = loadProfile(normalizeUsername(buyer))
+  array purchases = (profile.purchases ?? []).assertElse(array, [])
+  for i purchases.len (
+    object record = purchases[i].assertElse(object, {})
+    if (record.type ?? "").toStr() == "game_product" and (record.projectId ?? "").toStr() == projectId and (record.productId ?? "").toStr() == productId (
+      return (record.amount ?? 0).toNum()
+    )
+  )
+  return 0
+)
+
+def handleGameProductRefundIntent(*serve.Context c) (
+  auto loaded = loadProject(c.param("id"))
+  if !loaded.ok or !canEditProject(loaded.project.assert(object), c) (
+    c.forbidden("only the project creator can refund products")
+    return
+  )
+  object project = loaded.project.assert(object)
+  object found = findGameProduct(project, c.param("product"))
+  object body = requestJSON(c)
+  string buyer = body.username.toStr()
+  string buyerId = userIdForUsername(buyer)
+  if !found.ok or buyerId == "" or !ownsGameProduct(project.id.toStr(), buyerId, c.param("product")) (
+    c.badRequest("they don't own this product")
+    return
+  )
+  object product = found.product.assert(object)
+  number paid = gameProductAmountPaid(buyer, project.id.toStr(), product.id.toStr())
+  if paid <= 0 (
+    c.badRequest("there's no payment from them to refund, revoke without a refund")
+    return
+  )
+  object entry = {type: "game_refund", projectId: project.id.toStr(), productId: product.id.toStr(), buyer: normalizeUsername(contextString(c, "username")), refundTo: buyerId, amount: paid}
+  object started = startPurchase("mwrefund_", entry, contextString(c, "username"), buyer, [], paid, "Refund for " ++ (product.name ?? product.id).toStr(), (body.returnUrl ?? "").toStr())
+  if !started.ok (
+    c.json(503, started)
+    return
+  )
+  c.json(200, started)
+)

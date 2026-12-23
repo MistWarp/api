@@ -1,0 +1,56 @@
+export {
+  handleVoteNewsPoll
+}
+
+def handleVoteNewsPoll(*serve.Context c) (
+  sync.lock(newsLock)
+  defer sync.unlock(newsLock)
+  handleVoteNewsPollLocked(c)
+)
+
+def handleVoteNewsPollLocked(*serve.Context c) (
+  string id = c.param("id")
+  string optionId = requestJSON(c).option.toStr()
+  string username = contextString(c, "username")
+  array items = loadNews()
+  boolean found = false
+  boolean validOption = false
+  for i items.len (
+    object item = items[i].assert(object)
+    if item.id.toStr() == id and item.contains("poll") and item.poll != null and item.poll.assert(object).len > 0 (
+      found = true
+      object poll = item.poll.assert(object)
+      array options = poll.options.assert(array)
+      boolean alreadyVoted = false
+      for p options.len (
+        object pollOption = options[p].assert(object)
+        if pollOption.id.toStr() == optionId (
+          validOption = true
+          alreadyVoted = stringArrayContainsUser(pollOption.voters.assert(array), username)
+        )
+      )
+      for p options.len (
+        object pollOption = options[p].assert(object)
+        array voters = removeString(pollOption.voters.assert(array), username)
+        if pollOption.id.toStr() == optionId and !alreadyVoted (
+          voters.append(username)
+        )
+        pollOption.voters = voters
+        options[p] = pollOption
+      )
+      poll.options = options
+      item.poll = poll
+      items[i] = item
+    )
+  )
+  if !found (
+    c.notFound("poll not found")
+    return
+  )
+  if !validOption (
+    c.badRequest("invalid poll option")
+    return
+  )
+  saveNews(items)
+  c.json(200, {ok: true})
+)

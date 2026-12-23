@@ -1,0 +1,29 @@
+export {
+  handleDeleteSpace
+}
+
+def handleDeleteSpace(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 (
+    c.notFound("space not found")
+    return
+  )
+  if !isSpaceOwner(space, c) (
+    c.forbidden("only the owner can delete this space")
+    return
+  )
+  deleteSpaceLocked(space["_id"].toStr())
+  void fs.remove(commentsDir ++ spaceCommentKey(space["_id"].toStr()) ++ ".json")
+  void fs.remove(commentsDir ++ spaceCommentKey(space["_id"].toStr()) ++ ".jsonl")
+  if fs.exists(spaceThumbnailPath(space["_id"].toStr())) (
+    removeThumbnail("space-" ++ space["_id"].toStr())
+  )
+  c.json(200, {ok: true})
+)
+
+def deleteSpaceLocked(string spaceId) (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  void spaceDocs.deleteOne({_id: spaceId})
+  deleteSpaceMemberships(spaceId)
+)

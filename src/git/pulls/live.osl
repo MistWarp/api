@@ -1,0 +1,61 @@
+export {
+  livePullHead
+}
+
+def livePullHead(object pull, object source) string (
+  string sourceBranch = pullSourceBranch(pull, projectBranchNames(source))
+  string currentBranch = if source.contains("gitBranch") and source.gitBranch != null and source.gitBranch.toStr() != "" then source.gitBranch.toStr() else "main"
+  string branchHead = if sourceBranch == "" then "" else projectBranchHead(source, sourceBranch)
+  return livePullHeadFrom(pull, sourceBranch, branchHead, currentBranch, projectGitHead(source))
+)
+
+def pullTargetBranch(object pull) string (
+  return (pull.targetBranch ?? "").toStr()
+)
+
+def pullTargetHead(object pull, object target) string (
+  string branch = pullTargetBranch(pull)
+  string branchHead = if branch == "" then "" else projectBranchHead(target, branch)
+  if branchHead != "" (
+    return branchHead
+  )
+  if pullTargetBranchRefusalCode(branch, projectCurrentBranch(target), projectBranchNames(target)) == "target_branch_missing" (
+    return ""
+  )
+  return projectGitHead(target)
+)
+
+def livePullBase(object pull, string targetWorkspacePath, string targetHead, string sourceWorkspacePath, string sourceHead) string (
+  string stored = (pull.baseCommit ?? "").toStr()
+  if (pull.state ?? "").toStr() != "open" or targetHead == "" or sourceHead == "" (
+    return stored
+  )
+  auto parsed = json.parse(gitinspection.RemixMergeBase(targetWorkspacePath, targetHead, sourceWorkspacePath, sourceHead), {type: "object"})
+  if parsed.isErr() (
+    return stored
+  )
+  object found = parsed.unwrap().assert(object)
+  if found.ok != true (
+    return stored
+  )
+  return (found.base ?? stored).toStr()
+)
+
+def livePullResponse(object pull, string baseCommit, string headCommit) object (
+  object response = pullResponse(pull)
+  response.baseCommit = baseCommit
+  response.headCommit = headCommit
+  return response
+)
+
+def isLivePullBase(object pull, object target, object source, string sha) boolean (
+  if (pull.state ?? "").toStr() != "open" (
+    return false
+  )
+  string targetWorkspacePath = cachedProjectWorkspacePath(target)
+  string sourceWorkspacePath = cachedProjectWorkspacePath(source)
+  if targetWorkspacePath == "" or sourceWorkspacePath == "" (
+    return false
+  )
+  return livePullBase(pull, targetWorkspacePath, pullTargetHead(pull, target), sourceWorkspacePath, livePullHead(pull, source)) == sha
+)

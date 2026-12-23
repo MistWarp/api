@@ -1,0 +1,200 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:requests"
+import "std:serve"
+import "std:sync"
+import "std:thread"
+import "../../http/request-body.osl"
+import "./news.osl"
+import "./polls.osl"
+import "./reactions.osl"
+import "./responses.osl"
+import "./storage.osl"
+
+string dir = "/tmp/mistwarp-news-test-" ++ timestamp.toStr()
+void fs.mkdir(dir, {recursive: true})
+string newsFile = dir ++ "/news.json"
+string usersDir = dir ++ "/users"
+*db.DB newsTestDb = db.open(dir ++ "/diagnostics.db")
+*db.Collection diagnosticDocs = newsTestDb.collection("diagnostics")
+boolean lockHeldOnWrite = true
+
+def lockIsFree(string lockName) boolean (
+  boolean free = thread.new(def() -> (
+    boolean taken = sync.tryLock(lockName)
+    if taken (
+      sync.unlock(lockName)
+    )
+    return taken
+  )).wait()
+  return free
+)
+
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  object data = json.parse(fs.readFile(path)) catch (err) (
+    return {ok: false}
+  )
+  return {ok: true, data: data}
+)
+
+def writeFile(string path, object data) boolean (
+  if lockIsFree("news") (
+    lockHeldOnWrite = false
+  )
+  wait 0.005
+  string tmpPath = path ++ ".tmp." ++ randomString(8)
+  if !fs.writeFile(tmpPath, json.stringify(data)) (
+    return false
+  )
+  return fs.rename(tmpPath, path)
+)
+
+def randomString(number length) string (
+  string out = ""
+  for i length (
+    out ++= "abcdefghijklmnopqrstuvwxyz"[random(1, 26)]
+  )
+  return out
+)
+
+def normalizeUsername(string name) string (
+  return name.toLower().strip()
+)
+
+def removeUser(array users, string key) array (
+  array kept = []
+  for i users.len (
+    if normalizeUsername(users[i].toStr()) != key (
+      kept.append(users[i])
+    )
+  )
+  return kept
+)
+
+def replaceUserInArray(array users, string oldKey, string newKey) array (
+  array out = []
+  for i users.len (
+    if normalizeUsername(users[i].toStr()) == oldKey (
+      out.append(newKey)
+    ) else (
+      out.append(users[i])
+    )
+  )
+  return out
+)
+
+def removeString(array items, string value) array (
+  array kept = []
+  for i items.len (
+    if items[i].toStr() != value (
+      kept.append(items[i])
+    )
+  )
+  return kept
+)
+
+def stringArrayContainsUser(array items, string username) boolean (
+  return items.contains(username)
+)
+
+def putDocument(*db.Collection docs, string id, object doc) boolean (
+  void docs.replaceOne({_id: id}, doc)
+  return true
+)
+
+def notifyLikeMilestones(string author, string kind, string id, number before, number after, string link, object extra) (
+  void author
+)
+
+def startNewsAnnouncement(string author, string newsId, string title) (
+  void author
+)
+
+def addNotification(string target, string author, string kind, object data) (
+  void target
+)
+
+def fakeAuth(*serve.Context c) (
+  string who = (c.header("X-Test-User") ?? "")
+  c.set("username", who)
+  c.set("isAdmin", who == "mist")
+  c.next()
+)
+
+void writeFile(newsFile, {items: [{id: "nw1", title: "Hello", body: "Hi", author: "mist", created: 1, views: 0, viewHistory: {}, reactions: {}, poll: {options: [{id: "po1", text: "Yes", voters: []}, {id: "po2", text: "No", voters: []}]}}]})
+lockHeldOnWrite = true
+
+*serve.Router app = serve.new()
+app.use(fakeAuth)
+app.POST("/v1/news", handleCreateNews)
+app.POST("/v1/news/:id/view", handleViewNews)
+app.POST("/v1/news/:id/react", handleReactNews)
+app.POST("/v1/news/:id/vote", handleVoteNewsPoll)
+
+def runApp() (
+  app.run(":18361")
+)
+thread.new(runApp)
+string base = "http://127.0.0.1:18361"
+for i 50 (
+  if requests.get(base ++ "/v1/news").isOk() (
+    break
+  )
+  wait 0.1
+)
+
+def post(string path, string who, object body) number (
+  object res = requests.post(base ++ path, {headers: {"X-Test-User": who, "Content-Type": "application/json"}, body: json.stringify(body)}).unwrapOr({status: 0})
+  return res.status.toNum()
+)
+
+array calls = []
+for i 12 (
+  calls.append(thread.new(def() -> (
+    return post("/v1/news/nw1/view", "", {})
+  )))
+  string user = "user" ++ i.toStr()
+  calls.append(thread.new(def() -> (
+    return post("/v1/news/nw1/react", user, {type: "heart"})
+  )))
+  calls.append(thread.new(def() -> (
+    return post("/v1/news/nw1/vote", user, {option: "po1"})
+  )))
+)
+calls.append(thread.new(def() -> (
+  return post("/v1/news", "mist", {title: "Second", body: "More news"})
+)))
+array statuses = thread.waitAll(calls)
+boolean allOk = true
+for i statuses.len (
+  if statuses[i].toNum() >= 300 (
+    allOk = false
+  )
+)
+testing.assert(allOk, "every concurrent news request succeeds")
+
+array saved = loadNews()
+testing.assert(saved.len == 2, "a post created during views, reactions and votes is kept")
+object first = {}
+for i saved.len (
+  if saved[i].assert(object).id.toStr() == "nw1" (
+    first = saved[i].assert(object)
+  )
+)
+testing.assert(first.views.toNum() == 12, "every concurrent view is counted")
+testing.assert(first.reactions.heart.assertElse(array, []).len == 12, "every concurrent reaction is kept")
+testing.assert(first.poll.options[1].voters.assertElse(array, []).len == 12, "every concurrent poll vote is kept")
+testing.assert(lockHeldOnWrite, "news.json is only written while the news lock is held")
+
+lockHeldOnWrite = true
+testing.assert(renameUserInNews("user1", "renamed"), "renaming a user in the news saves")
+testing.assert(purgeUserFromNews("user2"), "purging a user from the news saves")
+testing.assert(lockHeldOnWrite, "renames and purges hold the news lock while they write")
+testing.assert(lockIsFree("news"), "the news lock is released afterwards")
+
+void fs.remove(dir)

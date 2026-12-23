@@ -1,0 +1,42 @@
+export {
+  handleLeaderboard
+}
+
+def handleLeaderboard(*serve.Context c) (
+  array entries = projectsVisibleToEveryone(sharedIndexEntries())
+  object totals = {}
+  for i entries.len (
+    object entry = entries[i]
+    string owner = normalizeUsername(entry.owner.toStr())
+    if owner != "" (
+      if !totals.contains(owner) (
+        totals[owner] = {username: entry.owner, loves: 0, views: 0, projects: 0}
+      )
+      object row = totals[owner]
+      row.loves = row.loves.toNum() + entry.loveCount.toNum()
+      row.views = row.views.toNum() + entry.views.toNum()
+      row.projects = row.projects.toNum() + 1
+    )
+  )
+  array rows = []
+  array keys = totals.getKeys()
+  for i keys.len (
+    rows.append(totals[keys[i].toStr()])
+  )
+  string by = if (c.query("by") ?? "") == "" then "loves" else (c.query("by") ?? "")
+  if by != "views" (
+    by = "loves"
+  )
+  rows.sortBy(by, "descending")
+  number limit = clampNumber(c.queryInt("limit", 15), 1, 50)
+  array visible = []
+  for i rows.len (
+    if visible.len < limit (
+      object row = rows[i].assert(object)
+      if !usernameIsMinor(row.username.toStr()) (
+        visible.append(row)
+      )
+    )
+  )
+  c.json(200, {ok: true, by: by, users: visible})
+)
