@@ -1,0 +1,101 @@
+export {
+  backfillBuildKind,
+  backfillBuildKinds
+}
+
+def backfillBuildKinds() (
+  string migrationId = "migration:project-build-kind-v1"
+  if (diagnosticDocs.findById(migrationId) ?? {}).len > 0 (
+    return
+  )
+  number detected = 0
+  for pass 5 (
+    object tally = backfillBuildKindPass()
+    detected += tally.detected.toNum()
+    if tally.unread.toNum() > 0 or tally.listed != true (
+      log "Build kind backfill could not read " ++ tally.unread.toStr() ++ " projects; it will retry on the next start"
+      return
+    )
+    if tally.saved.toNum() == 0 (
+      putDocument(diagnosticDocs, migrationId, {_id: migrationId, completedAt: timestamp})
+      log "Build kind backfill complete: " ++ detected.toStr() ++ " projects made with code tools or JavaScript"
+      return
+    )
+  )
+  log "Build kind backfill is not settled yet; it will retry on the next start"
+)
+
+def backfillBuildKindPass() object (
+  object tally = {listed: true, unread: 0, saved: 0, detected: 0}
+  auto listing = fs.readDir(projectsDir)
+  if !listing.isOk() (
+    tally.listed = false
+    return tally
+  )
+  array files = listing.unwrapOr([])
+  for i files.len (
+    string file = files[i].toStr()
+    if file.endsWith(".json") (
+      string outcome = backfillBuildKind(file.replace(".json", ""))
+      if outcome == "unread" (
+        tally.unread = tally.unread.toNum() + 1
+      )
+      if outcome == "detected" or outcome == "blocks" or outcome == "changed" (
+        tally.saved = tally.saved.toNum() + 1
+      )
+      if outcome == "detected" (
+        tally.detected = tally.detected.toNum() + 1
+      )
+    )
+  )
+  return tally
+)
+
+def backfillBuildKind(string id) string (
+  auto loaded = loadProject(id)
+  if !loaded.ok (
+    return if (loaded.retryable ?? false) == true then "unread" else "skipped"
+  )
+  object project = loaded.project.assert(object)
+  string jsonKey = (project.jsonKey ?? "").toStr()
+  if project.contains("builtWith") or jsonKey == "" or ((project.lastUploadAt ?? 0).toNum() == 0 and project.pendingJson != true) (
+    return "skipped"
+  )
+  string gzipPath = tmpDir ++ id ++ "." ++ randomString(8) ++ ".build.json.gz"
+  if !copyStoredProjectJsonToPath(project, gzipPath) (
+    void fs.remove(gzipPath)
+    return "unread"
+  )
+  string kind = detectBuildKind(gzipPath)
+  void fs.remove(gzipPath)
+  object outcome = {saved: "unread"}
+  runLocked(projectSaveLock(id), def() -> (
+    outcome.saved = saveBuildKind(id, jsonKey, kind)
+  ))
+  if outcome.saved != "saved" (
+    return outcome.saved.toStr()
+  )
+  return if kind == "" then "blocks" else "detected"
+)
+
+def saveBuildKind(string id, string jsonKey, string kind) string (
+  auto loaded = loadProject(id)
+  if !loaded.ok (
+    return "changed"
+  )
+  object project = loaded.project.assert(object)
+  if project.contains("builtWith") (
+    return "skipped"
+  )
+  if (project.jsonKey ?? "").toStr() != jsonKey (
+    return "changed"
+  )
+  project.builtWith = kind
+  if !saveProject(project) (
+    return "unread"
+  )
+  if kind != "" (
+    upsertIndexEntry(project)
+  )
+  return "saved"
+)

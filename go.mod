@@ -29,6 +29,7 @@ require (
 	golang.org/x/text v0.43.0 // indirect
 	mistwarp.local/gitinspection v0.0.0-00010101000000-000000000000 // indirect
 	mistwarp.local/r2inventory v0.0.0-00010101000000-000000000000 // indirect
+	mistwarp.local/buildkind v0.0.0-00010101000000-000000000000 // indirect
 	mistwarp.local/runtimeinfo v0.0.0-00010101000000-000000000000 // indirect
 	mistwarp.local/sharecard v0.0.0-00010101000000-000000000000 // indirect
 	mistwarp.local/storagefs v0.0.0-00010101000000-000000000000 // indirect
@@ -42,6 +43,8 @@ require (
 replace mistwarp.local/gitinspection => ./native/gitinspection
 
 replace mistwarp.local/r2inventory => ./native/r2inventory
+
+replace mistwarp.local/buildkind => ./native/buildkind
 
 replace mistwarp.local/runtimeinfo => ./native/runtimeinfo
 

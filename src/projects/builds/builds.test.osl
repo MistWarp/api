@@ -1,0 +1,26 @@
+import "std:testing"
+import "std:fs"
+import "std:zip"
+import "go:mistwarp.local/buildkind"
+import "./builds.osl"
+
+number maxProjectJsonBytes = 1048576
+
+def kindOf(string projectJson) string (
+  string plain = "/tmp/build-kind-test.json"
+  void fs.writeFile(plain, projectJson)
+  void zip.gzip(plain, plain ++ ".gz", {maxInputBytes: 1048576, maxBytes: 1048576})
+  string kind = detectBuildKind(plain ++ ".gz")
+  void fs.remove(plain)
+  void fs.remove(plain ++ ".gz")
+  return kind
+)
+
+testing.assert(kindOf("{\"targets\":[],\"meta\":{\"agent\":\"goboscript (3.2.0)\"}}") == "code", "compiled projects are recognised")
+testing.assert(kindOf("{\"targets\":[],\"meta\":{}}") == "", "block projects aren't labelled")
+testing.assert(kindOf("not a project") == "" and detectBuildKind("/tmp/build-kind-missing.gz") == "", "unreadable projects aren't labelled")
+
+array entries = [{id: "a"}, {id: "b", builtWith: "code"}, {id: "c", builtWith: "javascript"}, {id: "d", builtWith: ""}]
+testing.assert(entriesBuiltWith(entries, "").len == 4 and entriesBuiltWith(entries, "nonsense").len == 4, "no filter keeps everything")
+testing.assert(entriesBuiltWith(entries, "blocks").len == 2, "older entries count as blocks")
+testing.assert(entriesBuiltWith(entries, "code").len == 1 and entriesBuiltWith(entries, "javascript").len == 1, "each kind can be picked")

@@ -63,6 +63,7 @@ CHECK_STEPS.add("small thumbnail checks")
 CHECK_STEPS.add("featured checks")
 CHECK_STEPS.add("tagged create checks")
 CHECK_STEPS.add("AI disclosure checks")
+CHECK_STEPS.add("build kind checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -151,6 +152,36 @@ def ai_disclosure_checks(server):
     results["labelling from the project page settles the review"] = waiting == 1 and queued() == [] and "aiLabelRequest" not in project()
     server.call("DELETE", path, "sam")
     path = "/v1/projects/" + project_id
+    server.call("DELETE", path, "sam")
+    return project_id, results
+
+
+def build_kind_checks(server):
+    def sb3(**changes):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("project.json", json.dumps({**PROJECT_JSON, **changes}))
+        return buffer.getvalue()
+
+    def shared(built):
+        entries = server.call("GET", "/v1/explore?limit=50&built=" + built)[1].get("projects", [])
+        return {entry["id"]: entry.get("builtWith") for entry in entries}
+
+    compiled = sb3(meta={"semver": "3.0.0", "vm": "0.2.0", "agent": "goboscript (3.2.0)"})
+    project_id = server.call("POST", "/v1/projects", "sam", {"title": "Compiled"})[1].get("id", "")
+    path = "/v1/projects/" + project_id
+    server.upload(project_id, "sam", compiled)
+    server.call("POST", path + "/visibility", "sam", {"visibility": "public"})
+    results = {
+        "an upload is recognised": server.call("GET", path)[1]["project"]["builtWith"] == "code",
+        "the creator can't set it": server.call("PUT", path, "sam", {"builtWith": ""})[1]["project"]["builtWith"] == "code",
+        "explore can pick it": shared("code") == {project_id: "code"} and project_id not in shared("blocks") and project_id not in shared("javascript"),
+    }
+    remix_id = server.call("POST", path + "/remix", "alice", {})[1].get("id", "")
+    results["a remix keeps it"] = server.call("GET", "/v1/projects/" + remix_id, "alice")[1]["project"]["builtWith"] == "code"
+    server.upload(project_id, "sam", default_sb3())
+    results["the next upload decides again"] = server.call("GET", path)[1]["project"]["builtWith"] == ""
+    server.call("DELETE", "/v1/projects/" + remix_id, "alice")
     server.call("DELETE", path, "sam")
     return project_id, results
 
@@ -816,6 +847,9 @@ def upload_flow(server, step, ids, steps):
     ai_project, ai_results = ai_disclosure_checks(server)
     ids[ai_project] = "<ai>"
     steps.append({"step": "AI disclosure checks", "status": 0, "body": ai_results})
+    build_project, build_results = build_kind_checks(server)
+    ids[build_project] = "<build>"
+    steps.append({"step": "build kind checks", "status": 0, "body": build_results})
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})
