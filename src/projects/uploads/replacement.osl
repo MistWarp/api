@@ -1,0 +1,56 @@
+export {
+  handleApproveHistoryReplacement
+}
+
+number historyReplacementTtlMs = 7200000
+*cache.Cache historyReplacementCache = cache.new({capacity: 10000, ttl: historyReplacementTtlMs})
+
+def approveHistoryReplacement(string projectId, string userId, string revision) string (
+  string approval = randomString(32)
+  historyReplacementCache.set(approval, {projectId: projectId, userId: userId, revision: revision, expires: timestamp + historyReplacementTtlMs})
+  return approval
+)
+
+def historyReplacementApproved(string approval, string projectId, string userId, string revision) boolean (
+  if approval == "" or userId == "" or !historyReplacementCache.has(approval) (
+    return false
+  )
+  object approved = historyReplacementCache.get(approval).assertElse(object, {})
+  if approved.len == 0 or approved.expires.toNum() <= timestamp (
+    return false
+  )
+  return approved.projectId.toStr() == projectId and approved.userId.toStr() == userId and approved.revision.toStr() == revision
+)
+
+def forgetHistoryReplacement(string approval) (
+  if approval != "" (
+    historyReplacementCache.delete(approval)
+  )
+)
+
+def editorReplaceRefusal(UploadRequest request, object project, boolean editorSession, string userId) Refusal (
+  if !request.replaceHistory or !editorSession or editorCanDeleteProject(project) (
+    return noRefusal()
+  )
+  if historyReplacementApproved(request.replaceApproval, project.id.toStr(), userId, projectSaveRevision(project)) (
+    return noRefusal()
+  )
+  return editorScopeRefusal("Approve replacing this project's saved history, then save again. If you weren't asked, save a copy to your computer and reload the editor.")
+)
+
+def handleApproveHistoryReplacement(*serve.Context c) (
+  object? loaded = loadRequestedProject(c)
+  if loaded == null return
+  object project = loaded
+  if !canEditProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
+  string expectedRevision = (requestJSON(c).expectedRevision ?? "").toStr()
+  string revision = projectSaveRevision(project)
+  if expectedRevision != revision (
+    c.json(409, {ok: false, code: "head_changed", error: "The saved project changed. Open the latest copy before replacing its history."})
+    return
+  )
+  c.json(200, {ok: true, approval: approveHistoryReplacement(project.id.toStr(), contextString(c, "userId"), revision), expiresAt: timestamp + historyReplacementTtlMs})
+)

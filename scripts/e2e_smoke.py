@@ -58,6 +58,7 @@ CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
+CHECK_STEPS.add("history replacement approval checks")
 CHECK_STEPS.add("small thumbnail checks")
 CHECK_STEPS.add("featured checks")
 CHECK_STEPS.add("tagged create checks")
@@ -936,8 +937,35 @@ def upload_flow(server, step, ids, steps):
     root = fresh.commit(root_tree, [], "Replaced history")
     fresh.objects = {}
     fresh.refs = {fresh.branch: root}
-    upload("upload replace history", {"replaceHistory": "true", "expectedHead": head, "git": json.dumps(fresh.metadata(root, False))},
-           {"project": plain, "workspace": fresh.archive(root, False)})
+    replacement = {"replaceHistory": "true", "expectedHead": head, "git": json.dumps(fresh.metadata(root, False))}
+    replacement_files = {"project": plain, "workspace": fresh.archive(root, False)}
+    project_path = "/v1/projects/" + real_id(ids, "<history>")
+    revision = server.call("GET", project_path, "sam")[1].get("project", {}).get("saveRevision", "")
+
+    def approve(who, expected):
+        return server.call("POST", project_path + "/history/replacement", who, {"expectedRevision": expected})[:2]
+
+    def replace_from_editor(approval):
+        return server.form(project_path + "/upload", "sam_editor", {**replacement, "replaceApproval": approval}, replacement_files)[:2]
+
+    unapproved = replace_from_editor("made-up")
+    approved = approve("sam", revision)
+    approval = str(approved[1].get("approval", ""))
+    self_approved, by_stranger, outdated = approve("sam_editor", revision), approve("alice", revision), approve("sam", "stale")
+    replaced = replace_from_editor(approval)
+    replacement["expectedHead"] = root
+    reused = replace_from_editor(approval)
+    steps.append({"step": "history replacement approval checks", "status": 0, "body": {
+        "an unknown approval is refused": unapproved[0] == 403 and unapproved[1].get("code") == "editor_scope",
+        "the account can approve a replacement": approved[0] == 200 and approval != "",
+        "the editor cannot approve its own replacement": self_approved[0] == 403,
+        "a stranger cannot approve a replacement": by_stranger[0] in (403, 404),
+        "an approval needs the current save": outdated[0] == 409,
+        "the editor can replace history with an approval": replaced[0] == 200,
+        "an approval works once": reused[0] == 403 and reused[1].get("code") == "editor_scope",
+    }})
+    replacement["expectedHead"] = head_and_edited()[0]
+    upload("upload replace history", replacement, replacement_files)
     step("history after replace", "GET", path + "/branches", "sam")
     step("history quota", "GET", "/v1/me/quota", "sam")
     step("get history project", "GET", path, "sam")
