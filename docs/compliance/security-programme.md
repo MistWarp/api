@@ -49,7 +49,7 @@ Student sessions do not send analytics and do not connect to cloud variable serv
 
 | Gap | Action | Target |
 | --- | --- | --- |
-| The SQLite database and `data/*.json` are not backed up to a second location. Losing the server would lose accounts, classes and submissions (project files survive in R2). | Nightly encrypted copy of `data/` to a separate R2 bucket or another provider, kept 30 days, with a restore tested every 6 months. Update the retention schedule with the 30 day backup window. | Before selling School plans |
+| The SQLite database and `data/*.json` are not backed up to a second location. Losing the server would lose accounts, classes and submissions (project files survive in R2). | Nightly encrypted copy of `data/` (take the database with `sqlite3 data/community.db ".backup <file>"`, because a plain copy misses changes still in `community.db-wal`) to a separate R2 bucket or another provider, kept 30 days, with a restore tested every 6 months. Update the retention schedule with the 30 day backup window. | Before selling School plans |
 | No written record of server hardening (disk encryption, OS updates, SSH keys). | Record the current settings here and review them yearly. | Next review |
 | The R2 bucket must only expose `assets/` publicly. | Check the bucket's public access settings and record the result here. | Next review |
 

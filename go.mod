@@ -32,6 +32,7 @@ require (
 	mistwarp.local/runtimeinfo v0.0.0-00010101000000-000000000000 // indirect
 	mistwarp.local/sharecard v0.0.0-00010101000000-000000000000 // indirect
 	mistwarp.local/storagefs v0.0.0-00010101000000-000000000000 // indirect
+	mistwarp.local/thumbnails v0.0.0-00010101000000-000000000000 // indirect
 	modernc.org/libc v1.79.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
@@ -47,3 +48,5 @@ replace mistwarp.local/runtimeinfo => ./native/runtimeinfo
 replace mistwarp.local/sharecard => ./native/sharecard
 
 replace mistwarp.local/storagefs => ./native/storagefs
+
+replace mistwarp.local/thumbnails => ./native/thumbnails

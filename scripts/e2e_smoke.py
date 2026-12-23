@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,9 @@ CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
+CHECK_STEPS.add("small thumbnail checks")
+CHECK_STEPS.add("featured checks")
+CHECK_STEPS.add("tagged create checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -65,10 +69,34 @@ HEX = re.compile(r"^[0-9a-f]{32,64}$")
 ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T")
 
 
+def featured_checks(server):
+    first_status, first, _ = server.call("GET", "/v1/projects/featured")
+    again_status, again, _ = server.call("GET", "/v1/projects/featured")
+    picks = [entry["id"] for entry in first.get("projects", [])]
+    listed = {entry["id"] for entry in server.call("GET", "/v1/explore?limit=50")[1].get("projects", [])}
+    return {
+        "featured answers": first_status in (200, 404) and again_status == first_status,
+        "featured keeps the day's picks": picks == [entry["id"] for entry in again.get("projects", [])],
+        "featured only lists shared projects": set(picks) <= listed,
+        "featured leads with its first pick": first_status == 404 or first["project"]["id"] == picks[0],
+        "someone is featured": bool(picks) or not listed,
+    }
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def opaque_png(width, height):
+    rows = b"".join(b"\x00" + bytes((x * y * channel) % 251 for x in range(width) for channel in (3, 5, 7)) for y in range(height))
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
 def default_sb3():
@@ -673,6 +701,32 @@ def upload_flow(server, step, ids, steps):
     with server.faulty("projects"):
         upload("upload metadata save failure", files={"project": sb3_archive(unsaved), "thumbnail": b"\x89PNG unsaved thumbnail"})
     steps.append({"step": "thumbnail after failed uploads", "status": 0, "body": server.thumbnail(real_id(ids, "<history>"))})
+    history_path = "/v1/projects/" + real_id(ids, "<history>")
+    server.form(history_path + "/thumbnail", "sam", {}, {"thumbnail": opaque_png(960, 720)})
+    thumb_url = server.call("GET", history_path, "sam")[1].get("project", {}).get("thumbUrl", "").replace(server.base, "")
+    plain_path = thumb_url.split("?", 1)[0]
+    full_status, full, full_headers = server.call("GET", thumb_url)
+    small_status, small, small_headers = server.call("GET", thumb_url + "&w=240")
+    odd_status, odd, _ = server.call("GET", thumb_url + "&w=abc")
+    steps.append({"step": "small thumbnail checks", "status": 0, "body": {
+        "the full thumbnail is a png": full_status == 200 and full_headers.get("Content-Type") == "image/png",
+        "a small one is a smaller jpeg": small_status == 200 and small_headers.get("Content-Type") == "image/jpeg" and small.get("rawBytes", 0) < full.get("rawBytes", 0),
+        "an unreadable width gives the full thumbnail": odd_status == 200 and odd == full,
+        "a private small thumbnail needs its key": server.call("GET", plain_path + "?w=240")[0] == 404,
+    }})
+
+    steps.append({"step": "featured checks", "status": 0, "body": featured_checks(server)})
+
+    created_status, tagged, _ = server.call("POST", "/v1/projects", "sam", {"title": "Tagged", "tags": ["Games", "bad tag!", 3]})
+    tagged_path = f"/v1/projects/{tagged.get('id')}"
+    tagged_tags = server.call("GET", tagged_path, "sam")[1].get("project", {}).get("tags")
+    odd_status, odd_created, _ = server.call("POST", "/v1/projects", "sam", {"title": "Odd tags", "tags": "games"})
+    steps.append({"step": "tagged create checks", "status": 0, "body": {
+        "a project can be created with tags": created_status == 201 and tagged_tags == ["games", "3"],
+        "tags that are not a list are ignored": odd_status == 201,
+    }})
+    for made in (tagged, odd_created):
+        server.call("DELETE", f"/v1/projects/{made.get('id')}", "sam")
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})
@@ -1536,6 +1590,7 @@ def run(binary, sb3, keep):
     try:
         step("agreement", "GET", "/v1/agreement")
         step("explore", "GET", "/v1/explore")
+        step("explore trending", "GET", "/v1/explore?sort=trending")
         step("classroom available", "GET", "/v1/classroom/available")
         step("me", "GET", "/v1/me", "sam")
         step("accept agreement", "POST", "/v1/agreement/accept", "sam", {})

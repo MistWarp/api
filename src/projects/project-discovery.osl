@@ -8,6 +8,9 @@ auto sharedProjectsCache = cache.new({capacity: 2, ttl: 60000})
 // osl-disable-next-line OSL-UNTYPED-GLOBAL
 auto playSignalsCache = cache.new({capacity: 2, ttl: 300000})
 
+// osl-disable-next-line OSL-UNTYPED-GLOBAL
+auto engagementCache = cache.new({capacity: 2, ttl: 300000})
+
 def sharedIndexEntries() array (
   if sharedProjectsCache.has("projects") (
     return sharedProjectsCache.get("projects").assert(array)
@@ -67,6 +70,78 @@ def currentPlaySignals() PlaySignals (
   PlaySignals signals = buildPlaySignals()
   playSignalsCache.set("signals", signals)
   return signals
+)
+
+def rowsByVisiblePeople(array rows) object[] (
+  string[boolean] allowed = {}
+  object[] kept = []
+  for i rows.len (
+    object row = rows[i].assert(object)
+    string author = (row.authorKey ?? row.author ?? "").toStr()
+    if !allowed.contains(author) (
+      allowed[author] = playerUnbanned(author, "")
+    )
+    if allowed[author] ?? false (
+      kept.append(row)
+    )
+  )
+  return kept
+)
+
+def buildEngagement() Engagement (
+  object[] entries = projectsVisibleToEveryone(sharedIndexEntries())
+  Engagement engagement = newEngagement(entries, timestamp)
+  countRemixes(engagement, entries)
+  array plays = playtimeDocs.all() catch (err) (
+    log "WARNING: could not read playtime for ranking: " ++ err.toStr()
+    return engagement
+  )
+  countPlays(engagement, sharedPlayRows(plays))
+  array comments = commentIndexDocs.all() catch (err) (
+    log "WARNING: could not read comments for ranking: " ++ err.toStr()
+    return engagement
+  )
+  countComments(engagement, rowsByVisiblePeople(comments))
+  array reviews = reviewDocs.all() catch (err) (
+    log "WARNING: could not read reviews for ranking: " ++ err.toStr()
+    return engagement
+  )
+  countReviews(engagement, rowsByVisiblePeople(reviews))
+  return engagement
+)
+
+def currentEngagement() Engagement (
+  if engagementCache.has("engagement") (
+    return engagementCache.get("engagement").assert(Engagement)
+  )
+  sync.lock("project-engagement")
+  defer sync.unlock("project-engagement")
+  if engagementCache.has("engagement") (
+    return engagementCache.get("engagement").assert(Engagement)
+  )
+  Engagement engagement = buildEngagement()
+  engagementCache.set("engagement", engagement)
+  return engagement
+)
+
+def rankedProjects(object[] entries) object[] (
+  return engagementOrder(entries, currentEngagement(), currentPlaySignals())
+)
+
+def featuredToday(object[] entries, number day) object[] (
+  sync.lock("featured-projects")
+  defer sync.unlock("featured-projects")
+  object read = readFile(featuredFile)
+  object stored = if read.ok then read.data.assert(object) else {}
+  object[] saved = featuredEntries(entries, savedFeatured(stored, day))
+  if saved.len > 0 (
+    return saved
+  )
+  object picked = nextFeatured(stored, rankedProjects(entries), currentEngagement(), currentPlaySignals(), day)
+  if !writeFile(featuredFile, picked) (
+    log "WARNING: could not save the featured projects"
+  )
+  return featuredEntries(entries, picked.projects.assert(string[]))
 )
 
 def handleExplore(*serve.Context c) (
@@ -135,7 +210,7 @@ def handleExplore(*serve.Context c) (
   ) else if sort == "undiscovered" (
     entries.sortBy("views", "ascending")
   ) else if sort == "trending" (
-    entries = trendingOrder(entries, currentPlaySignals())
+    entries = rankedProjects(entries)
   ) else (
     entries.sortBy("sharedAt", "descending")
   )
@@ -158,29 +233,22 @@ def handleRandomProject(*serve.Context c) (
 
 def handleRelatedProjects(*serve.Context c) (
   PlaySignals signals = currentPlaySignals()
-  object[] entries = trendingOrder(projectsVisibleToEveryone(sharedIndexEntries()), signals)
+  object[] entries = rankedProjects(projectsVisibleToEveryone(sharedIndexEntries()))
   number limit = clampNumber(c.queryInt("limit", 6), 1, 24)
   string id = c.param("id")
   c.json(200, {ok: true, projects: relatedProjectEntries(entries, id, (c.query("exclude") ?? "").split(","), coPlayedIds(signals, id, 200), limit)})
 )
 
 def handleFeaturedProject(*serve.Context c) (
-  object[] entries = trendingOrder(projectsVisibleToEveryone(sharedIndexEntries()), currentPlaySignals())
-  array pool = []
-  for i entries.len (
-    object entry = entries[i]
-    if pool.len < 14 and entry.thumbUrl != null and entry.thumbUrl.toStr() != "" (
-      pool.append(entry)
-    )
-  )
-  if pool.len == 0 (
+  object[] entries = projectsVisibleToEveryone(sharedIndexEntries())
+  number today = (timestamp / dayMs).toInt()
+  object[] featured = featuredToday(entries, today)
+  if featured.len == 0 (
     c.json(404, {ok: false, error: "no shared projects yet"})
     return
   )
-  number today = (timestamp / 86400000).toInt()
-  number idx = (today % pool.len) + 1
   c.setHeader("Cache-Control", "public, max-age=300")
-  c.json(200, {ok: true, day: today, project: pool[idx]})
+  c.json(200, {ok: true, day: today, project: featured[1], projects: featured})
 )
 
 def sitemapUrl(string path) string (

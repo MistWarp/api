@@ -17,6 +17,7 @@ export {
   r2PutEncoded,
   r2Remove,
   r2StorageIndexFile,
+  removeThumbnail,
   serveBlobKey,
   serveNotModified,
   serveProjectJson,
@@ -77,7 +78,18 @@ def handleGetThumbnail(*serve.Context c) (
   object headers = thumbnailCacheHeaders(isPublic)
   c.setHeader("Cache-Control", headers.cache.toStr())
   c.setHeader("CDN-Cache-Control", headers.cdn.toStr())
-  c.file(thumbnailsDir ++ file)
+  string source = thumbnailsDir ++ file
+  string sized = thumbnails.Variant(source, smallThumbnailsDir, id, (c.query("w") ?? ""))
+  if sized != source (
+    c.setHeader("Content-Type", thumbnails.ContentType(sized))
+  )
+  c.setHeader("X-Content-Type-Options", "nosniff")
+  c.file(sized)
+)
+
+def removeThumbnail(string id) (
+  void fs.remove(thumbnailPath(id))
+  thumbnails.Remove(smallThumbnailsDir, id)
 )
 
 def thumbnailAccess(string id, boolean hasKey) object (
