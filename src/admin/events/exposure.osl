@@ -17,13 +17,13 @@ def takePendingExposure() ExposureTally (
   return taken
 )
 
-def saveExposure() boolean (
-  sync.lock("project-exposure")
-  defer sync.unlock("project-exposure")
-  ExposureTally taken = takePendingExposure()
-  if taken.counts.getKeys().len == 0 (
-    return true
-  )
+def returnPendingExposure(ExposureTally taken) (
+  sync.lock("pending-exposure")
+  defer sync.unlock("pending-exposure")
+  pendingExposure.merge(taken)
+)
+
+def writeExposure(ExposureTally taken) boolean (
   number day = funnelDayKey(timestamp).toNum()
   string id = "exposure:" ++ day.toStr()
   object doc = projectExposureDocs.findById(id) ?? {}
@@ -33,6 +33,22 @@ def saveExposure() boolean (
     void projectExposureDocs.deleteOne({_id: expired[i].assert(object)["_id"]})
   )
   return putDocument(projectExposureDocs, id, {day: day, counts: counts})
+)
+
+def saveExposure() boolean (
+  sync.lock("project-exposure")
+  defer sync.unlock("project-exposure")
+  ExposureTally taken = takePendingExposure()
+  if taken.counts.getKeys().len == 0 (
+    return true
+  )
+  result written = try(writeExposure(taken))
+  if written.isErr() or !written.unwrap().assert(boolean) (
+    log "WARNING: could not save which projects were seen; trying again later"
+    returnPendingExposure(taken)
+    return false
+  )
+  return true
 )
 
 def listedProjects() object[] (

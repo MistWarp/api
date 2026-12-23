@@ -11,6 +11,7 @@ number vectorPassLimit = 100
 number vectorPassSeconds = 120
 number vectorRetryMs = 3600000
 number maxDigestBytes = 33554432
+number maxFailuresInARow = 3
 
 string[number] vectorRetryAt = {}
 
@@ -102,11 +103,19 @@ def refreshProjectVector(object entry, string stamp) string (
     return if putDocument(projectVectorDocs, id, stored) then "saved" else "skipped"
   )
   Embedding embedding = embedDocument(document.text, image, if thumbnail == "" then "" else thumbnails.ContentType(thumbnail))
-  if embedding.outcome == "unavailable" (
-    return "unavailable"
+  if embedding.outcome == "unavailable" or embedding.outcome == "failed" (
+    return embedding.outcome
   )
-  object doc = {source: source, stamp: stamp, thin: document.thin, vector: embedding.vector, updated: timestamp}
-  return if putDocument(projectVectorDocs, id, doc) then "saved" else "skipped"
+  boolean settled = embedding.outcome != "partial"
+  number[] vector = embedding.vector
+  if embedding.outcome == "refused" (
+    vector = storedNumbers((stored.vector ?? []).assertElse(array, []))
+  )
+  object doc = {source: if settled then source else "", stamp: if settled then stamp else "", thin: document.thin, vector: vector, updated: timestamp}
+  if !putDocument(projectVectorDocs, id, doc) (
+    return "skipped"
+  )
+  return if settled then "saved" else "partial"
 )
 
 def removeUnlistedVectors(ProjectVectors index, string[boolean] listed) number (
@@ -123,6 +132,7 @@ def removeUnlistedVectors(ProjectVectors index, string[boolean] listed) number (
 def refreshListedVectors(ProjectVectors index, object[] entries) number (
   number saved = 0
   number tried = 0
+  number failures = 0
   for i entries.len (
     object entry = entries[i]
     string id = entry.id.toStr()
@@ -133,11 +143,17 @@ def refreshListedVectors(ProjectVectors index, object[] entries) number (
       if outcome == "unavailable" (
         return saved
       )
+      if outcome == "saved" or outcome == "partial" (
+        saved += 1
+      )
       if outcome == "saved" (
         vectorRetryAt.delete(id)
-        saved += 1
       ) else (
         vectorRetryAt[id] = timestamp + vectorRetryMs
+      )
+      failures = if outcome == "failed" or outcome == "partial" then failures + 1 else 0
+      if failures >= maxFailuresInARow (
+        return saved
       )
     )
   )
@@ -161,11 +177,19 @@ def refreshProjectVectors() boolean (
   return true
 )
 
+def tryRefreshProjectVectors() boolean (
+  result pass = try(refreshProjectVectors())
+  if pass.isErr() (
+    log "WARNING: could not refresh project vectors: " ++ pass.unwrapErr().toStr()
+    forgetProjectVectors()
+    return false
+  )
+  return true
+)
+
 def projectVectorLoop() (
   while true (
     wait vectorPassSeconds
-    void refreshProjectVectors() catch (err) (
-      log "WARNING: could not refresh project vectors: " ++ err.toStr()
-    )
+    void tryRefreshProjectVectors()
   )
 )

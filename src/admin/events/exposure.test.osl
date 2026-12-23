@@ -1,0 +1,61 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:serve"
+import "std:sync"
+import "./exposure_policy.osl"
+import "./policy.osl"
+import "./exposure.osl"
+
+string path = "/tmp/mistwarp-exposure-test-" ++ timestamp.toStr() ++ ".db"
+*db.DB testDb = db.open(path)
+*db.Collection projectExposureDocs = testDb.collection("project_exposure")
+string failure = ""
+
+def putDocument(*db.Collection collection, string id, object value) boolean (
+  if failure == "throw" (
+    throw "disk full"
+  )
+  if failure == "refuse" (
+    return false
+  )
+  value["_id"] = id
+  if collection.exists({_id: id}) (
+    return collection.replaceOne({_id: id}, value) == 1
+  )
+  return collection.insertOne(value).isOk()
+)
+def siteErrorOrigin(string origin, string referer) string (
+  return origin
+)
+def requestJSON(*serve.Context c) object (
+  return {}
+)
+def sharedIndexEntries() array (
+  return []
+)
+def projectsVisibleToEveryone(array entries) array (
+  return entries
+)
+def clampNumber(number value, number low, number high) number (
+  return value
+)
+
+string id = "exposure:" ++ funnelDayKey(timestamp)
+def savedCount() number (
+  return (((projectExposureDocs.findById(id) ?? {}).counts ?? {}).assertElse(object, {})["a|related|shown"] ?? 0).toNum()
+)
+
+pendingExposure.add("related", "a", "shown", 2)
+failure = "throw"
+testing.assert(!saveExposure() and savedCount() == 0, "a database error does not escape")
+failure = "refuse"
+pendingExposure.add("related", "a", "shown", 1)
+testing.assert(!saveExposure(), "a refused write is reported")
+failure = ""
+testing.assert(saveExposure() and savedCount() == 3, "counts that could not be saved are kept for the next try")
+testing.assert(saveExposure() and savedCount() == 3, "counts are saved once")
+void projectExposureDocs.insertOne({_id: "exposure:1", day: 1, counts: {}})
+pendingExposure.add("related", "a", "shown", 1)
+testing.assert(saveExposure() and savedCount() == 4 and !projectExposureDocs.exists({_id: "exposure:1"}), "days add up and old ones are removed")
+void fs.remove(path)

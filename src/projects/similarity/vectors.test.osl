@@ -29,6 +29,8 @@ object projects = {}
 string[string] pictures = {}
 number answerStatus = 200
 number imageStatus = 200
+number errorCode = 5004
+boolean broken = false
 array received = []
 
 def handleFakeModel(*serve.Context c) (
@@ -39,7 +41,7 @@ def handleFakeModel(*serve.Context c) (
   for i embeddingSize (
     vector.append(if i == 1 then 1 else 0.001)
   )
-  c.json(status.toInt(), {result: {data: [{embedding: vector}]}})
+  c.json(status.toInt(), if status == 200 then {result: {data: [{embedding: vector}]}} else {errors: [{code: errorCode}]})
 )
 
 *serve.Router fakeModel = serve.new()
@@ -58,6 +60,9 @@ def sharedIndexEntries() array (
   return listed
 )
 def projectsVisibleToEveryone(array entries) array (
+  if broken (
+    throw "database is locked"
+  )
   return entries
 )
 def loadProject(string id) object (
@@ -145,9 +150,31 @@ number afterOdd = received.len
 void refreshProjectVectors()
 testing.assert(received.len == afterOdd and storedIds() == "odd,rat" and projectVectorDocs.findById("odd").vector.len == 0, "a project the model refuses is remembered, not retried")
 
+testing.assert(projectVectorDocs.findById("rat").vector.len == embeddingSize, "a refusal elsewhere leaves other vectors alone")
+errorCode = 5007
+for i 5 (
+  share("down" ++ i.toStr(), {title: "Down"})
+)
+void refreshProjectVectors()
+testing.assert(received.len == afterOdd + 3 and storedIds() == "odd,rat", "a fault stops the pass after a few projects and stores nothing")
+answerStatus = 200
+imageStatus = 500
+pictures["down4"] = picture
+void refreshProjectVectors()
+testing.assert(storedIds() == "down4,down5,odd,rat", "projects after the ones that failed still get their turn")
+testing.assert(projectVectorDocs.findById("down4").vector.len == embeddingSize and projectVectorDocs.findById("down4").stamp == "", "a picture that fails leaves the summary for now and is tried again")
+number afterDown = received.len
+void refreshProjectVectors()
+testing.assert(received.len == afterDown, "projects that failed wait before the next try")
+
+broken = true
+testing.assert(!tryRefreshProjectVectors(), "an error in one pass is reported")
+broken = false
+testing.assert(tryRefreshProjectVectors(), "and the next pass still runs")
+
 cloudflareAiToken = ""
 testing.assert(currentProjectVectors().vectors.getKeys().len == 0, "removing the token turns matching off")
 listed = []
 void refreshProjectVectors()
-testing.assert(storedIds() == "" and received.len == afterOdd, "projects that stop being public lose their vectors, even with matching off")
+testing.assert(storedIds() == "" and received.len == afterDown, "projects that stop being public lose their vectors, even with matching off")
 void fs.remove(tmpDir, {force: true})

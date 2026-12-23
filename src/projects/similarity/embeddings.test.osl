@@ -16,8 +16,11 @@ for i embeddingSize (
 string body = json.stringify({result: {data: [{embedding: raw}]}})
 Embedding read = embeddingFrom(200, body)
 testing.assert(read.outcome == "ok" and read.vector.len == embeddingSize and (dotProduct(read.vector, read.vector) - 1).abs() < 0.0001, "answers become unit vectors")
-testing.assert(embeddingFrom(200, "not json").outcome == "unavailable", "a broken answer is retried")
-testing.assert(embeddingFrom(200, "{\"result\":{\"data\":[{\"embedding\":[1,2]}]}}").outcome == "unavailable", "a vector of another size is not kept")
-testing.assert(embeddingFrom(400, "").outcome == "refused" and embeddingFrom(413, "").outcome == "refused", "input the model refuses is not retried")
-testing.assert(embeddingFrom(401, "").outcome == "unavailable" and embeddingFrom(429, "").outcome == "unavailable" and embeddingFrom(0, "").outcome == "unavailable", "outages, limits and bad tokens are retried")
+string badInput = "{\"errors\":[{\"code\":5004}]}"
+string noModel = "{\"errors\":[{\"code\":5007}]}"
+testing.assert(embeddingFrom(200, "not json").outcome == "failed", "a broken answer is retried")
+testing.assert(embeddingFrom(200, "{\"result\":{\"data\":[{\"embedding\":[1,2]}]}}").outcome == "failed", "a vector of another size is not kept")
+testing.assert(embeddingFrom(400, badInput).outcome == "refused" and embeddingFrom(413, "").outcome == "refused", "input the model refuses is not retried")
+testing.assert(embeddingFrom(400, noModel).outcome == "failed" and embeddingFrom(400, "").outcome == "failed" and embeddingFrom(500, "").outcome == "failed" and embeddingFrom(0, "").outcome == "failed", "faults on Cloudflare's side are retried")
+testing.assert(embeddingFrom(401, "").outcome == "unavailable" and embeddingFrom(403, "").outcome == "unavailable" and embeddingFrom(429, "").outcome == "unavailable", "bad tokens and limits stop every request")
 testing.assert(!embeddingsConfigured(), "nothing is sent without a token")

@@ -3,9 +3,10 @@ export {}
 string embeddingModel = "@cf/google/embeddinggemma-2"
 number embeddingSize = 768
 number maxEmbeddedImageBytes = 4194304
+number invalidInputCode = 5004
 
 struct Embedding (
-  string outcome = "unavailable"
+  string outcome = "failed"
   number[] vector = []
 )
 
@@ -13,25 +14,41 @@ def embeddingsConfigured() boolean (
   return cloudflareAccountId != "" and cloudflareAiToken != ""
 )
 
-def embeddingOutcome(number status) string (
+def embeddingAnswer(string body) object (
+  return json.parse(body, {type: "object"}).unwrapOr({}).assertElse(object, {})
+)
+
+def isRefusedInput(string body) boolean (
+  array errors = (embeddingAnswer(body).errors ?? []).assertElse(array, [])
+  for i errors.len (
+    if (errors[i].assertElse(object, {}).code ?? 0).toNum() == invalidInputCode (
+      return true
+    )
+  )
+  return false
+)
+
+def embeddingOutcome(number status, string body) string (
   if status == 200 (
     return "ok"
   )
-  return if status == 400 or status == 413 or status == 422 then "refused" else "unavailable"
+  if status == 401 or status == 403 or status == 429 (
+    return "unavailable"
+  )
+  return if status == 413 or status == 422 or (status == 400 and isRefusedInput(body)) then "refused" else "failed"
 )
 
 def embeddingFrom(number status, string body) Embedding (
-  string outcome = embeddingOutcome(status)
+  string outcome = embeddingOutcome(status, body)
   if outcome != "ok" (
     return Embedding(outcome, [])
   )
-  object parsed = json.parse(body, {type: "object"}).unwrapOr({}).assertElse(object, {})
-  array data = ((parsed.result ?? {}).assertElse(object, {}).data ?? []).assertElse(array, [])
+  array data = ((embeddingAnswer(body).result ?? {}).assertElse(object, {}).data ?? []).assertElse(array, [])
   if data.len == 0 (
-    return Embedding("unavailable", [])
+    return Embedding("failed", [])
   )
   number[] vector = unitVector(storedNumbers((data[1].assertElse(object, {}).embedding ?? []).assertElse(array, [])))
-  return if vector.len == embeddingSize then Embedding("ok", vector) else Embedding("unavailable", [])
+  return if vector.len == embeddingSize then Embedding("ok", vector) else Embedding("failed", [])
 )
 
 def requestEmbedding(object input) Embedding (
@@ -66,6 +83,9 @@ def embedDocument(string text, byte[] image, string mime) Embedding (
   Embedding pictured = embedTextWithImage(text, image, mime)
   if pictured.outcome == "refused" (
     return described
+  )
+  if pictured.outcome == "failed" (
+    return Embedding("partial", described.vector)
   )
   if pictured.outcome != "ok" (
     return pictured
