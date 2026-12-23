@@ -100,5 +100,19 @@ def handleRelatedProjects(*serve.Context c) (
   object[] entries = rankedProjects(entriesForBrowsing(projectsVisibleToEveryone(sharedIndexEntries()), c))
   number limit = clampNumber(c.queryInt("limit", 6), 1, 24)
   string id = c.param("id")
-  c.json(200, {ok: true, projects: relatedProjectEntries(entries, id, (c.query("exclude") ?? "").split(","), coPlayedIds(signals, id, 200), limit)})
+  string[] excluded = (c.query("exclude") ?? "").split(",")
+  string[] coPlayed = coPlayedIds(signals, id, 200)
+  ProjectVectors vectors = currentProjectVectors()
+  if !vectors.ready() (
+    c.json(200, {ok: true, projects: relatedProjectEntries(entries, id, excluded, coPlayed, limit)})
+    return
+  )
+  SuggestionRequest request = SuggestionRequest()
+  request.id = id
+  request.excluded = excluded
+  request.coPlayed = coPlayed
+  request.similar = similarProjects(vectors, id)
+  request.limit = limit
+  request.day = (timestamp / dayMs).toInt()
+  c.json(200, {ok: true, projects: suggestedProjects(entries, request, vectors, currentEngagement(), signals)})
 )

@@ -1,0 +1,74 @@
+export {}
+
+string embeddingModel = "@cf/google/embeddinggemma-2"
+number embeddingSize = 768
+number maxEmbeddedImageBytes = 4194304
+
+struct Embedding (
+  string outcome = "unavailable"
+  number[] vector = []
+)
+
+def embeddingsConfigured() boolean (
+  return cloudflareAccountId != "" and cloudflareAiToken != ""
+)
+
+def embeddingOutcome(number status) string (
+  if status == 200 (
+    return "ok"
+  )
+  return if status == 400 or status == 413 or status == 422 then "refused" else "unavailable"
+)
+
+def embeddingFrom(number status, string body) Embedding (
+  string outcome = embeddingOutcome(status)
+  if outcome != "ok" (
+    return Embedding(outcome, [])
+  )
+  object parsed = json.parse(body, {type: "object"}).unwrapOr({}).assertElse(object, {})
+  array data = ((parsed.result ?? {}).assertElse(object, {}).data ?? []).assertElse(array, [])
+  if data.len == 0 (
+    return Embedding("unavailable", [])
+  )
+  number[] vector = unitVector(storedNumbers((data[1].assertElse(object, {}).embedding ?? []).assertElse(array, [])))
+  return if vector.len == embeddingSize then Embedding("ok", vector) else Embedding("unavailable", [])
+)
+
+def requestEmbedding(object input) Embedding (
+  input.dimensions = embeddingSize
+  object response = requests.post(cloudflareApiBase ++ "/accounts/" ++ url.escape(cloudflareAccountId) ++ "/ai/run/" ++ embeddingModel, {
+    headers: {"Authorization": "Bearer " ++ cloudflareAiToken, "Content-Type": "application/json"},
+    body: json.stringify(input),
+    timeoutMs: 30000
+  }).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  if response.status != 200 (
+    log "WARNING: the embedding model answered " ++ response.status.toStr()
+  )
+  return embeddingFrom(response.status.toNum(), (response.body ?? "").toStr())
+)
+
+def embedText(string text) Embedding (
+  return requestEmbedding({input: [text]})
+)
+
+def embedTextWithImage(string text, byte[] image, string mime) Embedding (
+  return requestEmbedding({messages: [[{role: "user", content: [
+    {type: "text", text: text},
+    {type: "image_url", image_url: {url: "data:" ++ mime ++ ";base64," ++ btoa(image)}}
+  ]}]]})
+)
+
+def embedDocument(string text, byte[] image, string mime) Embedding (
+  Embedding described = embedText(text)
+  if described.outcome != "ok" or image.len == 0 or image.len > maxEmbeddedImageBytes (
+    return described
+  )
+  Embedding pictured = embedTextWithImage(text, image, mime)
+  if pictured.outcome == "refused" (
+    return described
+  )
+  if pictured.outcome != "ok" (
+    return pictured
+  )
+  return Embedding("ok", unitVector(addVectors(described.vector, pictured.vector)))
+)

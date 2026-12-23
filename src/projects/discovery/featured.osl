@@ -4,6 +4,7 @@ number featuredCount = 9
 number featuredFreshCount = 3
 number featuredPoolSize = 60
 number featuredRestDays = 6
+number creatorRestDays = 13
 number freshWindowMs = 1209600000
 number dayMs = 86400000
 number quietWeight = 0.01
@@ -69,18 +70,32 @@ def engagedChoices(object[] ranked, Engagement engagement, PlaySignals signals, 
   return choices.sort(compareFeaturedChoices)
 )
 
-def freshChoices(object[] entries, Engagement engagement, number day, number now) FeaturedChoice[] (
-  FeaturedChoice[] choices = []
-  for i entries.len (
-    object entry = entries[i]
+def freshChoices(object[] ranked, ProjectVectors vectors, object recent, object creators, number day, number now) FeaturedChoice[] (
+  FeaturedChoice[] full = []
+  FeaturedChoice[] thin = []
+  string[boolean] offered = {}
+  for i ranked.len (
+    object entry = ranked[i]
     string id = entry.id.toStr()
+    string owner = entryOwnerKey(entry)
     boolean fresh = now - (entry.sharedAt ?? 0).toNum() <= freshWindowMs
-    boolean unanswered = (entry.loveCount ?? 0).toNum() == 0 and !engagement.answered.contains(id)
-    if fresh and unanswered and hasThumbnail(entry) (
-      choices.append(FeaturedChoice(id, entryOwnerKey(entry), weightedDraw("fresh:" ++ day.toStr() ++ ":" ++ id, 1), i))
+    if fresh and hasThumbnail(entry) and !creators.contains(owner) and !recent.contains(id) (
+      FeaturedChoice choice = FeaturedChoice(id, owner, weightedDraw("fresh:" ++ day.toStr() ++ ":" ++ owner, 1), i)
+      if isThinProject(vectors, id) (
+        thin.append(choice)
+      ) else if !offered.contains(owner) (
+        offered[owner] = true
+        full.append(choice)
+      )
     )
   )
-  return choices.sort(compareFeaturedChoices)
+  for i thin.len (
+    if !offered.contains(thin[i].owner) (
+      offered[thin[i].owner] = true
+      full.append(thin[i])
+    )
+  )
+  return full.sort(compareFeaturedChoices)
 )
 
 def takeChoices(FeaturedPicks picks, FeaturedChoice[] choices, object recent, boolean allowRecent, number limit) (
@@ -109,9 +124,9 @@ def mixFreshPicks(string[] engaged, string[] fresh) string[] (
   return mixed
 )
 
-def pickFeatured(object[] ranked, Engagement engagement, PlaySignals signals, object recent, number day) string[] (
+def pickFeatured(object[] ranked, Engagement engagement, PlaySignals signals, ProjectVectors vectors, object recent, object creators, number day) string[] (
   FeaturedPicks picks = FeaturedPicks()
-  takeChoices(picks, freshChoices(ranked, engagement, day, engagement.now), recent, false, featuredFreshCount)
+  takeChoices(picks, freshChoices(ranked, vectors, recent, creators, day, engagement.now), recent, false, featuredFreshCount)
   string[] fresh = picks.ids
   picks.ids = []
   FeaturedChoice[] engaged = engagedChoices(ranked, engagement, signals, day)
@@ -120,25 +135,43 @@ def pickFeatured(object[] ranked, Engagement engagement, PlaySignals signals, ob
   return mixFreshPicks(picks.ids, fresh)
 )
 
-def recentFeatured(object history, number day) object (
+def recentFeatured(object history, number day, number restDays) object (
   object recent = {}
   string[] ids = history.getKeys()
   for i ids.len (
     number shown = history[ids[i]].toNum()
-    if day - shown <= featuredRestDays (
+    if day - shown <= restDays (
       recent[ids[i]] = shown
     )
   )
   return recent
 )
 
-def nextFeatured(object stored, object[] ranked, Engagement engagement, PlaySignals signals, number day) object (
-  object recent = recentFeatured((stored.recent ?? {}).assertElse(object, {}), day)
-  string[] ids = pickFeatured(ranked, engagement, signals, recent, day)
+def recentCreators(object stored, object[] ranked, object recent, number day) object (
+  object creators = recentFeatured((stored.creators ?? {}).assertElse(object, {}), day, creatorRestDays)
+  for i ranked.len (
+    string id = ranked[i].id.toStr()
+    string owner = entryOwnerKey(ranked[i])
+    if recent.contains(id) and !creators.contains(owner) (
+      creators[owner] = recent[id]
+    )
+  )
+  return creators
+)
+
+def nextFeatured(object stored, object[] ranked, Engagement engagement, PlaySignals signals, ProjectVectors vectors, number day) object (
+  object recent = recentFeatured((stored.recent ?? {}).assertElse(object, {}), day, featuredRestDays)
+  object creators = recentCreators(stored, ranked, recent, day)
+  string[] ids = pickFeatured(ranked, engagement, signals, vectors, recent, creators, day)
   for i ids.len (
     recent[ids[i]] = day
   )
-  return {day: day, projects: ids, recent: recent}
+  for i ranked.len (
+    if ids.contains(ranked[i].id.toStr()) (
+      creators[entryOwnerKey(ranked[i])] = day
+    )
+  )
+  return {day: day, projects: ids, recent: recent, creators: creators}
 )
 
 def savedFeatured(object stored, number day) string[] (

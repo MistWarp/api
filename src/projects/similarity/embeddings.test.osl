@@ -1,0 +1,23 @@
+import "std:testing"
+import "std:json"
+import "std:requests"
+import "std:url"
+import "./nearest.osl"
+import "./embeddings.osl"
+
+string cloudflareAccountId = ""
+string cloudflareAiToken = ""
+string cloudflareApiBase = ""
+
+number[] raw = []
+for i embeddingSize (
+  raw.append(2)
+)
+string body = json.stringify({result: {data: [{embedding: raw}]}})
+Embedding read = embeddingFrom(200, body)
+testing.assert(read.outcome == "ok" and read.vector.len == embeddingSize and (dotProduct(read.vector, read.vector) - 1).abs() < 0.0001, "answers become unit vectors")
+testing.assert(embeddingFrom(200, "not json").outcome == "unavailable", "a broken answer is retried")
+testing.assert(embeddingFrom(200, "{\"result\":{\"data\":[{\"embedding\":[1,2]}]}}").outcome == "unavailable", "a vector of another size is not kept")
+testing.assert(embeddingFrom(400, "").outcome == "refused" and embeddingFrom(413, "").outcome == "refused", "input the model refuses is not retried")
+testing.assert(embeddingFrom(401, "").outcome == "unavailable" and embeddingFrom(429, "").outcome == "unavailable" and embeddingFrom(0, "").outcome == "unavailable", "outages, limits and bad tokens are retried")
+testing.assert(!embeddingsConfigured(), "nothing is sent without a token")

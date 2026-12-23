@@ -1,0 +1,153 @@
+import "std:testing"
+import "std:cache"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:regex"
+import "std:requests"
+import "std:serve"
+import "std:sync"
+import "std:thread"
+import "std:url"
+import "go:mistwarp.local/projectdigest"
+import "go:mistwarp.local/thumbnails"
+import "./nearest.osl"
+import "./document.osl"
+import "./embeddings.osl"
+import "./vectors.osl"
+
+string tmpDir = "/tmp/mistwarp-vectors-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(tmpDir, {recursive: true})
+*db.DB testDb = db.open(tmpDir ++ "community.db")
+*db.Collection projectVectorDocs = testDb.collection("project_vectors")
+string cloudflareAccountId = "acc"
+string cloudflareAiToken = "secret"
+string cloudflareApiBase = "http://127.0.0.1:18371"
+
+array listed = []
+object projects = {}
+string[string] pictures = {}
+number answerStatus = 200
+number imageStatus = 200
+array received = []
+
+def handleFakeModel(*serve.Context c) (
+  object body = json.parse(c.body(), {type: "object"}).unwrapOr({}).assertElse(object, {})
+  received.append({auth: (c.header("Authorization") ?? ""), body: body})
+  number status = if body.contains("messages") and answerStatus == 200 then imageStatus else answerStatus
+  number[] vector = []
+  for i embeddingSize (
+    vector.append(if i == 1 then 1 else 0.001)
+  )
+  c.json(status.toInt(), {result: {data: [{embedding: vector}]}})
+)
+
+*serve.Router fakeModel = serve.new()
+fakeModel.POST("/accounts/{path...}", handleFakeModel)
+thread.new(def() -> (
+  fakeModel.run(":18371")
+))
+for i 50 (
+  if requests.get("http://127.0.0.1:18371/ready").isOk() (
+    break
+  )
+  wait 0.1
+)
+
+def sharedIndexEntries() array (
+  return listed
+)
+def projectsVisibleToEveryone(array entries) array (
+  return entries
+)
+def loadProject(string id) object (
+  return if projects.contains(id) then {ok: true, project: projects[id]} else {ok: false}
+)
+def projectVisibility(object project) string (
+  return (project.visibility ?? "public").toStr()
+)
+def projectIsViewable(object project) boolean (
+  return true
+)
+def projectHiddenByModerator(object project) boolean (
+  return project.hidden == true
+)
+def thumbnailFileFor(object project) string (
+  return pictures[project.id.toStr()] ?? ""
+)
+def copyStoredProjectJsonToPath(object project, string path) boolean (
+  return project.unreadable != true
+)
+def randomString(number size) string (
+  return "x" * size
+)
+def contentHash(byte[] data) string (
+  return data.toStr().hashSHA256()
+)
+def putDocument(*db.Collection collection, string id, object value) boolean (
+  value["_id"] = id
+  if collection.exists({_id: id}) (
+    return collection.replaceOne({_id: id}, value) == 1
+  )
+  return collection.insertOne(value).isOk()
+)
+
+def share(string id, object project) (
+  project.id = id
+  projects[id] = project
+  listed.append({id: id, title: project.title, edited: 1})
+)
+
+def storedIds() string (
+  array docs = projectVectorDocs.all()
+  string[] ids = []
+  for i docs.len (
+    ids.append(docs[i].assert(object)["_id"].toStr())
+  )
+  return ids.sort().join(",")
+)
+
+share("rat", {title: "Rat Clicker", description: "Click the rat to earn a lot of cheese"})
+share("hidden", {title: "Hidden", hidden: true})
+share("private", {title: "Private", visibility: "private"})
+share("unread", {title: "Unread", unreadable: true})
+string picture = tmpDir ++ "rat.png"
+void fs.writeFile(picture, "picture")
+pictures["rat"] = picture
+
+void refreshProjectVectors()
+testing.assert(storedIds() == "rat", "only readable public projects are embedded")
+testing.assert(received.len == 2 and received[1].auth == "Bearer secret", "the summary and the picture are each sent once")
+testing.assert(received[1].body.input[1].toStr().startsWith("title: Rat Clicker | text: description: Click the rat"), "the summary describes the project")
+testing.assert(json.stringify(received[2].body).contains("data:image/png;base64,"), "the picture goes with it")
+testing.assert(currentProjectVectors().vectors.getKeys().len == 1, "readers see new vectors straight away")
+
+void refreshProjectVectors()
+testing.assert(received.len == 2, "an unchanged project is not sent again, nor are ones that were skipped")
+listed[1] = {id: "rat", title: "Rat Clicker", edited: 2}
+void refreshProjectVectors()
+testing.assert(received.len == 2 and projectVectorDocs.findById("rat").stamp.toStr().contains("|2|"), "a save that changes nothing visible only moves the stamp")
+
+projects["rat"] = {id: "rat", title: "Rat Clicker", description: "Now with twice as much cheese to click for"}
+listed[1] = {id: "rat", title: "Rat Clicker", edited: 3}
+answerStatus = 429
+void refreshProjectVectors()
+testing.assert(received.len == 3 and projectVectorDocs.findById("rat").stamp.toStr().contains("|2|"), "an outage keeps the old vector")
+answerStatus = 200
+imageStatus = 400
+void refreshProjectVectors()
+testing.assert(received.len == 5 and projectVectorDocs.findById("rat").stamp.toStr().contains("|3|") and projectVectorDocs.findById("rat").vector.len == embeddingSize, "the next pass tries again, and a refused picture still leaves the summary")
+
+answerStatus = 400
+share("odd", {title: "Odd"})
+void refreshProjectVectors()
+number afterOdd = received.len
+void refreshProjectVectors()
+testing.assert(received.len == afterOdd and storedIds() == "odd,rat" and projectVectorDocs.findById("odd").vector.len == 0, "a project the model refuses is remembered, not retried")
+
+cloudflareAiToken = ""
+testing.assert(currentProjectVectors().vectors.getKeys().len == 0, "removing the token turns matching off")
+listed = []
+void refreshProjectVectors()
+testing.assert(storedIds() == "" and received.len == afterOdd, "projects that stop being public lose their vectors, even with matching off")
+void fs.remove(tmpDir, {force: true})

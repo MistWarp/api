@@ -1,0 +1,63 @@
+export {}
+
+string[] exposureSurfaces = ["featured", "trending", "recent", "explore", "related", "next"]
+number maxShownProjects = 50
+
+class ExposureTally (
+  string[number] counts = {}
+
+  def add(string surface, string projectId, string kind, number amount) (
+    string key = [projectId, surface, kind].join("|")
+    self.counts[key] = (self.counts[key] ?? 0) + amount
+  )
+)
+
+def exposureSurface(string value) string (
+  return if exposureSurfaces.contains(value) then value else ""
+)
+
+def listedProjectIds(array wanted, string[boolean] listed) string[] (
+  string[] ids = []
+  for i wanted.len (
+    string id = wanted[i].toStr()
+    if ids.len < maxShownProjects and listed.contains(id) and !ids.contains(id) (
+      ids.append(id)
+    )
+  )
+  return ids
+)
+
+def mergedExposure(object saved, ExposureTally pending) object (
+  object merged = saved.clone()
+  for key of pending.counts (
+    merged[key] = (merged[key] ?? 0).toNum() + (pending.counts[key] ?? 0)
+  )
+  return merged
+)
+
+def emptyExposure() object (
+  return {shown: 0, opened: 0}
+)
+
+def countExposure(object totals, string key, string kind, number amount) (
+  object row = (totals[key] ?? emptyExposure()).assert(object)
+  row[kind] = row[kind].toNum() + amount
+  totals[key] = row
+)
+
+def exposureSummary(array docs) object (
+  object surfaces = {}
+  object projects = {}
+  for i docs.len (
+    object counts = (docs[i].assert(object).counts ?? {}).assertElse(object, {})
+    string[] keys = counts.getKeys()
+    for k keys.len (
+      string[] parts = keys[k].split("|")
+      if parts.len == 3 (
+        countExposure(projects, parts[1], parts[3], counts[keys[k]].toNum())
+        countExposure(surfaces, parts[2], parts[3], counts[keys[k]].toNum())
+      )
+    )
+  )
+  return {surfaces: surfaces, projects: projects}
+)

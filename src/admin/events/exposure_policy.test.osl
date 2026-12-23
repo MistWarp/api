@@ -1,0 +1,24 @@
+import "std:testing"
+import "std:json"
+import "./exposure_policy.osl"
+
+testing.assert(exposureSurface("related") == "related" and exposureSurface("elsewhere") == "" and exposureSurface("") == "", "only known places count")
+testing.assert(json.stringify(listedProjectIds(["a", "a", "gone", "b", 5], {a: true, b: true})) == "[\"a\",\"b\"]", "listed projects count once per view")
+array flood = []
+string[boolean] listed = {}
+for i 80 (
+  flood.append("p" ++ i.toStr())
+  listed["p" ++ i.toStr()] = true
+)
+testing.assert(listedProjectIds(flood, listed).len == maxShownProjects, "one request counts a limited number of projects")
+
+ExposureTally tally = ExposureTally()
+tally.add("related", "a", "shown", 1)
+tally.add("related", "a", "shown", 1)
+tally.add("related", "a", "opened", 1)
+tally.add("featured", "b", "shown", 1)
+object merged = mergedExposure({"a|related|shown": 3}, tally)
+testing.assert(merged["a|related|shown"] == 5 and merged["b|featured|shown"] == 1, "new counts add to the day's counts")
+object summary = exposureSummary([{counts: merged}, {counts: {"a|featured|opened": 2, "broken": 9}}, {}])
+testing.assert(summary.projects.a.shown == 5 and summary.projects.a.opened == 3, "a project's counts add up over days and places")
+testing.assert(summary.surfaces.related.shown == 5 and summary.surfaces.related.opened == 1 and summary.surfaces.featured.opened == 2, "each place has its own totals")

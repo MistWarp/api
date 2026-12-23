@@ -1,0 +1,95 @@
+import "std:testing"
+import "std:json"
+import "./play_signals.osl"
+import "./engagement.osl"
+import "../similarity/nearest.osl"
+import "./featured.osl"
+import "./related.osl"
+import "./suggestions.osl"
+
+number now = 8000000000000
+PlaySignals signals = PlaySignals()
+
+object[] ranked = []
+for i 12 (
+  ranked.append({id: "hit" ++ i.toStr(), owner: "star" ++ i.toStr(), ownerKey: "star" ++ i.toStr(), thumbUrl: "/t.png", views: 900, weekViews: 90 - i, loveCount: 20, tags: ["games"], sharedAt: 1})
+)
+for i 40 (
+  ranked.append({id: "small" ++ i.toStr(), owner: "maker" ++ i.toStr(), ownerKey: "maker" ++ i.toStr(), thumbUrl: "/t.png", views: 5, weekViews: 2, loveCount: 0, tags: [], sharedAt: 1})
+)
+ranked.append({id: "bare", owner: "bare", ownerKey: "bare", thumbUrl: "/t.png", views: 1, weekViews: 1, loveCount: 0, tags: [], sharedAt: now})
+ranked.append({id: "disliked", owner: "sour", ownerKey: "sour", thumbUrl: "/t.png", views: 9, weekViews: 9, loveCount: 0, brokenHeartCount: 5, tags: [], sharedAt: now})
+for i 60 (
+  ranked.append({id: "series" ++ i.toStr(), owner: "prolific", ownerKey: "prolific", thumbUrl: "/t.png", views: 3, weekViews: 1, loveCount: 0, tags: [], sharedAt: 1})
+)
+Engagement engagement = newEngagement(ranked, now)
+ProjectVectors vectors = buildProjectVectors([
+  {"_id": "small1", vector: [1, 0, 0]},
+  {"_id": "series1", vector: [0, 1, 0.01]},
+  {"_id": "series2", vector: [0, 1, 0.02]},
+  {"_id": "small9", vector: [0, 0, 1]},
+  {"_id": "bare", vector: [1, 1, 1], thin: true}
+])
+
+def idsFor(SuggestionRequest request) string[] (
+  string[] ids = []
+  object[] projects = suggestedProjects(ranked, request, vectors, engagement, signals)
+  for i projects.len (
+    ids.append(projects[i].id.toStr())
+  )
+  return ids
+)
+
+def ask(string id, number limit) SuggestionRequest (
+  SuggestionRequest request = SuggestionRequest()
+  request.id = id
+  request.limit = limit
+  request.day = 100
+  return request
+)
+
+def countHits(string[] ids) number (
+  number hits = 0
+  for i ids.len (
+    if ids[i].startsWith("hit") and ids[i] != "hit11" and ids[i] != "hit12" (
+      hits += 1
+    )
+  )
+  return hits
+)
+
+string[] plain = idsFor(ask("small1", 6))
+testing.assert(plain.len == 6 and countHits(plain) == 1 and plain[6].startsWith("hit"), "without a real match, small projects fill the list and one popular project ends it")
+testing.assert(!plain.contains("small1") and !plain.contains("bare") and !plain.contains("disliked"), "the project itself, bare projects and disliked projects are left out")
+testing.assert(json.stringify(plain) == json.stringify(idsFor(ask("small1", 6))), "a project keeps its suggestions for the day")
+testing.assert(json.stringify(plain) != json.stringify(idsFor(ask("small2", 6))), "each project gets its own small projects")
+
+SuggestionRequest matched = ask("small1", 6)
+matched.similar = [SimilarProject("series1", 0.9), SimilarProject("series2", 0.89), SimilarProject("hit3", 0.8), SimilarProject("hit4", 0.7), SimilarProject("small9", 0.6), SimilarProject("gone", 0.5)]
+string[] close = idsFor(matched)
+testing.assert(close[1] == "series1" and close[2] == "hit3" and close[3] == "small9", "similar projects lead, skipping copies, a second popular project and hidden ones")
+testing.assert(countHits(close) == 1 and close.len == 6, "a popular match uses the popular place")
+
+matched.excluded = ["series1", "hit3"]
+testing.assert(idsFor(matched)[1] == "series2", "projects already seen this visit are skipped")
+SuggestionRequest next = ask("small1", 1)
+next.similar = [SimilarProject("small9", 0.6)]
+testing.assert(json.stringify(idsFor(next)) == "[\"small9\"]", "the next project is the closest one")
+SuggestionRequest played = ask("small1", 6)
+played.coPlayed = ["small7", "small8"]
+testing.assert(idsFor(played)[1] == "small7" and !idsFor(ask("small1", 1)).contains("hit1"), "what the same players stayed in counts once")
+string[] sameMaker = idsFor(ask("series4", 6))
+testing.assert(sameMaker[1] == "series1" and !sameMaker.contains("series2"), "one more project comes from the same creator")
+testing.assert(idsFor(ask("small1", 24)).len == 24 and idsFor(ask("missing", 6)).len == 6, "longer lists and unknown projects are still filled")
+testing.assert(suggestedProjects([ranked[1], ranked[2], ranked[3]], ask("hit1", 6), vectors, engagement, signals).len == 2, "a small catalogue shows everything it has")
+
+number seriesShown = 0
+for i 40 (
+  string[] offered = idsFor(ask("small" ++ i.toStr(), 6))
+  for j offered.len (
+    if offered[j].startsWith("series") (
+      seriesShown += 1
+    )
+  )
+)
+testing.assert(seriesShown <= 15, "a long series gets one chance per list, like any other creator")
