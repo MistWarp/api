@@ -1,0 +1,87 @@
+export {
+  handleClassroomJoinInfo,
+  handleClassroomLogin
+}
+
+def handleClassroomJoinInfo(*serve.Context c) (
+  string code = normalizeClassCode(c.param("code"))
+  array matches = classDocs.where("code", "==", code).all()
+  if code == "" or matches.len == 0 (
+    c.notFound("class not found")
+    return
+  )
+  object classDoc = matches[1].assert(object)
+  if classDoc.archived == true (
+    c.notFound("class not found")
+    return
+  )
+  array students = studentsInClass(classDoc["_id"].toStr())
+  array roster = []
+  for i students.len (
+    object student = students[i].assert(object)
+    if student.disabled != true (
+      roster.append({id: student["_id"], displayName: student.displayName})
+    )
+  )
+  c.json(200, {
+    ok: true,
+    class: {name: classDoc.name, loginMode: classDoc.loginMode},
+    students: roster,
+    pictures: classroomPictureNames
+  })
+)
+
+def handleClassroomLogin(*serve.Context c) (
+  object body = requestJSON(c)
+  string code = normalizeClassCode((body.code ?? "").toStr())
+  object student = loadStudent((body.studentId ?? "").toStr())
+  string failure = "That sign-in did not match. Check with your teacher and try again."
+  if code == "" or student.len == 0 (
+    c.json(401, {ok: false, error: failure})
+    return
+  )
+  object classDoc = loadClass(student.classId.toStr())
+  if classDoc.len == 0 or classDoc.code.toStr() != code or classDoc.archived == true or student.disabled == true (
+    c.json(401, {ok: false, error: failure})
+    return
+  )
+  string studentId = student["_id"].toStr()
+  object checked = checkStudentLoginLocked(c, studentId, body, failure)
+  if checked.ok != true (
+    return
+  )
+  student = checked.student.assert(object)
+  string sessionId = createSession(student.username.toStr(), studentId, true)
+  setAuthCookie(c, sessionId)
+  c.json(200, {
+    ok: true,
+    token: sessionId,
+    username: student.username,
+    displayName: student.displayName,
+    isStudent: true
+  })
+)
+
+def checkStudentLoginLocked(*serve.Context c, string studentId, object body, string failure) object (
+  string lockName = "classroom-login-" ++ studentId
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object student = loadStudent(studentId)
+  if studentLoginLocked(student, timestamp) (
+    c.json(429, {ok: false, code: "login_locked", error: "Too many tries. Ask your teacher to unlock your account, or wait 15 minutes."})
+    return {ok: false}
+  )
+  if !studentCredentialsMatch(student, body) (
+    object next = studentLoginAfterFailure(student, timestamp)
+    student.failedLogins = next.failedLogins
+    student.lockedUntil = next.lockedUntil
+    putDocument(studentDocs, studentId, student)
+    c.json(401, {ok: false, error: failure})
+    return {ok: false}
+  )
+  student.failedLogins = 0
+  student.lockedUntil = 0
+  student.lastLoginAt = timestamp
+  putDocument(studentDocs, studentId, student)
+  return {ok: true, student: student}
+)

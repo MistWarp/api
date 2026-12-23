@@ -1,0 +1,133 @@
+export {
+  handleReportAction
+}
+
+def reportTargetUser(object found) string (
+  string subject = (found.subject ?? "").toStr()
+  if subject != "" (
+    return subject
+  )
+  return reportedContent(found).user.toStr()
+)
+
+def handleReportAction(*serve.Context c) (
+  object body = requestJSON(c)
+  string id = body.id.toStr()
+  string action = body.action.toStr()
+  boolean validAction = action == "dismiss" or action == "unshare_project" or action == "hide_project" or action == "ban_user" or action == "warn_user"
+  if !validAction (
+    c.badRequest("invalid action")
+    return
+  )
+
+  array reports = loadReports()
+  object found = {}
+  boolean hasReport = false
+  for i reports.len (
+    object report = reports[i]
+    if report.id.toStr() == id (
+      found = report
+      hasReport = true
+    )
+  )
+  if !hasReport (
+    c.notFound("report not found")
+    return
+  )
+
+  if action == "hide_project" (
+    string hideReason = moderationReason(body)
+    if hideReason == "" or hideReason.len > 1000 (
+      c.badRequest("tell the creator why their project is hidden")
+      return
+    )
+    auto hideResult = loadProject(found.target.toStr())
+    if !hideResult.ok (
+      c.notFound("project not found")
+      return
+    )
+    hideProjectForModeration(hideResult.project.assert(object), hideReason, contextString(c, "username"))
+  )
+  if action == "unshare_project" (
+    auto res = loadProject(found.target.toStr())
+    if !res.ok (
+      c.notFound("project not found")
+      return
+    )
+    object project = res.project.assert(object)
+    void withdrawProject(project)
+  )
+  if action == "ban_user" (
+    string name = reportTargetUser(found)
+    if name == "" (
+      c.badRequest("can't tell who this report is about")
+      return
+    )
+    if isAdminUser(name) (
+      c.badRequest("cannot ban an admin")
+      return
+    )
+    string banReason = ""
+    if body.contains("reason") and body.reason != null (
+      banReason = body.reason.toStr().strip()
+    )
+    banUser(name, banReason, contextString(c, "username"))
+  )
+  if action == "warn_user" (
+    string name = reportTargetUser(found)
+    if name == "" (
+      c.badRequest("can't tell who this report is about")
+      return
+    )
+    if isAdminUser(name) (
+      c.badRequest("cannot warn an admin")
+      return
+    )
+    string reason = ""
+    if body.contains("reason") and body.reason != null (
+      reason = body.reason.toStr().strip()
+    )
+    if reason == "" (
+      reason = "report " ++ id
+    )
+    setStanding(name, "warning", reason, contextString(c, "username"))
+    if found.type.toStr() == "project" (
+      auto pr = loadProject(found.target.toStr())
+      if pr.ok (
+        object removedProject = pr.project.assert(object)
+        purgeProject(removedProject)
+        deleteProjectCommunityRecords(found.target.toStr())
+        removeProjectFromSpaces(found.target.toStr())
+        clearFeaturedProject(removedProject)
+      )
+    )
+  )
+
+  boolean reportsSaved = markReportActionLocked(id, contextString(c, "username"), action)
+  if !reportsSaved (
+    c.internalError("could not update report")
+    return
+  )
+  if found.type.toStr() == "project" (
+    maybeClearProjectEvidence(found.target.toStr())
+  )
+  closeRoturReport(found, if action == "dismiss" then "dismissed" else "resolved")
+  addNotification(found.reporter.toStr(), contextString(c, "username"), "report_update", {action: action, reportType: found.type})
+  c.json(200, {ok: true})
+)
+
+def markReportActionLocked(string id, string resolvedBy, string action) boolean (
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array currentReports = loadReports()
+  for i currentReports.len (
+    object currentReport = currentReports[i].assert(object)
+    if currentReport.id.toStr() == id (
+      currentReport.resolved = true
+      currentReport.resolvedBy = resolvedBy
+      currentReport.action = action
+      currentReport.resolvedAt = timestamp
+    )
+  )
+  return saveReports(currentReports)
+)

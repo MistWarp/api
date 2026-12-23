@@ -1,0 +1,61 @@
+export {
+  handleAdminStorageStats,
+  handleAdminSyncR2StorageStats
+}
+
+def localRuntimeStorageStats() object (
+  string encoded = runtimeinfo.StatsJSON("data")
+  auto parsed = json.parse(encoded, {type: "object"})
+  if parsed.isErr() (
+    return {bytes: 0, diskTotalBytes: 0, diskFreeBytes: 0, types: {}, memory: {heapBytes: 0, systemBytes: 0, stackBytes: 0, goroutines: 0}}
+  )
+  return parsed.unwrap().assert(object)
+)
+
+def aggregateStorageObjects(object objects) object (
+  object types = {assets: 0, history: 0, projectData: 0, database: 0, cache: 0, thumbnails: 0, other: 0}
+  number total = 0
+  array keys = objects.getKeys()
+  for i keys.len (
+    object item = objects[keys[i].toStr()].assertElse(object, {})
+    string kind = item.type.toStr()
+    if !types.contains(kind) (
+      kind = "other"
+    )
+    number size = item.size.toNum()
+    types[kind] = types[kind].toNum() + size
+    total += size
+  )
+  return {bytes: total, objects: keys.len, types: types}
+)
+
+def adminStorageStats() object (
+  object local = localRuntimeStorageStats()
+  object inventorySync = syncR2StorageInventory(false)
+  auto r2Loaded = readFile(r2StorageIndexFile)
+  object r2Data = if r2Loaded.ok then r2Loaded.data.assertElse(object, {}) else {}
+  object r2Objects = if r2Data.contains("objects") then r2Data.objects.assertElse(object, {}) else {}
+  object r2 = aggregateStorageObjects(r2Objects)
+  array queuedItems = loadR2UploadQueue()
+  object queuedObjects = {}
+  for i queuedItems.len (
+    object item = queuedItems[i].assertElse(object, {})
+    queuedObjects[item.key.toStr()] = item
+  )
+  object queued = aggregateStorageObjects(queuedObjects)
+  number r2SyncedAt = if r2Data.contains("syncedAt") then r2Data.syncedAt.toNum() else 0
+  return {local: local, r2: r2, queued: queued, r2Configured:!r2Local, r2SyncedAt: r2SyncedAt, inventorySync: inventorySync}
+)
+
+def handleAdminStorageStats(*serve.Context c) (
+  c.json(200, {ok: true, storage: adminStorageStats()})
+)
+
+def handleAdminSyncR2StorageStats(*serve.Context c) (
+  object res = syncR2StorageInventory(true)
+  if !res.ok (
+    c.json(502, {ok: false, error: res.error})
+    return
+  )
+  c.json(200, {ok: true, storage: adminStorageStats()})
+)

@@ -6,7 +6,11 @@ mistwarp-api is the OSL backend behind https://api.mistwarp.org/v1, for the Mist
 
 - `main.osl` only composes the app: it imports every domain, runs startup and migrations, registers routes and starts the server. Don't put features in it.
 - `src/<domain>/` holds everything else (config, core, http, auth, storage, projects, history, git, games, realtime, community, admin, classroom, rotur). The [Backend Overview](https://mistwarp.org/docs/backend/overview/) describes what each owns.
-- Each file has an `export {...}` block after its imports, listing what other directories may use; anything not listed is private. Keep exports minimal.
+- Inside a domain, each resource gets its own folder (`src/projects/uploads/`, `src/community/news/`) and each file does one job, named for it in lowercase with underscores. The folder already gives the context, so don't repeat it in the filename. Aim for under 250 lines.
+- Every folder is its own OSL module, and importing a folder doesn't import its subfolders. A domain's `index.osl` imports them, so add new folders there.
+- Handlers read the request, check access, call an operation and answer. When two handlers make the same change, put it in one operation and call it from both: `withdrawProject` in `src/projects/access/withdraw.osl` makes a project private for unsharing, blocked extensions and reports alike.
+- A class built with a literal (`ForkRequest{...}`) has to be declared in the same file as the literal.
+- Each file has an `export {...}` block after its imports, listing what other folders may use; anything not listed is private. Keep exports minimal.
 - A domain registers its routes in its own `routes.osl` (`registerXRoutes(api)`). Global caches live next to the code that uses them. Tests sit beside their source as `<name>.test.osl`.
 
 ## The /v1 contract

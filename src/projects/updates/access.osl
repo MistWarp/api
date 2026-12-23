@@ -1,0 +1,33 @@
+export {}
+
+def canEditProjectWith(*serve.Context c, object project, UpdateLookups lookups) boolean (
+  if !contextBool(c, "authenticated") (
+    return false
+  )
+  if contextBool(c, "isAdmin") or lookupOrgContentAccess(lookups, c, project) == "yes" (
+    return true
+  )
+  string role = projectRole(project, contextString(c, "username"))
+  return role == "owner" or role == "maintainer"
+)
+
+def updateScopeRefusal(*serve.Context c, object project, object body) Refusal (
+  if isEditorSession(c) and !editorProjectUpdateAllowed(body.getKeys()) (
+    return editorScopeRefusal("Open MistWarp to do this.")
+  )
+  if isStudentUserId((project.ownerId ?? "").toStr()) and !contextBool(c, "isAdmin") and !studentProjectUpdateAllowed(body.getKeys()) (
+    return refuseWithBody(403, {ok: false, code: "student_restricted", error: "Class work can only change its title, description, instructions, notes and credits."})
+  )
+  return noRefusal()
+)
+
+def ownerOrAdminRefusal(*serve.Context c, object project, UpdateLookups lookups, string message) Refusal (
+  if contextBool(c, "isAdmin") or projectRole(project, contextString(c, "username")) == "owner" (
+    return noRefusal()
+  )
+  string access = lookupOrgContentAccess(lookups, c, project)
+  if access == "unavailable" (
+    return roturUnavailableRefusal(project.owner.toStr())
+  )
+  return if access == "yes" then noRefusal() else refuse(403, message)
+)

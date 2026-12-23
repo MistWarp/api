@@ -1,0 +1,104 @@
+export {
+  awardContributionBounty,
+  projectCommerceSplits
+}
+
+def addCommerceSplit(object totals, string username, number basisPoints) (
+  string normalized = normalizeUsername(username)
+  if normalized == "" or basisPoints <= 0 (
+    return
+  )
+  number current = 0
+  if totals.contains(normalized) (
+    current = totals[normalized].toNum()
+  )
+  totals[normalized] = current + basisPoints
+)
+
+def projectCommerceSplits(object project) array (
+  object totals = {}
+  number platformPoints = mistwarpBenefitsForProject(project).salesFeeBasisPoints.toNum().toInt()
+  if platformPoints < 0 (
+    platformPoints = 0
+  )
+  if platformPoints > 5000 (
+    platformPoints = 5000
+  )
+  string platformUser = ""
+  if platformPoints > 0 (
+    platformUser = mistwarpFeeAccount()
+    if platformUser == "" (
+      return []
+    )
+  )
+  number allocated = 0
+  if platformPoints > 0 (
+    addCommerceSplit(totals, platformUser, platformPoints)
+    allocated = platformPoints
+  )
+  if project.contains("collaborators") and project.collaborators != null (
+    array collaborators = project.collaborators.assert(array)
+    for i collaborators.len (
+      object collaborator = collaborators[i].assert(object)
+      number share = 0
+      if collaborator.contains("share") and collaborator.share != null (
+        share = (collaborator.share.toNum() * 100).toInt()
+      )
+      if share > 0 and allocated + share <= 9000 (
+        addCommerceSplit(totals, collaborator.username.toStr(), share)
+        allocated += share
+      )
+    )
+  )
+
+  if project.contains("remixParent") and project.remixParent.toStr() != "" (
+    number remixPoints = 1000
+    if project.contains("remixShare") and project.remixShare != null (
+      remixPoints = (project.remixShare.toNum() * 100).toInt()
+    )
+    auto parentResult = loadProject(project.remixParent.toStr())
+    if parentResult.ok and remixPoints > 0 and allocated + remixPoints <= 9000 (
+      addCommerceSplit(totals, parentResult.project.owner.toStr(), remixPoints)
+      allocated += remixPoints
+    )
+  )
+
+  addCommerceSplit(totals, project.owner.toStr(), 10000 - allocated)
+  array res = []
+  array usernames = totals.getKeys()
+  for i usernames.len (
+    string username = usernames[i].toStr()
+    res.append({username: username, basis_points: totals[username].toNum().toInt()})
+  )
+  return res
+)
+
+def ownerAmountFromSplits(object project, number amount, array splits) number (
+  string owner = normalizeUsername(project.owner.toStr())
+  for i splits.len (
+    object split = splits[i].assert(object)
+    if normalizeUsername(split.username.toStr()) == owner (
+      return (amount * split.basis_points.toNum()) / 10000
+    )
+  )
+  return 0
+)
+
+def awardContributionBounty(string bountyId, string projectId, string recipient) boolean (
+  if bountyId == "" or commerceServiceKey == "" (
+    return false
+  )
+  object response = requests.post(
+    roturBase ++ "/v2/commerce/bounties/" ++ url.escape(bountyId) ++ "/service-award",
+    {
+      headers: {"X-Commerce-Key": commerceServiceKey, "Content-Type": "application/json"},
+      body: json.stringify({
+        source: "mistwarp",
+        recipient: recipient,
+        resource_type: "project",
+        resource_id: projectId
+      })
+    }
+  ).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  return response.status == 200
+)

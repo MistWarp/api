@@ -1,0 +1,83 @@
+export {
+  banUser,
+  handleBanUser,
+  handleListBans,
+  handleUnbanUser,
+  unbanUser
+}
+
+def banUser(string username, string reason, string actor) boolean (
+  string key = normalizeUsername(username)
+  if !isSafePathPart(key) (
+    return false
+  )
+  string rotur = pushRoturBan(username, reason)
+  sync.lock("bans")
+  defer sync.unlock("bans")
+  object data = bansForUpdate()
+  object bans = data.bans
+  object unbans = data.unbans
+  bans[key] = {reason: reason, by: actor, created: timestamp, rotur: rotur}
+  unbans.delete(key)
+  return saveBans(data)
+)
+
+def unbanUser(string username) boolean (
+  string key = normalizeUsername(username)
+  if !cachedBans().bans.assertElse(object, {}).contains(key) (
+    return false
+  )
+  boolean lifted = liftRoturBan(username)
+  sync.lock("bans")
+  defer sync.unlock("bans")
+  object data = bansForUpdate()
+  object bans = data.bans
+  object unbans = data.unbans
+  bans.delete(key)
+  unbans[key] = {at: timestamp, lifted: lifted}
+  return saveBans(data)
+)
+
+def handleBanUser(*serve.Context c) (
+  object body = requestJSON(c)
+  string name = body.username.toStr()
+  string reason = ""
+  if body.contains("reason") and body.reason != null (
+    reason = body.reason.toStr().strip()
+  )
+  if normalizeUsername(name) == "" (
+    c.badRequest("username is required")
+    return
+  )
+  if isAdminUser(name) (
+    c.badRequest("cannot ban an admin")
+    return
+  )
+  if !banUser(name, reason, contextString(c, "username")) (
+    c.badRequest("could not ban that user")
+    return
+  )
+  c.json(200, {ok: true})
+)
+
+def handleUnbanUser(*serve.Context c) (
+  object body = requestJSON(c)
+  if !unbanUser(body.username.toStr()) (
+    c.notFound("that user is not banned")
+    return
+  )
+  c.json(200, {ok: true})
+)
+
+def handleListBans(*serve.Context c) (
+  object data = loadBans()
+  object bans = data.bans
+  array keys = bans.getKeys()
+  array out = []
+  for i keys.len (
+    string key = keys[i].toStr()
+    object ban = bans[key]
+    out.append({username: key, reason: ban.reason, by: ban.by, created: ban.created})
+  )
+  c.json(200, {ok: true, bans: out})
+)

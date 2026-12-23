@@ -1,0 +1,76 @@
+export {
+  pullCommentKey,
+  pullDocument
+}
+
+def pullDocument(string targetId, string index) object (
+  return (pullDocs.findById(targetId ++ ":" ++ index) ?? {})
+)
+
+def pullCommentKey(object pull) string (
+  return "pull-" ++ pull.targetProjectId.toStr() ++ "-" ++ pull.index.toStr()
+)
+
+def commitsAfter(array commits, string stopSha, number created) array (
+  array newer = []
+  boolean reachedStop = false
+  for i commits.len (
+    object commit = commits[i].assert(object)
+    if stopSha != "" and commit.sha.toStr() == stopSha (
+      reachedStop = true
+    ) else if !reachedStop (
+      boolean include = stopSha != ""
+      if !include and commit.contains("date") and commit.date != null (
+        include = commit.date.toNum() >= created
+      )
+      if include (
+        newer.append(commit)
+      )
+    )
+  )
+  return newer
+)
+
+def commitsNotIn(array commits, array excluded) array (
+  array excludedShas = []
+  for i excluded.len (
+    excludedShas.append(excluded[i].assert(object).sha.toStr())
+  )
+  array unique = []
+  for i commits.len (
+    object commit = commits[i].assert(object)
+    if !excludedShas.contains(commit.sha.toStr()) (
+      unique.append(commit)
+    )
+  )
+  return unique
+)
+
+def pullResponse(object pull) object (
+  number commentCount = storedPullCommentCount(pull)
+  if commentCount < 0 (
+    commentCount = loadComments(pullCommentKey(pull)).len
+  )
+  return {
+    id: pull["_id"],
+    index: pull.index,
+    title: pull.title,
+    body: pull.body,
+    state: pull.state,
+    user: pull.author,
+    sourceOwner: pull.sourceOwner,
+    sourceProjectId: pull.sourceProjectId,
+    sourceTitle: pull.sourceTitle,
+    targetProjectId: pull.targetProjectId,
+    baseCommit: pull.baseCommit,
+    headCommit: pull.headCommit,
+    targetHead: pull.targetHead,
+    baseBranch: pull.targetBranch,
+    headBranch: pull.sourceBranch,
+    created: pull.created,
+    updated: pull.updated,
+    merged: pull.state.toStr() == "merged",
+    mergedCommit: pull.mergedCommit,
+    commentCount: commentCount
+  }
+)

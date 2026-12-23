@@ -1,0 +1,83 @@
+export {
+  handleFollowUser,
+  handleGetUserFollowers,
+  handleGetUserFollowing,
+  handleUnfollowUser
+}
+
+def handleFollowUser(*serve.Context c) (
+  string actor = contextString(c, "username")
+  string target = c.param("name")
+  string actorKey = normalizeUsername(actor)
+  string targetKey = normalizeUsername(target)
+  if actorKey == targetKey (
+    c.badRequest("cannot follow yourself")
+    return
+  )
+  if !profileExists(target) (
+    c.notFound("user not found")
+    return
+  )
+  if usersAreBlocked(actor, target) (
+    c.forbidden("this user cannot be followed")
+    return
+  )
+
+  object targetProfile = loadProfile(target)
+  array followers = targetProfile.followers.assert(array)
+  boolean wasFollowing = followers.contains(actorKey)
+  if !wasFollowing (
+    followers.append(actorKey)
+    targetProfile.followers = followers
+    saveProfile(targetProfile)
+  )
+
+  object actorProfile = loadProfile(actor)
+  array following = actorProfile.following.assert(array)
+  if !following.contains(targetKey) (
+    following.append(targetKey)
+    actorProfile.following = following
+    saveProfile(actorProfile)
+  )
+
+  if !wasFollowing (
+    addNotification(target, actor, "follow", {})
+  )
+
+  c.json(200, {ok: true})
+)
+
+def handleUnfollowUser(*serve.Context c) (
+  string actor = contextString(c, "username")
+  string target = c.param("name")
+  string actorKey = normalizeUsername(actor)
+  string targetKey = normalizeUsername(target)
+
+  if profileExists(target) (
+    object targetProfile = loadProfile(target)
+    array followers = targetProfile.followers.assert(array)
+    if followers.contains(actorKey) (
+      targetProfile.followers = removeString(followers, actorKey)
+      saveProfile(targetProfile)
+    )
+  )
+
+  object actorProfile = loadProfile(actor)
+  array following = actorProfile.following.assert(array)
+  if following.contains(targetKey) (
+    actorProfile.following = removeString(following, targetKey)
+    saveProfile(actorProfile)
+  )
+
+  c.json(200, {ok: true})
+)
+
+def handleGetUserFollowers(*serve.Context c) (
+  object profile = loadProfile(c.param("name"))
+  c.json(200, {ok: true, users: profile.followers.assert(array)})
+)
+
+def handleGetUserFollowing(*serve.Context c) (
+  object profile = loadProfile(c.param("name"))
+  c.json(200, {ok: true, users: profile.following.assert(array)})
+)

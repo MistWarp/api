@@ -1,0 +1,139 @@
+export {
+  handleGetMe,
+  handleLogout,
+  handleRoturAuth
+}
+
+def handleRoturAuth(*serve.Context c) (
+  string validator = (c.query("v") ?? "")
+  if validator == "" (
+    c.json(401, {ok: false, error: "missing validator"})
+    return
+  )
+
+  array keys = [roturAppKey]
+  if roturClientId != "" (
+    keys = [roturClientId, roturAppKey]
+  )
+  object data = {}
+  for i keys.len (
+    object resp = requests.get(roturBase ++ "/validate?key=" ++ url.escape(keys[i].toStr()) ++ "&v=" ++ url.escape(validator)).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+    number status = (resp.status ?? 0).toNum().toInt()
+    if status < 200 or status >= 300 (
+      c.json(401, {ok: false, error: "failed to validate token"})
+      return
+    )
+    auto parsed = json.parse(resp.body, {type: "object"})
+    if parsed.isErr() (
+      c.json(401, {ok: false, error: "invalid response from rotur"})
+      return
+    )
+    data = parsed.unwrap().assert(object)
+    if (data.code ?? "").toStr() != "invalid_validator" (
+      break
+    )
+  )
+
+  if data.valid != true (
+    string code = (data.code ?? "").toStr()
+    if code != "" and code != "invalid_validator" (
+      object refusal = {ok: false, code: code, error: (data.error ?? "Rotur refused this sign-in.").toStr(), redirectUrl: (data.redirect_url ?? "https://rotur.dev/me").toStr()}
+      if (data.reason ?? "").toStr() != "" (
+        refusal.reason = data.reason.toStr()
+      )
+      if (data.until ?? 0).toNum() > 0 (
+        refusal.until = data.until.toNum()
+      )
+      c.json(403, refusal)
+      return
+    )
+    c.json(401, {ok: false, error: "rotur rejected the login validator", redirectUrl: "https://rotur.dev"})
+    return
+  )
+
+  string madeBy = (data.app ?? "").toStr()
+  if roturClientId != "" and madeBy.startsWith("app_") and madeBy != roturClientId (
+    c.json(401, {ok: false, error: "this sign-in was made for another app", redirectUrl: "https://rotur.dev"})
+    return
+  )
+
+  string userId = data.id.toStr()
+  string username = data.username.toStr()
+  boolean minor = roturReportsMinor(data)
+
+  ensureUserIdentity(userId, username)
+
+  if isBannedUser(username) (
+    string reason = banReasonFor(username)
+    string banError = "This account is banned from MistWarp."
+    if reason != "" (
+      banError = "This account is banned from MistWarp: " ++ reason
+    )
+    c.json(403, {ok: false, code: "banned", error: banError, redirectUrl: "https://rotur.dev/me"})
+    return
+  )
+
+  object profile = loadProfile(username)
+  profile.userId = userId
+  profile.username = username
+  profile.minor = minor
+  saveProfile(profile)
+
+  string sessionId = createSession(username, userId, minor)
+  setAuthCookie(c, sessionId)
+
+  c.json(200, {
+    ok: true,
+    token: sessionId,
+    username: username,
+    isAdmin: isAdminUser(username),
+    minor: minor
+  })
+)
+
+def handleLogout(*serve.Context c) (
+  string token = requestToken(c)
+  if token != "" (
+    deleteSession(token)
+  )
+  clearAuthCookie(c)
+  c.json(200, {ok: true})
+)
+
+def handleGetMe(*serve.Context c) (
+  if !contextBool(c, "authenticated") (
+    c.json(401, {ok: false, error: "not authenticated"})
+    return
+  )
+  string username = contextString(c, "username")
+  if contextBool(c, "isStudent") (
+    object student = loadStudent(contextString(c, "userId"))
+    c.json(200, {
+      ok: true,
+      username: username,
+      displayName: student.displayName,
+      created: student.createdAt,
+      isAdmin: false,
+      isStudent: true,
+      minor: true,
+      classId: student.classId,
+      standing: "good"
+    })
+    return
+  )
+  object profile = loadProfile(username)
+  number created = 0
+  if profile.contains("created") and profile.created != null (
+    created = profile.created.toNum()
+  )
+  c.json(200, {
+    ok: true,
+    username: username,
+    created: created,
+    bio: profile.bio,
+    featuredProject: profile.featuredProject,
+    isAdmin: contextBool(c, "isAdmin"),
+    minor: contextBool(c, "isMinor") or profileIsMinor(profile),
+    standing: standingLevel(username)
+  })
+)

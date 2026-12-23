@@ -1,0 +1,82 @@
+export {
+  handleGetPull,
+  handleGetPullTimeline,
+  handleListPulls
+}
+
+def handleListPulls(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  array stored = pullDocs.where("targetProjectId", "==", c.param("id")).sort("created", "desc").limit(200).all()
+  array pulls = []
+  for i stored.len (
+    pulls.append(pullResponse(stored[i].assert(object)))
+  )
+  c.json(200, {ok: true, pulls: pulls})
+)
+
+def handleGetPull(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 (
+    c.notFound("pull request not found")
+    return
+  )
+  auto targetResult = loadProject(pull.targetProjectId.toStr())
+  if !targetResult.ok or !canViewProject(targetResult.project.assert(object), c) (
+    c.notFound("pull request not found")
+    return
+  )
+  object response = pullResponse(pull)
+  object target = targetResult.project.assert(object)
+  auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+  object source = if sourceResult.ok then sourceResult.project.assert(object) else {}
+  response.canClose = canClosePullWithSource(pull, target, source, c)
+  response.canInspect = canInspectPullWithSource(pull, target, source, c)
+  response.baseBranchMissing = pullTargetBranchRefusalCode(pullTargetBranch(pull), projectCurrentBranch(target), projectBranchNames(target)) == "target_branch_missing"
+  if response.canInspect == true and source.len > 0 (
+    response.headCommit = livePullHead(pull, source)
+  )
+  response.canMerge = canEditProject(target, c) and response.canInspect == true
+  c.json(200, {ok: true, pull: response})
+)
+
+def handleGetPullTimeline(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 (
+    c.notFound("pull request not found")
+    return
+  )
+  auto targetResult = loadProject(pull.targetProjectId.toStr())
+  auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+  if !targetResult.ok or !sourceResult.ok or !canViewProject(targetResult.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object target = targetResult.project.assert(object)
+  object source = sourceResult.project.assert(object)
+  array comments = loadComments(pullCommentKey(pull))
+  for i comments.len (
+    comments[i] = commentResponse(comments[i].assert(object), contextString(c, "username"))
+  )
+  array sourceCommits = []
+  array targetCommits = []
+  if canInspectPullWithSource(pull, target, source, c) (
+    array targetHistory = projectVersionHistory(target).commits.assert(array)
+    sourceCommits = commitsAfter(projectVersionHistory(source).commits.assert(array), pull.baseCommit.toStr(), pull.created.toNum())
+    sourceCommits = commitsNotIn(sourceCommits, targetHistory)
+    targetCommits = commitsAfter(targetHistory, pull.targetHead.toStr(), pull.created.toNum())
+  )
+  c.json(200, {
+    ok: true,
+    comments: comments,
+    commits: sourceCommits,
+    targetCommits: targetCommits
+  })
+)

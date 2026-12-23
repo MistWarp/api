@@ -1,0 +1,97 @@
+import "./snapshots.osl"
+
+export {
+  assetObjectKey,
+  contentTypeForExt,
+  localBlobPath,
+  projectJsonIsGzip,
+  projectJsonKey,
+  stagingJsonPath
+}
+
+def projectJsonKey(string id) string (
+  return "projects/" ++ id ++ "/project.json"
+)
+
+def projectWorkspaceKey(string id) string (
+  return "projects/" ++ id ++ "/project.mwp"
+)
+
+def assetObjectKey(string md5ext) string (
+  return "assets/" ++ md5ext
+)
+
+def stagingJsonPath(string id) string (
+  return stagingDir ++ id ++ ".json"
+)
+
+def projectJsonIsGzip(object project) boolean (
+  return project.contains("jsonGzip") and project.jsonGzip == true
+)
+
+def contentTypeForExt(string ext) string (
+  object types = {
+    "json": "application/json",
+    "zip": "application/zip",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "svg": "image/svg+xml",
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "ogg": "audio/ogg",
+    "ttf": "font/ttf",
+    "otf": "font/otf",
+    "woff": "font/woff",
+    "woff2": "font/woff2"
+  }
+  string lower = ext.toLower()
+  if types.contains(lower) (
+    return types[lower].toStr()
+  )
+  return "application/octet-stream"
+)
+
+def localBlobPath(string key) string (
+  return localBlobsDir ++ key
+)
+
+def isSafeBlobKey(string key) boolean (
+  if key.contains("..") or key.contains("\\") or key.startsWith("/") (
+    return false
+  )
+  if key.startsWith("assets/") (
+    string name = key.replace("assets/", "")
+    return isValidMd5Ext(name)
+  )
+  if key.startsWith("backpack/") (
+    return isValidBackpackKey(key)
+  )
+  if regex.match("^project-json/[a-f0-9]{64}\\.json\\.gz$", key) (
+    return true
+  )
+  if regex.match("^project-workspaces/[a-f0-9]{64}\\.mwp$", key) (
+    return true
+  )
+  return regex.match("^projects/[A-Za-z0-9]+/project\\.json$", key)
+)
+
+def contentTypeForKey(string key) string (
+  array parts = key.split(".")
+  return contentTypeForExt(parts[parts.len].toStr())
+)
+
+def parentDirOf(string path) string (
+  array parts = path.split("/")
+  string dir = ""
+  for i parts.len - 1 (
+    if i == 1 (
+      dir = parts[1].toStr()
+    ) else (
+      dir ++= "/" ++ parts[i].toStr()
+    )
+  )
+  return dir
+)

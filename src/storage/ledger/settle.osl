@@ -1,0 +1,138 @@
+export {
+  storageSettle,
+  storageSettleLoop,
+  storageSettleProject,
+  storageSettleSoon
+}
+
+*cache.Cache storageSettleQueued = cache.new({capacity: 100000, ttl: 60000})
+
+def storageSettle(string userId, object hold) (
+  if !usesRoturStorage(userId) or !ledgerReady() (
+    return
+  )
+  string lockName = "storage-ledger-" ++ userId
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object totals = ownerStorageTotals(userId, {})
+  settleTotalsLocked(userId, totals, hold)
+)
+
+def settleTotalsLocked(string userId, object totals, object hold) (
+  object listed = ledgerCounted(userId)
+  if !listed.ok (
+    return
+  )
+  object counted = listed.objects
+  array reservations = (hold.reservations ?? []).assertElse(array, [])
+  for i reservations.len (
+    object reservation = reservations[i].assertElse(object, {})
+    string kind = reservation.kind.toStr()
+    number bytes = min(totals[kind].toNum(), reservation.bytes.toNum())
+    if bytes > 0 and ledgerCommit(userId, reservation.id.toStr(), bytes) (
+      counted[kind] = bytes
+    ) else (
+      ledgerRelease(userId, reservation.id.toStr())
+    )
+  )
+  array changes = ledgerChanges(counted, totals)
+  for i changes.len (
+    object change = changes[i].assertElse(object, {})
+    string kind = change.kind.toStr()
+    number bytes = change.bytes.toNum()
+    if bytes == 0 (
+      void ledgerRemove(userId, {objects: [kind]})
+    ) else (
+      string id = "settle-" ++ randomString(20) ++ "-" ++ kind
+      object held = ledgerReserve(userId, id, kind, bytes, 0)
+      if held.ok (
+        void ledgerCommit(userId, id, bytes)
+      ) else if held.status == 413 (
+        log "[ledger] " ++ userId ++ " stores more than their Rotur storage allows; " ++ kind ++ " stays at what was counted"
+      )
+    )
+  )
+)
+
+def storageSettleSoon(string userId) (
+  if !usesRoturStorage(userId) or !ledgerReady() (
+    return
+  )
+  if !queueStorageSettleLocked(userId) (
+    thread.new(settleQueued, userId)
+  )
+)
+
+def queueStorageSettleLocked(string userId) boolean (
+  sync.lock("storage-settle-queue")
+  defer sync.unlock("storage-settle-queue")
+  boolean queued = storageSettleQueued.has(userId)
+  if !queued (
+    storageSettleQueued.set(userId, true)
+  )
+  return queued
+)
+
+def settleQueued(string userId) (
+  wait 2
+  forgetStorageSettleLocked(userId)
+  storageSettle(userId, noStorageHold())
+)
+
+def forgetStorageSettleLocked(string userId) (
+  sync.lock("storage-settle-queue")
+  defer sync.unlock("storage-settle-queue")
+  storageSettleQueued.delete(userId)
+)
+
+def storageSettleProject(object project) (
+  storageSettleSoon(projectOwnerId(project))
+)
+
+def settleEveryoneOnce() number (
+  if !ledgerReady() (
+    return 0
+  )
+  object totals = everyoneStorageTotals()
+  object zero = {projects: 0, assets: 0, backpack: 0}
+  array people = totals.getKeys()
+  array known = loadUserIds().users.assertElse(object, {}).getKeys()
+  for i known.len (
+    if !people.contains(known[i].toStr()) (
+      people.append(known[i].toStr())
+    )
+  )
+  number settled = 0
+  for i people.len (
+    string userId = people[i].toStr()
+    if usesRoturStorage(userId) and settleChangedLocked(userId, (totals[userId] ?? zero).assertElse(object, zero)) (
+      settled += 1
+    )
+  )
+  return settled
+)
+
+def settleChangedLocked(string userId, object mine) boolean (
+  string lockName = "storage-ledger-" ++ userId
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object listed = ledgerCounted(userId)
+  if listed.ok and ledgerChanges(listed.objects, mine).len > 0 (
+    settleTotalsLocked(userId, ownerStorageTotals(userId, {}), noStorageHold())
+    return true
+  )
+  return false
+)
+
+def storageSettleLoop() (
+  wait 120
+  while true (
+    result pass = try(settleEveryoneOnce())
+    if pass.isErr() (
+      log "[ledger] settling everyone failed: " ++ pass.unwrapErr().toStr()
+    ) else if pass.unwrap() > 0 (
+      log "[ledger] brought " ++ pass.unwrap().toStr() ++ " people's Rotur storage in line with what MistWarp stores"
+    )
+    wait 21600
+  )
+)

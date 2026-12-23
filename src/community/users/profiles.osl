@@ -1,0 +1,172 @@
+export {
+  handleGetUser,
+  handleSearchUsers,
+  handleUpdateProfile,
+  usernameIsMinor
+}
+
+def usernameIsMinor(string username) boolean (
+  return profileIsMinor(loadProfile(username))
+)
+
+def handleGetUser(*serve.Context c) (
+  string name = c.param("name")
+  string key = normalizeUsername(name)
+  if isBannedUser(name) (
+    c.json(200, {ok: true, username: name, banned: true, projects: []})
+    return
+  )
+  if isSafePathPart(key) and !fs.exists(usersDir ++ key ++ ".json") (
+    discoverUserIdentity(name)
+  )
+  boolean exists = profileExists(name)
+  object profile = loadProfile(name)
+  array followers = profile.followers.assert(array)
+  array following = profile.following.assert(array)
+  string viewer = normalizeUsername(contextString(c, "username"))
+  object viewerSafety = {blocked: [], muted: []}
+  if contextBool(c, "authenticated") and viewer != "" (
+    viewerSafety = loadSafety(viewer)
+  )
+  number projectLimit = 24
+  array listedProjects = projectsVisibleTo(ownerIndexEntries(name, false), c)
+  number projectTotal = listedProjects.len
+  array projects = paginate(listedProjects, 0, projectLimit)
+  string featuredId = profile.featuredProject.toStr()
+  if featuredId != "" (
+    boolean featuredIncluded = false
+    for i projects.len (
+      if projects[i].id.toStr() == featuredId (
+        featuredIncluded = true
+      )
+    )
+    if !featuredIncluded (
+      object featured = (projectSearchDocs.findById(featuredId) ?? {})
+      if featured.len > 0 and featured.shared == true and featured.ownerKey.toStr() == key and projectsVisibleTo([featured], c).len > 0 (
+        projects.append(featured)
+      )
+    )
+  )
+
+  boolean commentsOff = effectiveProfileCommentsOff(profile)
+  boolean recentActivityVisible = effectiveShowRecentActivity(profile)
+  boolean ownsProfile = isViewerOwner(c, name)
+  array recentActivity = []
+  if recentActivityVisible or ownsProfile (
+    recentActivity = mostPlayedProjectActivity(profile.username.toStr(), c, 6)
+  )
+  c.json(200, {
+    ok: true,
+    exists: exists or projectTotal > 0,
+    banned: false,
+    username: profile.username,
+    bio: profile.bio,
+    featuredProject: profile.featuredProject,
+    followerCount: followers.len,
+    followingCount: following.len,
+    isFollowing: followers.contains(viewer),
+    viewerBlocked: viewerSafety.blocked.assert(array).contains(key),
+    viewerMuted: viewerSafety.muted.assert(array).contains(key),
+    commentsOff: commentsOff,
+    recentActivityVisible: recentActivityVisible,
+    recentActivity: recentActivity,
+    projects: projects,
+    projectTotal: projectTotal,
+    projectOffset: projectLimit
+  })
+)
+
+def handleSearchUsers(*serve.Context c) (
+  string q = normalizeUsername((c.query("q") ?? ""))
+  if q == "" (
+    c.json(200, {ok: true, users: []})
+    return
+  )
+  number limit = clampNumber(c.queryInt("limit", 8), 1, 50)
+  number total = profileSearchDocs.where("usernameKey", "contains", q).count()
+  array found = profileSearchDocs.where("usernameKey", "contains", q).limit(200).all()
+  array ranked = []
+  for i found.len (
+    object profile = found[i].assert(object)
+    if !profileSearchable(profile) or !viewerSeesShadowBanned(profile.username.toStr(), (profile.userId ?? "").toStr(), c) (
+      total -= 1
+      continue
+    )
+    number score = searchMatchScore(profile.username.toStr(), q)
+    ranked.append({rank: searchRank(score, profile.followers.toNum()), profile: profile})
+  )
+  ranked.sortBy("rank", "descending")
+  array page = paginate(ranked, 0, limit)
+  array matches = []
+  for i page.len (
+    object row = page[i].assert(object)
+    object profile = row.profile.assert(object)
+    number projectCount = projectSearchDocs.where("ownerKey", "==", profile.usernameKey).where("shared", "==", true).count()
+    matches.append({username: profile.username, followers: profile.followers, projects: projectCount})
+  )
+  c.json(200, {ok: true, users: matches, total: total})
+)
+
+def handleUpdateProfile(*serve.Context c) (
+  string username = contextString(c, "username")
+  object profile = loadProfile(username)
+  object body = requestJSON(c)
+  boolean changed = false
+
+  if body.contains("bio") (
+    string bio = body.bio.toStr()
+    if bio.len > 300 (
+      c.badRequest("bio too long")
+      return
+    )
+    if profile.bio.toStr() != bio (
+      profile.bio = bio
+      changed = true
+    )
+  )
+
+  if body.contains("featuredProject") (
+    string featured = body.featuredProject.toStr()
+    if featured != profile.featuredProject.toStr() and featured != "" (
+      auto res = loadProject(featured)
+      if !res.ok (
+        c.badRequest("project not found")
+        return
+      )
+      object project = res.project.assert(object)
+      if projectRole(project, username) != "owner" (
+        c.forbidden("not your project")
+        return
+      )
+      if project.shared != true (
+        c.badRequest("share the project before featuring it")
+        return
+      )
+    )
+    if profile.featuredProject.toStr() != featured (
+      profile.featuredProject = featured
+      changed = true
+    )
+  )
+
+  if body.contains("commentsOff") (
+    boolean commentsOff = body.commentsOff == true
+    if !profileHasChoice(profile, "commentsOff") or effectiveProfileCommentsOff(profile) != commentsOff (
+      profile.commentsOff = commentsOff
+      changed = true
+    )
+  )
+
+  if body.contains("showRecentActivity") (
+    boolean showRecentActivity = body.showRecentActivity == true
+    if !profileHasChoice(profile, "showRecentActivity") or effectiveShowRecentActivity(profile) != showRecentActivity (
+      profile.showRecentActivity = showRecentActivity
+      changed = true
+    )
+  )
+
+  if changed (
+    saveProfile(profile)
+  )
+  c.json(200, {ok: true})
+)

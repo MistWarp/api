@@ -1,0 +1,118 @@
+export {
+  handleCreatePullComment,
+  handleDeletePullComment,
+  handleEditPullComment
+}
+
+def handleCreatePullComment(*serve.Context c) (
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 (
+    c.notFound("pull request not found")
+    return
+  )
+  auto res = loadProject(pull.targetProjectId.toStr())
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if usersAreBlocked(contextString(c, "username"), project.owner.toStr()) (
+    c.forbidden("you cannot comment on this pull request")
+    return
+  )
+  object body = requestJSON(c)
+  if !body.contains("content") or body.content == null (
+    c.badRequest("comment content is required")
+    return
+  )
+  object created = createComment(pullCommentKey(pull), contextString(c, "username"), contextString(c, "userId"), body.content.toStr(), "", "comment", 0, "")
+  if !created.ok (
+    c.badRequest(created.error.toStr())
+    return
+  )
+  countCreatedPullCommentLocked(pull)
+  string commenter = contextString(c, "username")
+  object notificationData = {projectId: project.id, projectTitle: project.title, pull: pull.index, commentId: created.comment.id, preview: created.comment.content.toStr()}
+  if normalizeUsername(pull.author.toStr()) != normalizeUsername(commenter) (
+    addNotification(pull.author.toStr(), commenter, "comment", notificationData)
+  )
+  if normalizeUsername(project.owner.toStr()) != normalizeUsername(commenter) and normalizeUsername(project.owner.toStr()) != normalizeUsername(pull.author.toStr()) (
+    notifyContentOwnerExcept(project, commenter, "comment", notificationData, [pull.author.toStr()])
+  )
+  notifyMentions(created.comment.content.toStr(), commenter, [project.owner.toStr(), pull.author.toStr()], notificationData)
+  created.comment = commentResponse(created.comment.assert(object), commenter)
+  c.json(201, created)
+)
+
+def handleDeletePullComment(*serve.Context c) (
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 (
+    c.notFound("pull request not found")
+    return
+  )
+  auto res = loadProject(pull.targetProjectId.toStr())
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  object deleted = deleteComment(pullCommentKey(pull), c.param("cid"), contextString(c, "username"), projectModerator(project, c), contextBool(c, "isAdmin"))
+  if !deleted.ok (
+    c.json(deleted.status.toInt(), {ok: false, error: deleted.error})
+    return
+  )
+  countDeletedPullCommentLocked(pull, deleted.removed.toNum())
+  c.json(200, {ok: true})
+)
+
+def countCreatedPullCommentLocked(object pull) (
+  string lockName = "pull-comment-count:" ++ pull["_id"].toStr()
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object latestPull = pullDocument(pull.targetProjectId.toStr(), pull.index.toStr())
+  if latestPull.len > 0 (
+    number storedCount = storedPullCommentCount(latestPull)
+    number actualCount = 0
+    if storedCount < 0 (
+      actualCount = loadComments(pullCommentKey(latestPull)).len
+    )
+    latestPull.commentCount = pullCommentCountAfterCreate(latestPull, actualCount)
+    putDocument(pullDocs, latestPull["_id"].toStr(), latestPull)
+  )
+)
+
+def countDeletedPullCommentLocked(object pull, number removed) (
+  string lockName = "pull-comment-count:" ++ pull["_id"].toStr()
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object latestPull = pullDocument(pull.targetProjectId.toStr(), pull.index.toStr())
+  if latestPull.len > 0 (
+    number storedCount = storedPullCommentCount(latestPull)
+    number actualCount = 0
+    if storedCount < 0 (
+      actualCount = loadComments(pullCommentKey(latestPull)).len
+    )
+    latestPull.commentCount = pullCommentCountAfterDelete(latestPull, removed, actualCount)
+    putDocument(pullDocs, latestPull["_id"].toStr(), latestPull)
+  )
+)
+
+def handleEditPullComment(*serve.Context c) (
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 (
+    c.notFound("pull request not found")
+    return
+  )
+  object body = requestJSON(c)
+  if !body.contains("content") or body.content == null (
+    c.badRequest("comment content is required")
+    return
+  )
+  object edited = editComment(pullCommentKey(pull), c.param("cid"), contextString(c, "username"), body.content.toStr())
+  if !edited.ok (
+    c.json(edited.status.toInt(), {ok: false, error: edited.error})
+    return
+  )
+  edited.comment = commentResponse(edited.comment.assert(object), contextString(c, "username"))
+  c.json(200, edited)
+)

@@ -1,0 +1,91 @@
+export {
+  handleRemixProject
+}
+
+def handleRemixProject(*serve.Context c) (
+  warmProjectOrgAccess(c.param("id"), c)
+  object benefits = mistwarpBenefitsForUserId(contextString(c, "userId"))
+  object body = requestJSON(c)
+  string forkId = generateId()
+  for attempt 3 (
+    if !remixProjectOnce(c, body, benefits, forkId) (
+      return
+    )
+  )
+  c.json(409, {ok: false, code: "project_changed", error: "The project changed while it was being remixed. Try again."})
+)
+
+def remixProjectOnce(*serve.Context c, object body, object benefits, string forkId) boolean (
+  UpdateLookups lookups = UpdateLookups()
+  ForkOutcome outcome = ForkOutcome()
+  defer (
+    releaseStorageHolds(lookups, outcome.keptHoldKey)
+  )
+  holdRemixStorage(c, body, benefits, forkId, lookups)
+  lookups.replay = true
+  runLocked(projectSaveLock(c.param("id")), def() -> (
+    remixProjectLocked(c, body, benefits, forkId, lookups, outcome)
+  ))
+  if lookups.missed (
+    return true
+  )
+  finishRemix(c, outcome)
+  return false
+)
+
+def holdRemixStorage(*serve.Context c, object body, object benefits, string forkId, UpdateLookups lookups) (
+  if !usesRoturStorage(contextString(c, "userId")) (
+    return
+  )
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    return
+  )
+  object parent = res.project.assert(object)
+  if isRefused(remixRefusal(c, parent)) (
+    return
+  )
+  void prepareFork(parent, remixForkRequest(c, body, benefits, forkId, parent), lookups)
+)
+
+def remixProjectLocked(*serve.Context c, object body, object benefits, string forkId, UpdateLookups lookups, ForkOutcome outcome) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    outcome.refusal = refuse(404, "project not found")
+    return
+  )
+  object parent = res.project.assert(object)
+  outcome.refusal = remixRefusal(c, parent)
+  if isRefused(outcome.refusal) (
+    return
+  )
+  forkProjectWith(parent, remixForkRequest(c, body, benefits, forkId, parent), lookups, outcome)
+)
+
+def remixRefusal(*serve.Context c, object parent) Refusal (
+  if !canViewProject(parent, c) (
+    return refuse(404, "project not found")
+  )
+  if !canRemixProject(parent, c) (
+    return refuse(403, "this project cannot be remixed")
+  )
+  return noRefusal()
+)
+
+def finishRemix(*serve.Context c, ForkOutcome outcome) (
+  if refused(c, outcome.refusal) (
+    return
+  )
+  if outcome.forked.ok != true (
+    forkFailureResponse(c, outcome.forked)
+    return
+  )
+  object project = outcome.forked.project.assert(object)
+  c.json(201, {
+    ok: true,
+    id: project.id,
+    projectJsonUrl: projectJsonUrlFor(project),
+    assetsBase: assetsBaseUrl(),
+    assetsMirrorBase: projectAssetsMirrorBaseUrl(project)
+  })
+)

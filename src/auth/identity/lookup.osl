@@ -1,0 +1,102 @@
+export {
+  discoverUserIdentity,
+  discoverUserIdentityOutcome,
+  refreshUsernameForId,
+  roturServiceOptions,
+  usernameForId
+}
+
+*cache.Cache identityRefreshCache = cache.new({capacity: 10000, ttl: 300000})
+
+number roturRequestTimeoutSeconds = 10
+
+def roturServiceOptions() object (
+  if mistwarpRoturToken == "" (
+    return {timeout: roturRequestTimeoutSeconds}
+  )
+  return {headers: {"Authorization": "Bearer " ++ mistwarpRoturToken}, timeout: roturRequestTimeoutSeconds}
+)
+
+def refreshUsernameForId(string userId) string (
+  if userId == "" (
+    return ""
+  )
+  if isStudentUserId(userId) (
+    return usernameForId(userId)
+  )
+  if identityRefreshCache.has(userId) (
+    return identityRefreshCache.get(userId).toStr()
+  )
+  object resp = requests.get(roturBase ++ "/profile?id=" ++ url.escape(userId) ++ "&include_posts=0", roturServiceOptions()).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  if resp.status == 200 (
+    auto parsed = json.parse(resp.body, {type: "object"})
+    if !parsed.isErr() (
+      object profile = parsed.unwrap().assert(object)
+      string username = profile.username.toStr()
+      if username != "" (
+        ensureUserIdentity(userId, username)
+        identityRefreshCache.set(userId, username)
+        return username
+      )
+    )
+  )
+  if resp.status == 404 (
+    identityRefreshCache.set(userId, "")
+    return ""
+  )
+  string fallback = usernameForId(userId)
+  if fallback != "" (
+    identityRefreshCache.set(userId, fallback)
+  )
+  return fallback
+)
+
+def discoverUserIdentity(string username) string (
+  return discoverUserIdentityOutcome(username).id.toStr()
+)
+
+def discoverUserIdentityOutcome(string username) object (
+  string key = normalizeUsername(username)
+  if key == "" or isStudentUsername(key) (
+    return {id: "", outcome: "missing"}
+  )
+  object resp = requests.get(roturBase ++ "/profile/" ++ url.escape(username) ++ "?include_posts=0", roturServiceOptions()).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  string outcome = profileLookupOutcome(resp.status)
+  if outcome != "found" (
+    if resp.status == 404 (
+      string uid = userIdForUsername(username)
+      if uid != "" (
+        identityRefreshCache.delete(uid)
+        refreshUsernameForId(uid)
+      )
+    )
+    return {id: "", outcome: outcome}
+  )
+  auto parsed = json.parse(resp.body, {type: "object"})
+  if parsed.isErr() (
+    return {id: "", outcome: "unavailable"}
+  )
+  object profile = parsed.unwrap().assert(object)
+  string userId = profile.id.toStr()
+  string currentUsername = profile.username.toStr()
+  if userId == "" or currentUsername == "" (
+    return {id: "", outcome: "missing"}
+  )
+  ensureUserIdentity(userId, currentUsername)
+  identityRefreshCache.set(userId, currentUsername)
+  return {id: userId, outcome: "found", accountType: (profile.account_type ?? "").toStr()}
+)
+
+def usernameForId(string userId) string (
+  if userIdsCache.has(userId) (
+    return userIdsCache.get(userId).toStr()
+  )
+  object data = loadUserIds()
+  object users = data.users
+  if users.contains(userId) (
+    string name = users[userId].toStr()
+    userIdsCache.set(userId, name)
+    return name
+  )
+  return ""
+)

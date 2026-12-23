@@ -1,0 +1,44 @@
+export {
+  handleGetCommits
+}
+
+def handleGetCommits(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  auto res = loadProject(c.param("id"))
+  if !res.ok or !canViewProject(res.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  object history = projectVersionHistory(project)
+  boolean canSeeInside = canSeeInsideProject(project, c)
+  string revision = projectSaveRevision(project)
+  string etag = "\"project-history-v3-" ++ revision ++ "-" ++ projectGitHead(project) ++ "-" ++ (project.edited ?? 0).toStr() ++ "-" ++ (if canSeeInside then "1" else "0") ++ "-" ++ json.stringify(history).hashSHA256() ++ "\""
+  c.setHeader("ETag", etag)
+  c.setHeader("Vary", "Authorization, Cookie")
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  if (c.header("If-None-Match") ?? "").contains(etag) (
+    c.status(304)
+    return
+  )
+  object response = {
+    ok: true,
+    head: projectGitHead(project),
+    branch: history.branch,
+    commits: history.commits,
+    graph: history.graph,
+    virtual: history.virtual
+  }
+  if canSeeInside (
+    response.saveRevision = revision
+  )
+  if canSeeInside and projectHasWorkspace(project) (
+    object uncommitted = projectUncommittedSummary(project)
+    if uncommitted.len > 0 (
+      response.uncommitted = uncommitted
+    )
+  )
+  c.json(200, response)
+)

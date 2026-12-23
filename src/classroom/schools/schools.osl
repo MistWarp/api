@@ -1,0 +1,160 @@
+export {
+  handleAdminCreateSchool,
+  handleAdminListSchools,
+  handleExportSchool,
+  handleGetSchool,
+  handleGetSchoolAudit,
+  schoolClassIds,
+  schoolSummary
+}
+
+def schoolSummary(object school, string viewerId) object (
+  return {id: school["_id"], name: school.name, isAdmin: isSchoolAdmin(school, viewerId)}
+)
+
+def adminSchoolOrFail(*serve.Context c) object (
+  object school = schoolForTeacher(contextString(c, "userId"))
+  if school.len == 0 or !isSchoolAdmin(school, contextString(c, "userId")) (
+    c.notFound("school not found")
+    return {}
+  )
+  return school
+)
+
+def handleGetSchool(*serve.Context c) (
+  object school = adminSchoolOrFail(c)
+  if school.len == 0 (
+    return
+  )
+  string userId = contextString(c, "userId")
+  array classes = classesForPlanOwner(userId)
+  array classRows = []
+  for i classes.len (
+    object classDoc = classes[i].assert(object)
+    classRows.append({
+      id: classDoc["_id"],
+      name: classDoc.name,
+      owner: classDoc.owner,
+      archived: classDoc.archived == true,
+      studentCount: studentDocs.where("classId", "==", classDoc["_id"].toStr()).count()
+    })
+  )
+  c.json(200, {
+    ok: true,
+    school: schoolSummary(school, userId),
+    plan: classroomPlanFor(userId),
+    usage: classroomUsage(userId),
+    teachers: schoolTeacherRows(school),
+    classes: classRows
+  })
+)
+
+def schoolClassIds(object school) array (
+  array ids = []
+  array members = schoolMemberIds(school)
+  for i members.len (
+    array classes = classesOwnedBy(members[i].toStr())
+    for j classes.len (
+      ids.append(classes[j].assert(object)["_id"].toStr())
+    )
+  )
+  return ids
+)
+
+def handleGetSchoolAudit(*serve.Context c) (
+  object school = adminSchoolOrFail(c)
+  if school.len == 0 (
+    return
+  )
+  array classIds = schoolClassIds(school)
+  array events = []
+  for i classIds.len (
+    events ++= classroomAuditDocs.where("classId", "==", classIds[i].toStr()).sort("at", "desc").limit(500).all()
+  )
+  events.sortBy("at", "descending")
+  c.json(200, {ok: true, events: paginate(events, 0, clampNumber(c.queryInt("limit", 200), 1, 2000))})
+)
+
+def handleExportSchool(*serve.Context c) (
+  object school = adminSchoolOrFail(c)
+  if school.len == 0 (
+    return
+  )
+  array classIds = schoolClassIds(school)
+  array classes = []
+  for i classIds.len (
+    string classId = classIds[i].toStr()
+    object classDoc = loadClass(classId)
+    array students = []
+    array studentRows = studentsInClass(classId)
+    for j studentRows.len (
+      object student = studentRows[j].assert(object)
+      students.append({
+        id: student["_id"],
+        displayName: student.displayName,
+        username: student.username,
+        disabled: student.disabled == true,
+        createdAt: student.createdAt,
+        lastLoginAt: student.lastLoginAt ?? 0,
+        projects: ownerIndexEntries(student.username.toStr(), true).map((any entry) any -> {id: entry.id, title: entry.title, edited: entry.edited})
+      })
+    )
+    classes.append({
+      id: classId,
+      name: classDoc.name,
+      owner: classDoc.owner,
+      coTeachers: classDoc.coTeachers ?? [],
+      createdAt: classDoc.createdAt,
+      students: students,
+      assignments: assignmentDocs.where("classId", "==", classId).all(),
+      submissions: submissionDocs.where("classId", "==", classId).all(),
+      groups: classroomGroupDocs.where("classId", "==", classId).all()
+    })
+  )
+  c.setHeader("Content-Disposition", "attachment; filename=\"mistwarp-school-" ++ school["_id"].toStr() ++ ".json\"")
+  c.json(200, {ok: true, exportedAt: timestamp, school: {id: school["_id"], name: school.name}, teachers: schoolTeacherRows(school), classes: classes})
+)
+
+def handleAdminListSchools(*serve.Context c) (
+  array schools = schoolDocs.all()
+  array rows = []
+  for i schools.len (
+    object school = schools[i].assert(object)
+    string key = school["_id"].toStr()
+    rows.append({id: key, name: school.name, admins: (school.adminIds ?? []).assertElse(array, []).map((any id) any -> usernameForId(id.toStr())), plan: effectiveClassroomPlan((classroomPlanDocs.findById(key) ?? {}), timestamp)})
+  )
+  c.json(200, {ok: true, schools: rows})
+)
+
+def handleAdminCreateSchool(*serve.Context c) (
+  object body = requestJSON(c)
+  string name = (body.name ?? "").toStr().strip()
+  if name == "" or name.len > 120 (
+    c.badRequest("school names must be between 1 and 120 characters")
+    return
+  )
+  string adminId = teacherIdForUsername((body.adminUsername ?? "").toStr())
+  if adminId == "" (
+    c.badRequest("Rotur user not found")
+    return
+  )
+  if schoolForTeacher(adminId).len > 0 (
+    c.badRequest("this teacher already belongs to a school")
+    return
+  )
+  string id = "sch" ++ randomString(10)
+  void schoolDocs.insertOne({_id: id, name: name, adminIds: [adminId], teacherIds: [], createdAt: timestamp, createdBy: contextString(c, "username")})
+  putDocument(classroomPlanDocs, id, {
+    _id: id,
+    tier: "school",
+    seats: (body.seats ?? 0).toNum(),
+    storageBytes: (body.storageGb ?? 0).toNum() * classroomGiB,
+    maxClasses: (body.maxClasses ?? 0).toNum(),
+    expiresAt: (body.expiresAt ?? 0).toNum(),
+    source: "admin",
+    updatedBy: contextString(c, "username"),
+    updatedAt: timestamp
+  })
+  invalidateClassroomPool(adminId)
+  c.json(201, {ok: true, school: {id: id, name: name}, plan: effectiveClassroomPlan((classroomPlanDocs.findById(id) ?? {}), timestamp)})
+)

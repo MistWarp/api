@@ -1,0 +1,56 @@
+export {
+  handleReactSpace
+}
+
+def handleReactSpace(*serve.Context c) (
+  object visible = (spaceDocs.findById(c.param("id")) ?? {})
+  if visible.len == 0 or !canViewSpace(visible, c) (
+    c.notFound("space not found")
+    return
+  )
+  string lockName = "space-reactions:" ++ c.param("id")
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  handleReactSpaceLocked(c)
+)
+
+def handleReactSpaceLocked(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 or !canViewSpace(space, c) (
+    c.notFound("space not found")
+    return
+  )
+  string reactionType = requestJSON(c).type.toStr()
+  if !isValidReaction(reactionType) (
+    c.badRequest("invalid reaction")
+    return
+  )
+  string username = contextString(c, "username")
+  array likes = spaceLikes(space)
+  array brokenHearts = spaceBrokenHearts(space)
+  number previousLikes = likes.len
+  boolean hadReaction = false
+  if reactionType == "heart" (
+    hadReaction = stringArrayContainsUser(likes, username)
+  ) else (
+    hadReaction = stringArrayContainsUser(brokenHearts, username)
+  )
+  likes = removeUser(likes, username)
+  brokenHearts = removeUser(brokenHearts, username)
+  if !hadReaction and reactionType == "heart" (
+    likes.append(username)
+  ) else if !hadReaction and reactionType == "brokenheart" (
+    brokenHearts.append(username)
+  )
+  space.likes = likes
+  space.brokenHearts = brokenHearts
+  space.edited = timestamp
+  if !putSpaceDocument(space) (
+    c.internalError("could not save reaction")
+    return
+  )
+  if !isOrgOwned(space) (
+    notifyLikeMilestones(space.owner.toStr(), space.kind.toStr(), space["_id"].toStr(), previousLikes, likes.len, "/spaces/" ++ space["_id"].toStr(), {})
+  )
+  c.json(200, {ok: true, likeCount: likes.len, brokenHeartCount: brokenHearts.len, myReaction: if hadReaction then "" else reactionType})
+)

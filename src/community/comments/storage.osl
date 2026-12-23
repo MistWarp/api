@@ -1,0 +1,184 @@
+export {
+  createComment,
+  deleteComment,
+  editComment
+}
+
+def createComment(string key, string author, string authorId, string content, string parentId, string kind, number donationAmount, string donationPaymentId) object (
+  string trimmed = content.strip()
+  if trimmed == "" (
+    return {ok: false, error: "comment is empty"}
+  )
+  if trimmed.len > 500 (
+    return {ok: false, error: "comment too long"}
+  )
+  string refusal = commentRefusal(key, author, parentId)
+  if refusal != "" (
+    return {ok: false, error: refusal}
+  )
+
+  object res = storeCommentLocked(key, author, authorId, trimmed, parentId, kind, donationAmount, donationPaymentId)
+  if res.ok == true and !res.contains("duplicate") (
+    roturBadgeEvent(author, "comment_posted", 0)
+    indexComment(key, res.comment.assert(object))
+  )
+  return res
+)
+
+def storeCommentLocked(string key, string author, string authorId, string trimmed, string parentId, string kind, number donationAmount, string donationPaymentId) object (
+  string lockName = "comments:" ++ key
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  string commentsPath = commentsDir ++ key ++ ".jsonl"
+  if fs.exists(commentsPath) and fs.size(commentsPath).unwrapOr(0) + json.stringify({author: author, content: trimmed}).toBytes().len > 8388608 (
+    return {ok: false, error: "this comment thread is full"}
+  )
+  boolean hasJsonLines = fs.exists(commentsPath)
+  array comments = []
+  if parentId != "" or donationPaymentId != "" or !hasJsonLines (
+    comments = loadComments(key)
+  )
+
+  if donationPaymentId != "" (
+    for i comments.len (
+      object existing = comments[i]
+      if existing.contains("donationPaymentId") and existing.donationPaymentId.toStr() == donationPaymentId (
+        return {ok: true, comment: existing, parentAuthor: "", duplicate: true}
+      )
+    )
+  )
+
+  string parentAuthor = ""
+  if parentId != "" (
+    boolean parentOk = false
+    for i comments.len (
+      object existing = comments[i]
+      if existing.id.toStr() == parentId and commentParentId(existing) == "" (
+        parentOk = true
+        parentAuthor = existing.author.toStr()
+      )
+    )
+    if !parentOk (
+      return {ok: false, error: "invalid parent comment"}
+    )
+  )
+
+  object comment = {
+    id: generateCommentId(),
+    author: author,
+    authorId: authorId,
+    content: trimmed,
+    created: timestamp,
+    parent: parentId,
+    kind: kind
+  }
+  if donationAmount > 0 and donationPaymentId != "" (
+    comment.donationAmount = donationAmount
+    comment.donationPaymentId = donationPaymentId
+  )
+  boolean saved = false
+  if hasJsonLines (
+    saved = appendComment(key, comment)
+  ) else (
+    comments.append(comment)
+    saved = saveComments(key, comments)
+  )
+  if !saved (
+    return {ok: false, error: "could not save comment"}
+  )
+  return {ok: true, comment: comment, parentAuthor: parentAuthor}
+)
+
+def deleteComment(string key, string cid, string requester, string moderator, boolean isAdmin) object (
+  string lockName = "comments:" ++ key
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array comments = loadComments(key)
+  object target = {}
+  boolean found = false
+  for i comments.len (
+    object existing = comments[i]
+    if existing.id.toStr() == cid (
+      target = existing
+      found = true
+    )
+  )
+  if !found (
+    return {ok: false, error: "comment not found", status: 404}
+  )
+
+  string requesterKey = normalizeUsername(requester)
+  boolean allowed = isAdmin
+  allowed = allowed or requesterKey == normalizeUsername(target.author.toStr())
+  allowed = allowed or requesterKey == normalizeUsername(moderator)
+  if !allowed (
+    return {ok: false, error: "not allowed", status: 403}
+  )
+
+  array next = []
+  for i comments.len (
+    object existing = comments[i]
+    if existing.id.toStr() != cid and commentParentId(existing) != cid (
+      next.append(existing)
+    ) else (
+      unindexComment(key, existing.id.toStr())
+    )
+  )
+  boolean saved = saveComments(key, next)
+  if !saved (
+    return {ok: false, error: "could not delete comment", status: 500}
+  )
+  return {ok: true, removed: comments.len - next.len}
+)
+
+def editComment(string key, string cid, string requester, string content) object (
+  string trimmed = content.strip()
+  if trimmed == "" (
+    return {ok: false, error: "comment is empty", status: 400}
+  )
+  if trimmed.len > 500 (
+    return {ok: false, error: "comment too long", status: 400}
+  )
+
+  object res = editCommentLocked(key, cid, requester, trimmed)
+  if res.ok == true (
+    indexComment(key, res.comment.assert(object))
+  )
+  return res
+)
+
+def editCommentLocked(string key, string cid, string requester, string trimmed) object (
+  string lockName = "comments:" ++ key
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array comments = loadComments(key)
+  object target = {}
+  boolean found = false
+  for i comments.len (
+    object existing = comments[i]
+    if existing.id.toStr() == cid (
+      target = existing
+      found = true
+    )
+  )
+  if !found (
+    return {ok: false, error: "comment not found", status: 404}
+  )
+  if normalizeUsername(requester) != normalizeUsername(target.author.toStr()) (
+    return {ok: false, error: "not allowed", status: 403}
+  )
+  for i comments.len (
+    object existing = comments[i]
+    if existing.id.toStr() == cid (
+      existing.content = trimmed
+      existing.edited = timestamp
+      comments[i] = existing
+      target = existing
+    )
+  )
+  boolean saved = saveComments(key, comments)
+  if !saved (
+    return {ok: false, error: "could not edit comment", status: 500}
+  )
+  return {ok: true, comment: target}
+)

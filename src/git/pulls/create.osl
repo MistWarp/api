@@ -1,0 +1,108 @@
+export {
+  createNativePull,
+  handleCreatePull
+}
+
+def createNativePull(*serve.Context c, object target, object source, string title, string description, string bountyId) object (
+  if !projectHasWorkspace(target) or !projectHasWorkspace(source) (
+    return {ok: false, status: 400, error: "both projects need MistWarp history before changes can be sent"}
+  )
+  if projectRoleFor(source, c) != "owner" (
+    return {ok: false, status: 403, error: "use a remix you own"}
+  )
+  if source.remixParent.toStr() != target.id.toStr() (
+    return {ok: false, status: 400, error: "the source project is not a direct remix of this project"}
+  )
+  if title == "" or title.len > 200 (
+    return {ok: false, status: 400, error: "invalid title"}
+  )
+  string baseCommit = ""
+  if source.contains("remixBaseCommit") and source.remixBaseCommit != null (
+    baseCommit = source.remixBaseCommit.toStr()
+  )
+  if baseCommit == "" (
+    return {ok: false, status: 400, error: "the remix does not record where it started"}
+  )
+  number sequence = 0
+  if target.contains("nativePullSeq") and target.nativePullSeq != null (
+    sequence = target.nativePullSeq.toNum()
+  )
+  object inserted = insertNativePullLocked(target, source, title, description, bountyId, baseCommit, sequence, contextString(c, "username"), contextString(c, "userId"))
+  if inserted.ok != true (
+    return inserted
+  )
+  object pull = inserted.pull.assert(object)
+  sequence = pull.index.toNum()
+  notifyContentOwner(target, contextString(c, "username"), "contribution", {projectId: target.id, projectTitle: target.title, pull: sequence})
+  return {ok: true, pull: pullResponse(pull)}
+)
+
+def insertNativePullLocked(object target, object source, string title, string description, string bountyId, string baseCommit, number sequence, string author, string authorId) object (
+  string sequenceLock = "native-pull-sequence:" ++ target.id.toStr()
+  sync.lock(sequenceLock)
+  defer sync.unlock(sequenceLock)
+  array latestPulls = pullDocs.where("targetProjectId", "==", target.id.toStr()).sort("index", "desc").limit(1).all()
+  sequence = nextPullSequence(sequence, latestPulls)
+
+  string id = target.id.toStr() ++ ":" ++ sequence.toStr()
+  string sourceBranch = "main"
+  if source.contains("gitBranch") and source.gitBranch != null (
+    sourceBranch = source.gitBranch.toStr()
+  )
+  string targetBranch = "main"
+  if target.contains("gitBranch") and target.gitBranch != null (
+    targetBranch = target.gitBranch.toStr()
+  )
+  object pull = {
+    _id: id,
+    index: sequence,
+    title: title,
+    body: description.trim(1, 5000),
+    state: "open",
+    author: author,
+    authorId: authorId,
+    sourceOwner: source.owner,
+    sourceOwnerId: source.ownerId,
+    sourceProjectId: source.id,
+    sourceTitle: source.title,
+    sourceBranch: sourceBranch,
+    targetProjectId: target.id,
+    targetBranch: targetBranch,
+    baseCommit: baseCommit,
+    headCommit: projectGitHead(source),
+    targetHead: projectGitHead(target),
+    created: timestamp,
+    updated: timestamp,
+    mergedCommit: "",
+    commentCount: 0,
+    bountyId: bountyId
+  }
+  if pullDocs.insertOne(pull).isErr() (
+    return {ok: false, status: 409, error: "another pull request was created at the same time, try again"}
+  )
+  return {ok: true, pull: pull}
+)
+
+def handleCreatePull(*serve.Context c) (
+  auto targetResult = loadProject(c.param("id"))
+  object body = requestJSON(c)
+  auto sourceResult = loadProject(body.sourceProjectId.toStr())
+  if !targetResult.ok or !sourceResult.ok (
+    c.notFound("project not found")
+    return
+  )
+  string description = ""
+  if body.contains("body") and body.body != null (
+    description = body.body.toStr()
+  )
+  string bountyId = ""
+  if body.contains("bountyId") and body.bountyId != null (
+    bountyId = body.bountyId.toStr().strip()
+  )
+  object created = createNativePull(c, targetResult.project.assert(object), sourceResult.project.assert(object), body.title.toStr().strip(), description, bountyId)
+  if !created.ok (
+    c.json(created.status.toInt(), {ok: false, error: created.error})
+    return
+  )
+  c.json(201, created)
+)

@@ -1,0 +1,108 @@
+export {}
+
+// osl-disable-next-line OSL-UNTYPED-GLOBAL
+auto playSignalsCache = cache.new({capacity: 2, ttl: 300000})
+
+// osl-disable-next-line OSL-UNTYPED-GLOBAL
+auto engagementCache = cache.new({capacity: 2, ttl: 300000})
+
+def sharedPlayRows(array rows) object[] (
+  string[boolean] allowed = {}
+  object[] kept = []
+  for i rows.len (
+    object row = rows[i].assert(object)
+    string username = (row.username ?? "").toStr()
+    string key = normalizeUsername(username)
+    if key != "" and !allowed.contains(key) (
+      allowed[key] = playerUnbanned(username, (row.userId ?? "").toStr()) and effectiveShowRecentActivity(loadProfile(username))
+    )
+    if key != "" and (allowed[key] ?? false) (
+      kept.append(row)
+    )
+  )
+  return kept
+)
+
+def buildPlaySignals() PlaySignals (
+  string[string] ownerKeys = {}
+  array entries = sharedIndexEntries()
+  for i entries.len (
+    object entry = entries[i]
+    ownerKeys[entry.id.toStr()] = (entry.ownerKey ?? entry.owner ?? "").toStr().toLower().strip()
+  )
+  array rows = playtimeDocs.all() catch (err) (
+    log "WARNING: could not read playtime for discovery: " ++ err.toStr()
+    return PlaySignals()
+  )
+  return playSignalsFrom(sharedPlayRows(rows), ownerKeys, timestamp)
+)
+
+def currentPlaySignals() PlaySignals (
+  if playSignalsCache.has("signals") (
+    return playSignalsCache.get("signals").assert(PlaySignals)
+  )
+  sync.lock("play-signals")
+  defer sync.unlock("play-signals")
+  if playSignalsCache.has("signals") (
+    return playSignalsCache.get("signals").assert(PlaySignals)
+  )
+  PlaySignals signals = buildPlaySignals()
+  playSignalsCache.set("signals", signals)
+  return signals
+)
+
+def rowsByVisiblePeople(array rows) object[] (
+  string[boolean] allowed = {}
+  object[] kept = []
+  for i rows.len (
+    object row = rows[i].assert(object)
+    string author = (row.authorKey ?? row.author ?? "").toStr()
+    if !allowed.contains(author) (
+      allowed[author] = playerUnbanned(author, "")
+    )
+    if allowed[author] ?? false (
+      kept.append(row)
+    )
+  )
+  return kept
+)
+
+def buildEngagement() Engagement (
+  object[] entries = projectsVisibleToEveryone(sharedIndexEntries())
+  Engagement engagement = newEngagement(entries, timestamp)
+  countRemixes(engagement, entries)
+  array plays = playtimeDocs.all() catch (err) (
+    log "WARNING: could not read playtime for ranking: " ++ err.toStr()
+    return engagement
+  )
+  countPlays(engagement, sharedPlayRows(plays))
+  array comments = commentIndexDocs.all() catch (err) (
+    log "WARNING: could not read comments for ranking: " ++ err.toStr()
+    return engagement
+  )
+  countComments(engagement, rowsByVisiblePeople(comments))
+  array reviews = reviewDocs.all() catch (err) (
+    log "WARNING: could not read reviews for ranking: " ++ err.toStr()
+    return engagement
+  )
+  countReviews(engagement, rowsByVisiblePeople(reviews))
+  return engagement
+)
+
+def currentEngagement() Engagement (
+  if engagementCache.has("engagement") (
+    return engagementCache.get("engagement").assert(Engagement)
+  )
+  sync.lock("project-engagement")
+  defer sync.unlock("project-engagement")
+  if engagementCache.has("engagement") (
+    return engagementCache.get("engagement").assert(Engagement)
+  )
+  Engagement engagement = buildEngagement()
+  engagementCache.set("engagement", engagement)
+  return engagement
+)
+
+def rankedProjects(object[] entries) object[] (
+  return engagementOrder(entries, currentEngagement(), currentPlaySignals())
+)

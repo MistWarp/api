@@ -1,0 +1,103 @@
+export {}
+
+def renameIdentityFieldInCollection(*db.Collection collection, string nameField, string idField, string oldKey, string newName, string userId) (
+  array documents = collection.all()
+  for i documents.len (
+    object document = documents[i].assert(object)
+    if document.contains(nameField) and document[nameField] != null and normalizeUsername(document[nameField].toStr()) == oldKey and !ownedByAnotherOrg(document, userId) (
+      document[nameField] = newName
+      document[idField] = userId
+      putDocument(collection, document["_id"].toStr(), document)
+    )
+  )
+)
+
+def renameArrayFieldInCollection(*db.Collection collection, string field, string oldKey, string newName) (
+  array documents = collection.all()
+  for i documents.len (
+    object document = documents[i].assert(object)
+    if document.contains(field) and document[field] != null (
+      array items = document[field].assert(array)
+      if arrayContainsUserKey(items, oldKey) (
+        document[field] = replaceUserInArray(items, oldKey, newName)
+        putDocument(collection, document["_id"].toStr(), document)
+      )
+    )
+  )
+)
+
+def renameUserInSpaces(string oldKey, string newName, string userId) (
+  renameIdentityFieldInCollection(spaceDocs, "owner", "ownerId", oldKey, newName, userId)
+  renameArrayFieldInCollection(spaceDocs, "followers", oldKey, newName)
+  renameArrayFieldInCollection(spaceDocs, "managers", oldKey, newName)
+  renameArrayFieldInCollection(spaceDocs, "participants", oldKey, newName)
+  renameArrayFieldInCollection(spaceDocs, "judges", oldKey, newName)
+  renameArrayFieldInCollection(spaceDocs, "likes", oldKey, newName)
+  renameArrayFieldInCollection(spaceDocs, "brokenHearts", oldKey, newName)
+  array spaces = spaceDocs.all()
+  for i spaces.len (
+    object space = spaces[i].assert(object)
+    boolean changed = false
+    array objectArrays = ["curatorInvites", "judgeInvites", "scores", "audienceVotes", "submissions"]
+    for a objectArrays.len (
+      string field = objectArrays[a].toStr()
+      if space.contains(field) and space[field] != null (
+        array entries = space[field].assert(array)
+        for j entries.len (
+          object entry = entries[j].assert(object)
+          array nameFields = ["username", "invitedBy", "judge", "owner"]
+          for f nameFields.len (
+            string nameField = nameFields[f].toStr()
+            if entry.contains(nameField) and entry[nameField] != null and normalizeUsername(entry[nameField].toStr()) == oldKey (
+              entry[nameField] = newName
+              entry[nameField ++ "Id"] = userId
+              changed = true
+            )
+          )
+        )
+      )
+    )
+    if changed (
+      putDocument(spaceDocs, space["_id"].toStr(), space)
+    )
+    syncSpaceMemberships(space)
+  )
+)
+
+def rekeyUserDocuments(*db.Collection collection, string nameField, string idField, string oldKey, string newName, string userId) (
+  array documents = collection.all()
+  for i documents.len (
+    object document = documents[i].assert(object)
+    string oldId = document["_id"].toStr()
+    if oldId.endsWith(":" ++ oldKey) or oldId == oldKey (
+      string newId = userId
+      if oldId != oldKey (
+        newId = oldId.replace(":" ++ oldKey, ":" ++ userId)
+      )
+      if nameField != "" (
+        document[nameField] = newName
+      )
+      document[idField] = userId
+      putDocument(collection, newId, document)
+      if newId != oldId (
+        void collection.deleteOne({_id: oldId})
+      )
+    )
+  )
+)
+
+def renameUserInCommunityDatabase(string oldKey, string newName, string userId) (
+  renameUserInSpaces(oldKey, newName, userId)
+  renameIdentityFieldInCollection(releaseDocs, "creator", "creatorId", oldKey, newName, userId)
+  renameIdentityFieldInCollection(previewDocs, "owner", "ownerId", oldKey, newName, userId)
+  renameIdentityFieldInCollection(feedbackDocs, "author", "authorId", oldKey, newName, userId)
+  renameIdentityFieldInCollection(ideaDocs, "author", "authorId", oldKey, newName, userId)
+  renameArrayFieldInCollection(ideaDocs, "likes", oldKey, newName)
+  renameArrayFieldInCollection(ideaDocs, "dislikes", oldKey, newName)
+  renameIdentityFieldInCollection(pullDocs, "author", "authorId", oldKey, newName, userId)
+  renameIdentityFieldInCollection(pullDocs, "creator", "creatorId", oldKey, newName, userId)
+  rekeyUserDocuments(bountyWorkerDocs, "username", "userId", oldKey, newName, userId)
+  rekeyUserDocuments(playtimeDocs, "username", "userId", oldKey, newName, userId)
+  rekeyUserDocuments(playtimeSessionDocs, "username", "userId", oldKey, newName, userId)
+  rekeyUserDocuments(reviewDocs, "author", "authorId", oldKey, newName, userId)
+)

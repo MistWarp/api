@@ -1,0 +1,89 @@
+export {
+  cachedAdmins,
+  handleAddAdmin,
+  handleListAdmins,
+  handleRemoveAdmin,
+  loadAdmins,
+  saveAdmins
+}
+
+*cache.Cache adminsCache = cache.new({capacity: 2, ttl: 300000})
+
+def loadAdmins() array (
+  auto res = readFile(adminsFile)
+  if !res.ok (
+    return []
+  )
+  object data = res.data.assert(object)
+  return data.admins.assert(array)
+)
+
+def saveAdmins(array admins) boolean (
+  adminsCache.delete("admins")
+  return writeFile(adminsFile, {admins: admins})
+)
+
+def cachedAdmins() array (
+  if adminsCache.has("admins") (
+    return adminsCache.get("admins").assert(array)
+  )
+  array admins = loadAdmins()
+  adminsCache.set("admins", admins)
+  return admins
+)
+
+def isSuperAdmin(string username) boolean (
+  return adminUsers.contains(normalizeUsername(username))
+)
+
+def handleListAdmins(*serve.Context c) (
+  array stored = loadAdmins()
+  array all = []
+  for i adminUsers.len (
+    all.append({username: adminUsers[i], super: true})
+  )
+  for i stored.len (
+    string name = stored[i].toStr()
+    if !adminUsers.contains(normalizeUsername(name)) (
+      all.append({username: name, super: false})
+    )
+  )
+  c.json(200, {ok: true, admins: all})
+)
+
+def handleAddAdmin(*serve.Context c) (
+  if !isSuperAdmin(contextString(c, "username")) (
+    c.forbidden("only super admins can manage admins")
+    return
+  )
+  object body = requestJSON(c)
+  string name = normalizeUsername(body.username.toStr())
+  if !isSafePathPart(name) (
+    c.badRequest("invalid username")
+    return
+  )
+  array admins = loadAdmins()
+  if admins.contains(name) (
+    c.json(200, {ok: true})
+    return
+  )
+  admins.append(name)
+  saveAdmins(admins)
+  c.json(200, {ok: true})
+)
+
+def handleRemoveAdmin(*serve.Context c) (
+  if !isSuperAdmin(contextString(c, "username")) (
+    c.forbidden("only super admins can manage admins")
+    return
+  )
+  object body = requestJSON(c)
+  string name = normalizeUsername(body.username.toStr())
+  array admins = loadAdmins()
+  if !admins.contains(name) (
+    c.notFound("not an admin")
+    return
+  )
+  saveAdmins(removeString(admins, name))
+  c.json(200, {ok: true})
+)

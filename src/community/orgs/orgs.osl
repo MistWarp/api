@@ -1,0 +1,24 @@
+export {
+  handleGetMyOrgs
+}
+
+def handleGetMyOrgs(*serve.Context c) (
+  object found = roturUserOrgs(contextString(c, "userId"))
+  if !found.ok (
+    c.json(503, {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."})
+    return
+  )
+  array orgs = []
+  array entries = found.orgs.assertElse(array, [])
+  for i entries.len (
+    object org = entries[i].assertElse(object, {})
+    array perms = (org.perms ?? []).assertElse(array, [])
+    orgs.append({
+      username: (org.username ?? "").toStr(),
+      displayName: (org.display_name ?? "").toStr(),
+      perms: perms,
+      canPublish: org.admin == true or orgPermsAllowPublishing(perms)
+    })
+  )
+  c.json(200, {ok: true, orgs: orgs})
+)

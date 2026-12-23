@@ -1,0 +1,103 @@
+export {
+  noStorageHold,
+  pendingAssetHold,
+  releasePendingAssetHolds,
+  storageHold,
+  storageHoldRelease
+}
+
+number ledgerPendingTtlSeconds = 604800
+
+def noStorageHold() object (
+  return {ok: true, reservations: []}
+)
+
+def storageHold(string userId, object changes, boolean enforce) object (
+  if !usesRoturStorage(userId) or !ledgerReady() (
+    return noStorageHold()
+  )
+  object listed = ledgerCounted(userId)
+  if !listed.ok (
+    if listed.status != 0 (
+      log "[ledger] couldn't read what's counted for " ++ userId ++ ": " ++ listed.status.toStr()
+    )
+    return noStorageHold()
+  )
+  object totals = ownerStorageTotals(userId, changes)
+  array grown = ledgerGrowth(listed.objects, totals)
+  array reservations = []
+  for i grown.len (
+    string kind = grown[i].toStr()
+    string id = "hold-" ++ randomString(20) ++ "-" ++ kind
+    number bytes = totals[kind].toNum()
+    object held = ledgerReserve(userId, id, kind, bytes, 0)
+    if held.ok (
+      reservations.append({id: id, kind: kind, bytes: bytes})
+    ) else if held.status == 413 and enforce (
+      for j reservations.len (
+        ledgerRelease(userId, reservations[j].assertElse(object, {}).id.toStr())
+      )
+      return {ok: false, refusal: held}
+    )
+  )
+  return {ok: true, reservations: reservations}
+)
+
+def storageHoldRelease(string userId, object hold) (
+  array reservations = (hold.reservations ?? []).assertElse(array, [])
+  for i reservations.len (
+    ledgerRelease(userId, reservations[i].assertElse(object, {}).id.toStr())
+  )
+)
+
+def pendingAssetHold(string ownerId, string username, string name, number bytes, boolean enforce) object (
+  object held = ledgerReserve(ownerId, "pending-" ++ name, "pending-" ++ name, bytes, ledgerPendingTtlSeconds)
+  if !held.ok and held.status == 413 and enforce (
+    return {ok: false, refusal: held}
+  )
+  if held.ok (
+    recordPendingAssetLocked(username, name, bytes)
+  )
+  return {ok: true}
+)
+
+def recordPendingAssetLocked(string username, string name, number bytes) (
+  string lockName = "upload-quota-" ++ normalizeUsername(username)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array events = pendingUploadEvents(username)
+  events.append({t: timestamp, bytes: bytes, name: name})
+  writeFile(quotaPath(username), {pending: events})
+)
+
+def releasePendingAssetHolds(string ownerId, string username, array names) (
+  if names.len == 0 (
+    return
+  )
+  array releasing = forgetPendingAssetsLocked(username, names)
+  for i releasing.len (
+    ledgerRelease(ownerId, "pending-" ++ releasing[i].toStr())
+  )
+)
+
+def forgetPendingAssetsLocked(string username, array names) array (
+  string lockName = "upload-quota-" ++ normalizeUsername(username)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array events = pendingUploadEvents(username)
+  object wanted = {}
+  for i names.len (
+    wanted[names[i].toStr()] = true
+  )
+  array releasing = []
+  for i events.len (
+    string name = (events[i].assertElse(object, {}).name ?? "").toStr()
+    if wanted.contains(name) and !releasing.contains(name) (
+      releasing.append(name)
+    )
+  )
+  if releasing.len > 0 (
+    writeFile(quotaPath(username), {pending: quotaWithoutNames(events, releasing, timestamp, quotaWindowMs)})
+  )
+  return releasing
+)

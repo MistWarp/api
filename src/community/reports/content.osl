@@ -1,0 +1,47 @@
+export {
+  reportedContent
+}
+
+def findReportedComment(string id, string context) object (
+  array keys = []
+  if context.startsWith("project ") (
+    keys.append("project-" ++ context.replace("project ", ""))
+  )
+  array files = fs.readDir(commentsDir).unwrapOr([])
+  for i files.len (
+    keys.append(files[i].toStr().replace(".jsonl", "").replace(".json", ""))
+  )
+  for i keys.len (
+    array comments = loadComments(keys[i].toStr())
+    for j comments.len (
+      object comment = comments[j].assertElse(object, {})
+      if (comment.id ?? "").toStr() == id (
+        return comment
+      )
+    )
+  )
+  return {}
+)
+
+def reportedContent(object report) object (
+  string type = report.type.toStr()
+  string target = report.target.toStr()
+  if type == "user" and (userIdForUsername(target) != "" or profileExists(target)) (
+    object profile = loadProfile(target)
+    return {user: target, snapshot: "Profile @" ++ target ++ "\nBio: " ++ (profile.bio ?? "").toStr()}
+  )
+  if type == "project" (
+    auto loaded = loadProject(target)
+    if loaded.ok (
+      object project = loaded.project.assert(object)
+      return {user: project.owner.toStr(), snapshot: "Project: " ++ (project.title ?? "").toStr() ++ "\nDescription: " ++ (project.description ?? "").toStr() ++ "\nInstructions: " ++ (project.instructions ?? "").toStr() ++ "\nNotes: " ++ (project.notes ?? "").toStr()}
+    )
+  )
+  if type == "comment" (
+    object comment = findReportedComment(target, (report.context ?? "").toStr())
+    if comment.len > 0 (
+      return {user: (comment.author ?? "").toStr(), snapshot: "Comment by @" ++ (comment.author ?? "").toStr() ++ ":\n" ++ (comment.content ?? "").toStr()}
+    )
+  )
+  return {user: "", snapshot: (report.context ?? "").toStr()}
+)

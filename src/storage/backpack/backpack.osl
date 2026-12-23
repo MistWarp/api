@@ -1,0 +1,230 @@
+export {
+  handleCreateBackpackItem,
+  handleDeleteBackpackItem,
+  handleDeleteBackpackItems,
+  handleGetBackpackBlob,
+  handleGetMyBackpack,
+  handleUpdateBackpackItem
+}
+
+def handleGetMyBackpack(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  string itemType = (c.query("type") ?? "")
+  if itemType != "" and !backpackItemTypes.contains(itemType) (
+    c.badRequest("unknown backpack item type")
+    return
+  )
+  array items = loadBackpackItems(contextString(c, "userId"))
+  array filtered = backpackFilterType(items, itemType)
+  number offset = (c.query("offset") ?? "").toNum().toInt()
+  if offset < 0 (
+    offset = 0
+  )
+  array page = paginate(filtered, offset, backpackPageSize((c.query("limit") ?? "")))
+  array views = []
+  for i page.len (
+    views.append(backpackItemView(page[i].assert(object)))
+  )
+  c.json(200, {ok: true, items: views, total: filtered.len, count: items.len, bytes: backpackTotalBytes(items)})
+)
+
+def handleCreateBackpackItem(*serve.Context c) (
+  string username = contextString(c, "username")
+  string userId = contextString(c, "userId")
+  string itemType = (c.formValue("type") ?? "").strip()
+  string mime = (c.formValue("mime") ?? "").strip()
+  string bodyExt = backpackBodyExt(itemType, mime)
+  if bodyExt == "" (
+    c.badRequest("unsupported backpack item type")
+    return
+  )
+  auto bodyResult = c.formFile("body")
+  if bodyResult.isErr() (
+    c.badRequest("missing body file")
+    return
+  )
+  object body = bodyResult.unwrap()
+  number bodyBytes = body.size.toNum()
+  if bodyBytes <= 0 or bodyBytes > maxBackpackBodyBytes (
+    c.json(413, {ok: false, code: "item_too_large", error: "This item is too large for the backpack."})
+    return
+  )
+  object thumbnail = {}
+  string thumbnailExt = ""
+  number thumbnailBytes = 0
+  auto thumbnailResult = c.formFile("thumbnail")
+  if !thumbnailResult.isErr() (
+    thumbnail = thumbnailResult.unwrap()
+    thumbnailExt = backpackThumbnailExt((c.formValue("thumbnailMime") ?? ""))
+    thumbnailBytes = thumbnail.size.toNum()
+    if thumbnailExt == "" (
+      c.badRequest("thumbnails must be png or jpeg")
+      return
+    )
+    if thumbnailBytes > maxBackpackThumbnailBytes (
+      c.badRequest("thumbnail too large")
+      return
+    )
+  )
+
+  object stored = storeBackpackItemLocked(c, username, userId, itemType, mime, bodyExt, body, bodyBytes, thumbnail, thumbnailExt, thumbnailBytes)
+  if stored.len == 0 (
+    return
+  )
+  object item = stored.item.assert(object)
+  if usesRoturStorage(userId) (
+    thread.new(storageSettle, userId, stored.hold)
+  )
+  c.json(200, {ok: true, item: backpackItemView(item)})
+)
+
+def storeBackpackItemLocked(*serve.Context c, string username, string userId, string itemType, string mime, string bodyExt, object body, number bodyBytes, object thumbnail, string thumbnailExt, number thumbnailBytes) object (
+  number itemBytes = bodyBytes + thumbnailBytes
+  string quotaLock = "upload-quota-" ++ normalizeUsername(username)
+  sync.lock(quotaLock)
+  defer sync.unlock(quotaLock)
+  sync.lock(backpackLockName(userId))
+  defer sync.unlock(backpackLockName(userId))
+  array items = loadBackpackItems(userId)
+  if items.len >= maxBackpackItems (
+    c.json(413, {ok: false, code: "backpack_full", error: "Your backpack is full. Delete items you no longer need to make room."})
+    return {}
+  )
+  string folder = "backpack/" ++ randomString(32)
+  object hold = noStorageHold()
+  if usesRoturStorage(userId) (
+    hold = storageHold(userId, {backpack: [{bodyKey: folder, bodyBytes: bodyBytes}]}, !contextBool(c, "isAdmin"))
+    if hold.ok != true (
+      roturStorageFullResponse(c, hold.refusal.assertElse(object, {}))
+      return {}
+    )
+  ) else (
+    object details = storageDetails(username)
+    if !contextBool(c, "isAdmin") and details.used.toNum() + details.pending.toNum() + itemBytes > details.limit.toNum() (
+      storageFullResponse(c, details, itemBytes)
+      return {}
+    )
+  )
+  string bodyKey = folder ++ "/body." ++ bodyExt
+  if !r2Put(bodyKey, body.data, contentTypeForExt(bodyExt)) (
+    storageHoldRelease(userId, hold)
+    c.internalError("failed to store backpack item")
+    return {}
+  )
+  string thumbnailKey = ""
+  if thumbnailExt != "" (
+    thumbnailKey = folder ++ "/thumbnail." ++ thumbnailExt
+    if !r2Put(thumbnailKey, thumbnail.data, contentTypeForExt(thumbnailExt)) (
+      r2Remove(bodyKey)
+      storageHoldRelease(userId, hold)
+      c.internalError("failed to store backpack thumbnail")
+      return {}
+    )
+  )
+  object item = {
+    id: "b" ++ randomString(16),
+    type: itemType,
+    mime: mime.toLower(),
+    name: backpackItemName((c.formValue("name") ?? ""), itemType),
+    bodyKey: bodyKey,
+    bodyBytes: bodyBytes,
+    thumbnailKey: thumbnailKey,
+    thumbnailBytes: thumbnailBytes,
+    createdAt: timestamp,
+    updatedAt: timestamp
+  }
+  array next = [item]
+  next ++= items
+  if !saveBackpackItems(userId, next) (
+    removeBackpackBlobs(item)
+    storageHoldRelease(userId, hold)
+    c.internalError("failed to save backpack")
+    return {}
+  )
+  return {item: item, hold: hold}
+)
+
+def handleUpdateBackpackItem(*serve.Context c) (
+  object body = requestJSON(c)
+  string id = c.param("id")
+  string userId = contextString(c, "userId")
+  if !body.contains("name") (
+    c.badRequest("nothing to update")
+    return
+  )
+  object renamed = renameBackpackItemLocked(userId, id, body.name.toStr())
+  if renamed.found != true (
+    c.notFound("backpack item not found")
+    return
+  )
+  if renamed.saved != true (
+    c.internalError("failed to save backpack")
+    return
+  )
+  c.json(200, {ok: true, item: backpackItemView(renamed.item.assert(object))})
+)
+
+def renameBackpackItemLocked(string userId, string id, string name) object (
+  sync.lock(backpackLockName(userId))
+  defer sync.unlock(backpackLockName(userId))
+  array items = loadBackpackItems(userId)
+  object updated = {}
+  boolean found = false
+  for i items.len (
+    object item = items[i].assert(object)
+    if item.id.toStr() == id (
+      item.name = backpackItemName(name, item.type.toStr())
+      item.updatedAt = timestamp
+      items[i] = item
+      updated = item
+      found = true
+    )
+  )
+  if !found (
+    return {found: false}
+  )
+  return {found: true, saved: saveBackpackItems(userId, items), item: updated}
+)
+
+def handleDeleteBackpackItem(*serve.Context c) (
+  object res = deleteBackpackItems(contextString(c, "userId"), [c.param("id")])
+  if res.ok != true (
+    c.internalError("failed to save backpack")
+    return
+  )
+  if res.deleted.toNum() == 0 (
+    c.notFound("backpack item not found")
+    return
+  )
+  c.json(200, res)
+)
+
+def handleDeleteBackpackItems(*serve.Context c) (
+  object body = requestJSON(c)
+  array raw = (body.ids ?? []).assertElse(array, [])
+  if raw.len == 0 or raw.len > maxBackpackItems (
+    c.badRequest("ids must list between 1 and " ++ maxBackpackItems.toStr() ++ " items")
+    return
+  )
+  array ids = []
+  for i raw.len (
+    ids.append(raw[i].toStr())
+  )
+  object res = deleteBackpackItems(contextString(c, "userId"), ids)
+  if res.ok != true (
+    c.internalError("failed to save backpack")
+    return
+  )
+  c.json(200, res)
+)
+
+def handleGetBackpackBlob(*serve.Context c) (
+  string key = "backpack/" ++ c.param("folder") ++ "/" ++ c.param("file")
+  if !isValidBackpackKey(key) (
+    c.notFound("blob not found")
+    return
+  )
+  c.setHeader("X-Content-Type-Options", "nosniff")
+  c.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+  serveBlobKey(c, key)
+)

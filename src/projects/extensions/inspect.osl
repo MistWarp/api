@@ -1,0 +1,172 @@
+export {
+  collectProjectExtensions
+}
+
+def readProjectExtensionUrls(*json.Stream stream) object (
+  object unique = {}
+  number found = 0
+  string state = ""
+  number limit = 0
+  number count = 0
+  object entries = {}
+  string entryKey = ""
+  for event in stream.events() (
+    if state == "start" (
+      if event.type != "object-start" (
+        return {ok: false, error: "invalid extension URLs"}
+      )
+      state = "key"
+    ) else if state == "key" (
+      if event.type == "object-end" (
+        array ids = entries.getKeys()
+        found += ids.len
+        for i ids.len (
+          string extensionUrl = entries[ids[i].toStr()].toStr()
+          unique[extensionUrl] = true
+        )
+        state = ""
+      ) else (
+        count += 1
+        if event.type != "key" or count > limit (
+          return {ok: false, error: "invalid extension URLs"}
+        )
+        entryKey = event.value.toStr()
+        state = "value"
+      )
+    ) else if state == "value" (
+      if event.type != "string" (
+        return {ok: false, error: "invalid extension URLs"}
+      )
+      entries[entryKey] = event.value
+      state = "key"
+    ) else if event.type == "key" and event.value.toStr() == "extensionURLs" (
+      limit = maxProjectExtensions - found
+      count = 0
+      entries = {}
+      state = "start"
+    )
+  )
+  array urls = unique.getKeys()
+  if urls.len > maxProjectExtensions (
+    return {ok: false, error: "too many custom extensions"}
+  )
+  return {ok: true, urls: urls}
+)
+
+def inspectProjectExtensionUrls(string jsonPath) object (
+  *json.Stream stream = json.open(jsonPath, maxProjectJsonBytes) catch (err) (
+    return {ok: false, error: "invalid extension URLs"}
+  )
+  object inspected = readProjectExtensionUrls(stream) catch (err) (
+    stream.close()
+    return {ok: false, error: "invalid extension URLs"}
+  )
+  stream.close()
+  return inspected
+)
+
+def parseExtensionSources(string rawSources) object (
+  if rawSources == "" (
+    return {ok: true, sources: {}}
+  )
+  auto parsed = json.parse(rawSources, {type: "object"})
+  if parsed.isErr() (
+    return {ok: false, error: "invalid extension sources"}
+  )
+  return {ok: true, sources: parsed.unwrap().assert(object)}
+)
+
+def collectProjectExtensions(string jsonPath, string rawSources) object (
+  if !fs.isFile(jsonPath) (
+    return {ok: false, error: "sb3 has no project.json"}
+  )
+  object inspected = inspectProjectExtensionUrls(jsonPath)
+  if !inspected.ok (
+    return inspected
+  )
+  object parsed = parseExtensionSources(rawSources)
+  if !parsed.ok (
+    return parsed
+  )
+  array urls = inspected.urls.assert(array)
+  object sources = parsed.sources.assert(object)
+  object policy = loadExtensionPolicy()
+  array extensions = []
+  number totalBytes = 0
+  for i urls.len (
+    string extensionUrl = urls[i].toStr()
+    if !extensionUrl.startsWith("https://") and !extensionUrl.startsWith("http://") and !extensionUrl.startsWith("data:") (
+      return {ok: false, error: "custom extension URL cannot be saved: " ++ extensionUrl}
+    )
+    if isGalleryExtensionUrl(extensionUrl) (
+      extensions.append({url: extensionUrl, hash: extensionUrl.hashSHA256(), gallery: true})
+      continue
+    )
+    if !sources.contains(extensionUrl) (
+      return {ok: false, error: "could not read custom extension source: " ++ extensionUrl}
+    )
+    auto source = sources[extensionUrl]
+    if typeof(source) != "string" (
+      return {ok: false, error: "invalid custom extension source: " ++ extensionUrl}
+    )
+    if source == "" or source.toBytes().len > maxExtensionSourceBytes (
+      return {ok: false, error: "custom extension source is empty or exceeds 2 MB: " ++ extensionUrl}
+    )
+    totalBytes += source.toBytes().len
+    if totalBytes > maxProjectExtensionBytes (
+      return {ok: false, error: "custom extensions exceed the 10 MB total limit"}
+    )
+    string hash = source.hashSHA256()
+    string status = extensionStatus(policy, hash, extensionUrl)
+    if status == "blocked" (
+      return {ok: false, error: "this project uses a blocked extension: " ++ extensionUrl, code: "blocked_extension"}
+    )
+    extensions.append({url: extensionUrl, hash: hash})
+  )
+  return {ok: true, extensions: extensions, sources: sources}
+)
+
+def projectContainsExtensionHash(object project, string hash) boolean (
+  if !project.contains("extensions") or project.extensions == null (
+    return false
+  )
+  array extensions = project.extensions.assert(array)
+  for i extensions.len (
+    if extensions[i].assert(object).hash.toStr() == hash (
+      return true
+    )
+  )
+  return false
+)
+
+def inspectStoredProjectExtensionUrls(object project) object (
+  string workId = project.id.toStr() ++ "." ++ randomString(8)
+  string gzipPath = tmpDir ++ workId ++ ".json.gz"
+  string jsonPath = tmpDir ++ workId ++ ".json"
+  if !copyStoredProjectJsonToPath(project, gzipPath) or !zip.gunzip(gzipPath, jsonPath) (
+    void fs.remove(gzipPath)
+    void fs.remove(jsonPath)
+    return {ok: false, urls: []}
+  )
+  object inspected = inspectProjectExtensionUrls(jsonPath)
+  void fs.remove(gzipPath)
+  void fs.remove(jsonPath)
+  return inspected
+)
+
+def projectContainsExtensionUrl(object project, string extensionUrl) boolean (
+  if project.contains("extensions") and project.extensions != null (
+    array extensions = project.extensions.assert(array)
+    for i extensions.len (
+      if extensions[i].assert(object).url.toStr() == extensionUrl (
+        return true
+      )
+    )
+    return false
+  )
+  object inspected = inspectStoredProjectExtensionUrls(project)
+  if !inspected.ok (
+    return false
+  )
+  return inspected.urls.assert(array).contains(extensionUrl)
+)

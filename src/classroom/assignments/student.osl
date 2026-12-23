@@ -1,0 +1,59 @@
+export {
+  handleGetStudentClassroom
+}
+
+def studentAssignmentRows(object student) array (
+  array assignments = assignmentDocs.where("classId", "==", student.classId.toStr()).all()
+  assignments.sortBy("createdAt", "descending")
+  array rows = []
+  for i assignments.len (
+    object assignment = assignments[i].assert(object)
+    object submission = (submissionDocs.findById(assignment["_id"].toStr() ++ ":" ++ student["_id"].toStr()) ?? {})
+    rows.append({
+      id: assignment["_id"],
+      title: assignment.title,
+      instructions: assignment.instructions,
+      dueAt: assignment.dueAt,
+      createdAt: assignment.createdAt,
+      submission: if submission.len == 0 then null else submission,
+      group: if submission.len == 0 then null else groupForSubmission(submission)
+    })
+  )
+  return rows
+)
+
+def handleGetStudentClassroom(*serve.Context c) (
+  object student = loadStudent(contextString(c, "userId"))
+  object classDoc = loadClass((student.classId ?? "").toStr())
+  if student.len == 0 or classDoc.len == 0 (
+    c.notFound("class not found")
+    return
+  )
+  array entries = ownerIndexEntries(student.username.toStr(), true)
+  array projects = []
+  for i entries.len (
+    object entry = entries[i].assert(object)
+    projects.append({id: entry.id, title: entry.title, edited: entry.edited})
+  )
+  object storage = storageDetails(student.username.toStr())
+  c.json(200, {
+    ok: true,
+    role: "student",
+    student: {id: student["_id"], displayName: student.displayName, username: student.username},
+    class: {id: classDoc["_id"], name: classDoc.name, teacher: classDoc.owner},
+    presentation: if classPresentation(classDoc["_id"].toStr()).len == 0 then null else classPresentation(classDoc["_id"].toStr()),
+    assignments: studentAssignmentRows(student),
+    projects: projects,
+    storage: storage
+  })
+)
+
+def studentAssignmentOrFail(*serve.Context c) object (
+  object student = loadStudent(contextString(c, "userId"))
+  object assignment = (assignmentDocs.findById(c.param("aid")) ?? {})
+  if student.len == 0 or assignment.len == 0 or assignment.classId.toStr() != student.classId.toStr() (
+    c.notFound("assignment not found")
+    return {}
+  )
+  return {student: student, assignment: assignment}
+)

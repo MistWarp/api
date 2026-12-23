@@ -1,0 +1,104 @@
+import "./snapshots.osl"
+
+export {
+  r2StorageIndexFile,
+  syncR2StorageInventory
+}
+
+string r2StorageIndexFile = "data/r2-storage-index.json"
+
+def r2ObjectType(string key) string (
+  if key.startsWith("assets/") (
+    return "assets"
+  )
+  if key.startsWith("project-workspaces/") (
+    return "history"
+  )
+  if key.startsWith("backpack/") (
+    return "backpack"
+  )
+  if key.contains("project.json") or key.startsWith("project-json/") (
+    return "projectData"
+  )
+  return "other"
+)
+
+def recordR2Stored(object item) (
+  sync.lock("r2-storage-index")
+  defer sync.unlock("r2-storage-index")
+  auto loaded = readFile(r2StorageIndexFile)
+  object data = if loaded.ok then loaded.data.assertElse(object, {}) else {}
+  if !data.contains("objects") (
+    data.objects = {}
+  )
+  object objects = data.objects
+  objects[item.key.toStr()] = {
+    type: if item.type.toStr() == "" then r2ObjectType(item.key.toStr()) else item.type,
+    size: item.size.toNum(),
+    storedAt: timestamp
+  }
+  writeFile(r2StorageIndexFile, data)
+)
+
+def recordR2Removed(string key) (
+  sync.lock("r2-storage-index")
+  defer sync.unlock("r2-storage-index")
+  auto loaded = readFile(r2StorageIndexFile)
+  if loaded.ok (
+    object data = loaded.data.assertElse(object, {})
+    if data.contains("objects") (
+      object objects = data.objects.assertElse(object, {})
+      objects.delete(key)
+      data.objects = objects
+      writeFile(r2StorageIndexFile, data)
+    )
+  )
+)
+
+def syncR2StorageInventory(boolean force) object (
+  if r2Local (
+    return {ok: true, skipped: true, reason: "local_mode"}
+  )
+  sync.lock("r2-storage-inventory-sync")
+  defer sync.unlock("r2-storage-inventory-sync")
+  auto loaded = readFile(r2StorageIndexFile)
+  object current = if loaded.ok then loaded.data.assertElse(object, {}) else {}
+  if !force and current.contains("syncedAt") and current.syncedAt.toNum() > 0 (
+    return {ok: true, skipped: true, syncedAt: current.syncedAt}
+  )
+  number scanStartedAt = timestamp
+  string encoded = r2inventory.ScanJSON(r2Endpoint, r2Bucket, r2AccessKeyId, r2SecretAccessKey, "auto")
+  auto parsed = json.parse(encoded, {type: "object"})
+  if parsed.isErr() or parsed.unwrap().assert(object).ok != true (
+    string errorMessage = if parsed.isErr() then "could not read the R2 inventory" else parsed.unwrap().assert(object).error.toStr()
+    return {ok: false, error: errorMessage}
+  )
+  object inventory = parsed.unwrap().assert(object)
+  boolean saved = saveR2InventoryLocked(inventory, scanStartedAt)
+  if !saved (
+    return {ok: false, error: "could not save the R2 inventory"}
+  )
+  return {ok: true, syncedAt: inventory.syncedAt, pages: inventory.pages}
+)
+
+def saveR2InventoryLocked(object inventory, number scanStartedAt) boolean (
+  sync.lock("r2-storage-index")
+  defer sync.unlock("r2-storage-index")
+  auto latestLoaded = readFile(r2StorageIndexFile)
+  object latest = if latestLoaded.ok then latestLoaded.data.assertElse(object, {}) else {}
+  object inventoryObjects = inventory.objects.assertElse(object, {})
+  object latestObjects = if latest.contains("objects") then latest.objects.assertElse(object, {}) else {}
+  array latestKeys = latestObjects.getKeys()
+  for i latestKeys.len (
+    string key = latestKeys[i].toStr()
+    object item = latestObjects[key].assertElse(object, {})
+    if item.storedAt.toNum() >= scanStartedAt (
+      inventoryObjects[key] = item
+    )
+  )
+  return writeFile(r2StorageIndexFile, {
+    objects: inventoryObjects,
+    syncedAt: inventory.syncedAt,
+    pages: inventory.pages
+  })
+)

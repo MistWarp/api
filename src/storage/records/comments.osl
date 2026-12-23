@@ -1,0 +1,65 @@
+export {
+  appendComment,
+  loadComments,
+  saveComments
+}
+
+def loadCommentsLegacy(string key) array (
+  auto res = readFile(commentsDir ++ key ++ ".json")
+  if !res.ok (
+    return []
+  )
+  object data = res.data.assert(object)
+  return data.comments.assert(array)
+)
+
+def loadComments(string key) array (
+  if !isSafePathPart(key) (
+    return []
+  )
+  string path = commentsDir ++ key ++ ".jsonl"
+  if !fs.exists(path) (
+    return loadCommentsLegacy(key)
+  )
+  array lines = fs.readFile(path).split("\n")
+  array out = []
+  for i lines.len (
+    string line = lines[i].toStr().strip()
+    if line != "" (
+      auto parsed = json.parse(line, {type: "object"})
+      if !parsed.isErr() (
+        out.append(parsed.unwrap())
+      )
+    )
+  )
+  return out
+)
+
+def saveComments(string key, array comments) boolean (
+  if !isSafePathPart(key) (
+    return false
+  )
+  string out = ""
+  for i comments.len (
+    out ++= json.stringify(comments[i]) ++ "\n"
+  )
+  string path = commentsDir ++ key ++ ".jsonl"
+  string tmpPath = path ++ ".tmp." ++ randomString(8)
+  if !fs.writeFile(tmpPath, out) (
+    return false
+  )
+  boolean ok = fs.rename(tmpPath, path)
+  if !ok (
+    void fs.remove(tmpPath)
+    return false
+  )
+  void fs.remove(commentsDir ++ key ++ ".json")
+  return true
+)
+
+def appendComment(string key, object comment) boolean (
+  if !isSafePathPart(key) (
+    return false
+  )
+  return fs.appendFile(commentsDir ++ key ++ ".jsonl", json.stringify(comment) ++ "\n")
+)

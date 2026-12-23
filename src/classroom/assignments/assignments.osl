@@ -1,0 +1,137 @@
+export {
+  assignmentSummary,
+  handleCreateAssignment,
+  handleDeleteAssignment,
+  handleGetAssignment,
+  handleUpdateAssignment
+}
+
+def assignmentSummary(object assignment, number studentCount) object (
+  string assignmentId = assignment["_id"].toStr()
+  number turnedIn = submissionDocs.where("assignmentId", "==", assignmentId).where("state", "==", "turned_in").count()
+  number returned = submissionDocs.where("assignmentId", "==", assignmentId).where("state", "==", "returned").count()
+  number started = submissionDocs.where("assignmentId", "==", assignmentId).count()
+  return {
+    id: assignmentId,
+    title: assignment.title,
+    instructions: assignment.instructions,
+    starterProjectId: assignment.starterProjectId,
+    dueAt: assignment.dueAt,
+    createdAt: assignment.createdAt,
+    counts: {students: studentCount, started: started, turnedIn: turnedIn, returned: returned}
+  }
+)
+
+def readAssignmentFields(*serve.Context c, object assignment, object body) boolean (
+  if body.contains("title") (
+    string title = body.title.toStr().strip()
+    if title == "" or title.len > 120 (
+      c.badRequest("assignment titles must be between 1 and 120 characters")
+      return false
+    )
+    assignment.title = title
+  )
+  if body.contains("instructions") (
+    string instructions = body.instructions.toStr().strip()
+    if instructions.len > 5000 (
+      c.badRequest("instructions are too long")
+      return false
+    )
+    assignment.instructions = instructions
+  )
+  if body.contains("dueAt") (
+    number dueAt = (body.dueAt ?? 0).toNum()
+    if dueAt < 0 (
+      c.badRequest("invalid due date")
+      return false
+    )
+    assignment.dueAt = dueAt
+  )
+  if body.contains("starterProjectId") (
+    string starterId = (body.starterProjectId ?? "").toStr().strip()
+    if starterId != "" (
+      auto loaded = loadProject(starterId)
+      if !loaded.ok or !canEditProject(loaded.project.assert(object), c) (
+        c.badRequest("choose a starter project that you can edit")
+        return false
+      )
+    )
+    assignment.starterProjectId = starterId
+  )
+  return true
+)
+
+def handleCreateAssignment(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object body = requestJSON(c)
+  if !body.contains("title") (
+    c.badRequest("assignment titles must be between 1 and 120 characters")
+    return
+  )
+  object assignment = {
+    _id: "asg" ++ randomString(10),
+    classId: classDoc["_id"],
+    title: "",
+    instructions: "",
+    starterProjectId: "",
+    dueAt: 0,
+    createdAt: timestamp,
+    createdBy: contextString(c, "userId")
+  }
+  if !readAssignmentFields(c, assignment, body) return
+  void assignmentDocs.insertOne(assignment)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "assignment_created", {assignmentId: assignment["_id"], title: assignment.title})
+  c.json(201, {ok: true, assignment: assignmentSummary(assignment, studentDocs.where("classId", "==", classDoc["_id"].toStr()).count())})
+)
+
+def classAssignmentOrFail(*serve.Context c, object classDoc) object (
+  object assignment = (assignmentDocs.findById(c.param("aid")) ?? {})
+  if assignment.len == 0 or assignment.classId.toStr() != classDoc["_id"].toStr() (
+    c.notFound("assignment not found")
+    return {}
+  )
+  return assignment
+)
+
+def handleGetAssignment(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object assignment = classAssignmentOrFail(c, classDoc)
+  if assignment.len == 0 return
+  string assignmentId = assignment["_id"].toStr()
+  array students = studentsInClass(classDoc["_id"].toStr())
+  array rows = []
+  for i students.len (
+    object student = students[i].assert(object)
+    object submission = (submissionDocs.findById(assignmentId ++ ":" ++ student["_id"].toStr()) ?? {})
+    rows.append({
+      student: {id: student["_id"], displayName: student.displayName},
+      submission: if submission.len == 0 then null else submission,
+      group: if submission.len == 0 then null else groupForSubmission(submission)
+    })
+  )
+  c.json(200, {ok: true, assignment: assignmentSummary(assignment, students.len), rows: rows})
+)
+
+def handleUpdateAssignment(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object assignment = classAssignmentOrFail(c, classDoc)
+  if assignment.len == 0 return
+  if !readAssignmentFields(c, assignment, requestJSON(c)) return
+  putDocument(assignmentDocs, assignment["_id"].toStr(), assignment)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "assignment_updated", {assignmentId: assignment["_id"]})
+  c.json(200, {ok: true, assignment: assignmentSummary(assignment, studentDocs.where("classId", "==", classDoc["_id"].toStr()).count())})
+)
+
+def handleDeleteAssignment(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  object assignment = classAssignmentOrFail(c, classDoc)
+  if assignment.len == 0 return
+  deleteDocumentsByField(submissionDocs, "assignmentId", assignment["_id"].toStr())
+  void assignmentDocs.deleteOne({_id: assignment["_id"]})
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "assignment_deleted", {assignmentId: assignment["_id"], title: assignment.title})
+  c.json(200, {ok: true})
+)

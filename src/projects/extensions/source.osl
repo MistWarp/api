@@ -1,0 +1,55 @@
+export {
+  handleGetProjectExtensionSource,
+  projectTrustedExtensions
+}
+
+def projectTrustedExtensions(object project) array (
+  array res = []
+  if !project.contains("extensions") or project.extensions == null (
+    return res
+  )
+  object policy = loadExtensionPolicy()
+  array extensions = project.extensions.assert(array)
+  for i extensions.len (
+    object extension = extensions[i].assert(object)
+    string hash = extension.hash.toStr()
+    string extensionUrl = extension.url.toStr()
+    if !isGalleryExtensionUrl(extensionUrl) and extensionStatus(policy, hash, extensionUrl) == "trusted" (
+      res.append(extensionUrl.hashSHA256())
+    )
+  )
+  return res
+)
+
+def handleGetProjectExtensionSource(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  string urlHash = c.param("hash")
+  if !canViewProjectJson(project, c) or !isExtensionHash(urlHash) (
+    c.notFound("extension not found")
+    return
+  )
+  string sourceHash = ""
+  if project.contains("extensions") and project.extensions != null (
+    object policy = loadExtensionPolicy()
+    array extensions = project.extensions.assert(array)
+    for i extensions.len (
+      object extension = extensions[i].assert(object)
+      if extension.url.toStr().hashSHA256() == urlHash and extensionStatus(policy, extension.hash.toStr(), extension.url.toStr()) != "blocked" (
+        sourceHash = extension.hash.toStr()
+      )
+    )
+  )
+  string path = extensionSourcePath(sourceHash)
+  if sourceHash == "" or !fs.exists(path) (
+    c.notFound("extension not found")
+    return
+  )
+  c.setHeader("Content-Type", "application/javascript; charset=utf-8")
+  c.setHeader("Cache-Control", "private, max-age=31536000, immutable")
+  c.file(path)
+)

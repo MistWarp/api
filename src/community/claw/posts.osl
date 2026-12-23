@@ -1,0 +1,218 @@
+export {
+  handleClawPostAccess,
+  handlePostAsMistWarp
+}
+
+number clawPostMaxChars = 5000
+number clawPostMaxAttachments = 10
+number clawPollMaxOptionChars = 80
+number clawIdempotencyKeyMaxChars = 64
+*cache.Cache clawTokenAccountCache = cache.new({capacity: 4, ttl: 600000})
+array clawPassedErrorCodes = [
+  "content_too_long", "empty_post", "invalid_attachment", "too_many_attachments", "invalid_poll", "tier_required",
+  "invalid_os", "rate_limited", "too_many_requests", "idempotency_in_progress", "idempotency_key_reused"
+]
+
+def clawTokenAccountId() string (
+  string known = clawTokenAccountCache.get("id").assertElse(string, "")
+  if known != "" (
+    return known
+  )
+  object failed = {body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false}
+  object response = requests.get(roturBase ++ "/v2/me", {
+    timeoutMs: 10000,
+    headers: {"Authorization": "Bearer " ++ mistwarpClawToken}
+  }).unwrapOr(failed)
+  auto parsed = json.parse(response.body ?? "", {type: "object"})
+  if response.status != 200 or parsed.isErr() (
+    return ""
+  )
+  object data = parsed.unwrap().assert(object)
+  string id = (data["sys.id"] ?? data.id ?? "").toStr()
+  if id != "" (
+    clawTokenAccountCache.set("id", id)
+  )
+  return id
+)
+
+def clawPostAccess(*serve.Context c) object (
+  if !contextBool(c, "authenticated") or isStudentUserId(contextString(c, "userId")) (
+    return {access: "no", tier: ""}
+  )
+  if mistwarpClawToken == "" (
+    return {access: "unavailable", tier: ""}
+  )
+  object snapshot = roturOrgSnapshot(mistwarpClawAccount)
+  if !snapshot.ok (
+    return {access: if snapshot.contains("unavailable") and snapshot.unavailable == true then "unavailable" else "no", tier: ""}
+  )
+  object org = snapshot.org.assertElse(object, {})
+  string tier = (org.tier ?? "").toStr()
+  if !orgMemberCanPost(snapshot, contextString(c, "userId"), contextString(c, "username")) (
+    return {access: "no", tier: tier}
+  )
+  string orgId = (org.id ?? "").toStr()
+  string tokenAccount = clawTokenAccountId()
+  if orgId == "" or tokenAccount != orgId (
+    log "WARNING: MISTWARP_CLAW_TOKEN does not sign in as the " ++ mistwarpClawAccount ++ " org, so nobody can post as it"
+    return {access: "unavailable", tier: tier}
+  )
+  return {access: "yes", tier: tier}
+)
+
+def handleClawPostAccess(*serve.Context c) (
+  object found = clawPostAccess(c)
+  string access = found.access.toStr()
+  c.json(200, {ok: true, account: mistwarpClawAccount, canPost: access == "yes", unavailable: access == "unavailable", tier: found.tier.toStr()})
+)
+
+def cleanAttachments(object body) object (
+  if !body.contains("attachments") or body.attachments == null (
+    return {ok: true, list: []}
+  )
+  array raw = body.attachments.assertElse(array, [])
+  if raw.len > clawPostMaxAttachments (
+    return {ok: false, error: "too many attachments"}
+  )
+  array list = []
+  for i raw.len (
+    string link = raw[i].toStr().strip()
+    if !link.startsWith("https://") or link.len > 500 or link.contains(",") (
+      return {ok: false, error: "invalid attachment"}
+    )
+    list.append(link)
+  )
+  return {ok: true, list: list}
+)
+
+def cleanPoll(object body) object (
+  if !body.contains("poll") or body.poll == null (
+    return {ok: true, options: []}
+  )
+  array raw = body.poll.assertElse(array, [])
+  array options = []
+  for i raw.len (
+    string choice = raw[i].toStr().strip()
+    if choice != "" (
+      if choice.len > clawPollMaxOptionChars (
+        return {ok: false, error: "poll options can be at most 80 characters"}
+      )
+      options.append(choice)
+    )
+  )
+  if options.len < 2 or options.len > 6 (
+    return {ok: false, error: "a poll needs between 2 and 6 options"}
+  )
+  return {ok: true, options: options}
+)
+
+def mistwarpPostBody(object body) object (
+  string content = (body.content ?? "").toStr().strip()
+  if content.len > clawPostMaxChars (
+    return {ok: false, error: "post is too long"}
+  )
+  object attachments = cleanAttachments(body)
+  if !attachments.ok (
+    return attachments
+  )
+  object poll = cleanPoll(body)
+  if !poll.ok (
+    return poll
+  )
+  array links = attachments.list.assertElse(array, [])
+  array options = poll.options.assertElse(array, [])
+  if content == "" and links.len == 0 and options.len == 0 (
+    return {ok: false, error: "post needs text, an attachment or a poll"}
+  )
+  object out = {content: content, os: "MistWarp"}
+  if links.len > 0 (
+    out.attachments = links.join(",")
+  )
+  if options.len > 0 (
+    out.poll = json.stringify(options)
+  )
+  return {ok: true, body: out}
+)
+
+def clawIdempotencyKey(*serve.Context c) object (
+  string key = (c.header("Idempotency-Key") ?? "").strip()
+  if key == "" (
+    return {ok: true, key: ""}
+  )
+  if key.len > clawIdempotencyKeyMaxChars (
+    return {ok: false}
+  )
+  string allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+  for i key.len (
+    if !allowed.contains(key[i]) (
+      return {ok: false}
+    )
+  )
+  return {ok: true, key: contextString(c, "userId") ++ ":" ++ key}
+)
+
+def roturPostError(object response) object (
+  auto parsed = json.parse(response.body ?? "", {type: "object"})
+  object data = if parsed.isOk() then parsed.unwrap().assert(object) else {}
+  string message = (data.error ?? "").toStr()
+  string code = (data.code ?? "").toStr()
+  if response.status >= 400 and response.status < 500 and message != "" and clawPassedErrorCodes.contains(code) (
+    return {status: response.status, body: {ok: false, code: code, error: message}}
+  )
+  log "WARNING: Rotur refused a post as " ++ mistwarpClawAccount ++ " with " ++ response.status.toStr() ++ " " ++ code
+  return {status: 503, body: {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."}}
+)
+
+def recordClawPost(string postId,*serve.Context c) (
+  if postId == "" (
+    return
+  )
+  object entry = {_id: postId, account: mistwarpClawAccount, userId: contextString(c, "userId"), username: contextString(c, "username"), created: timestamp}
+  if !putDocument(clawPostDocs, postId, entry) (
+    log "WARNING: could not record who posted " ++ postId ++ " as " ++ mistwarpClawAccount
+  )
+)
+
+def handlePostAsMistWarp(*serve.Context c) (
+  string access = clawPostAccess(c).access.toStr()
+  if access == "unavailable" (
+    c.json(503, {ok: false, code: "rotur_unavailable", error: "Rotur can't be reached right now. Try again soon."})
+    return
+  )
+  if access != "yes" (
+    c.json(403, {ok: false, code: "org_forbidden", error: "you cannot post as " ++ mistwarpClawAccount})
+    return
+  )
+  object idempotency = clawIdempotencyKey(c)
+  if !idempotency.ok (
+    c.json(400, {ok: false, code: "invalid_idempotency_key", error: "invalid Idempotency-Key"})
+    return
+  )
+  object built = mistwarpPostBody(requestJSON(c))
+  if !built.ok (
+    c.json(400, {ok: false, code: "invalid_post", error: built.error.toStr()})
+    return
+  )
+  object headers = {"Authorization": "Bearer " ++ mistwarpClawToken, "Content-Type": "application/json"}
+  if idempotency.key.toStr() != "" (
+    headers["Idempotency-Key"] = idempotency.key.toStr()
+  )
+  object failed = {body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false}
+  object response = requests.post(roturBase ++ "/v2/posts", {
+    timeoutMs: 75000,
+    headers: headers,
+    body: json.stringify(built.body)
+  }).unwrapOr(failed)
+  if response.status < 200 or response.status >= 300 (
+    object refused = roturPostError(response)
+    log "WARNING: Claw post as " ++ mistwarpClawAccount ++ " by " ++ contextString(c, "username") ++ " failed with " ++ response.status.toStr()
+    c.json(refused.status.assert(number), refused.body.assert(object))
+    return
+  )
+  auto parsed = json.parse(response.body ?? "", {type: "object"})
+  object post = if parsed.isOk() then parsed.unwrap().assert(object) else {}
+  string postId = (post.id ?? "").toStr()
+  recordClawPost(postId, c)
+  log "Claw post " ++ postId ++ " published as " ++ mistwarpClawAccount ++ " by " ++ contextString(c, "username")
+  c.json(201, {ok: true, post: post})
+)

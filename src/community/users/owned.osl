@@ -1,0 +1,115 @@
+export {
+  handleGetUserProjects,
+  ownerIndexCount,
+  ownerIndexEntries
+}
+
+def sortProjectsByEditedDesc(array items) array (
+  array sorted = []
+  for i items.len (
+    object current = items[i].assert(object)
+    number currentEdited = current.edited.toNum()
+    boolean inserted = false
+    array next = []
+    for j sorted.len (
+      object other = sorted[j].assert(object)
+      if !inserted and currentEdited > other.edited.toNum() (
+        next.append(current)
+        inserted = true
+      )
+      next.append(other)
+    )
+    if !inserted (
+      next.append(current)
+    )
+    sorted = next
+  )
+  return sorted
+)
+
+def ownerIndexEntries(string owner, boolean includeUnshared) array (
+  string ownerKey = normalizeUsername(owner)
+  string ownerId = userIdForUsername(owner)
+  object seen = {}
+  array stored = []
+  if ownerId != "" (
+    array idMatches = projectSearchDocs.where("ownerId", "==", ownerId).sort("edited", "desc").all()
+    for i idMatches.len (
+      object entry = idMatches[i].assert(object)
+      string pid = entry.id.toStr()
+      if !seen.contains(pid) (
+        seen[pid] = true
+        stored.append(entry)
+      )
+    )
+  )
+  if ownerKey != "" (
+    array keyMatches = projectSearchDocs.where("ownerKey", "==", ownerKey).sort("edited", "desc").all()
+    for i keyMatches.len (
+      object entry = keyMatches[i].assert(object)
+      string pid = entry.id.toStr()
+      boolean orgEntry = (entry.ownerType ?? "").toStr() == "org"
+      if orgEntry and (ownerId == "" or (entry.ownerId ?? "").toStr() != ownerId) (
+        continue
+      )
+      if ownerId != "" and (entry.ownerId ?? "").toStr() != ownerId (
+        entry.ownerId = ownerId
+        putDocument(projectSearchDocs, entry["_id"].toStr(), entry)
+        auto loaded = loadProject(pid)
+        if loaded.ok (
+          object project = loaded.project.assert(object)
+          if (project.ownerId ?? "").toStr() != ownerId (
+            project.ownerId = ownerId
+            saveProject(project)
+          )
+        )
+      )
+      if !seen.contains(pid) (
+        seen[pid] = true
+        stored.append(entry)
+      )
+    )
+  )
+  array sorted = sortProjectsByEditedDesc(stored)
+  array entries = []
+  for i sorted.len (
+    object entry = sorted[i].assert(object)
+    if entry.shared == true or includeUnshared (
+      entries.append(entry)
+    )
+  )
+  return entries
+)
+
+def ownerIndexCount(string owner, boolean includeUnshared) number (
+  return ownerIndexEntries(owner, includeUnshared).len
+)
+
+def ownerIndexPage(string owner, boolean includeUnshared, number offset, number limit) array (
+  array entries = ownerIndexEntries(owner, includeUnshared)
+  return paginate(entries, offset, limit)
+)
+
+def handleGetUserProjects(*serve.Context c) (
+  string name = c.param("name")
+  if userIdForUsername(name) == "" (
+    discoverUserIdentity(name)
+  )
+  boolean includeUnshared = isViewerOwner(c, name) and c.queryBool("all", false)
+  array projects = projectsVisibleTo(ownerIndexEntries(name, includeUnshared), c)
+  number requestedLimit = c.queryInt("limit", 0)
+  if requestedLimit > 0 (
+    number total = projects.len
+    number offset = clampNumber(c.queryInt("offset", 0), 0, total)
+    number limit = clampNumber(requestedLimit, 1, 100)
+    array page = paginate(projects, offset, limit)
+    c.json(200, {
+      ok: true,
+      projects: if includeUnshared then viewerThumbEntries(page) else page,
+      total: total,
+      nextOffset: clampNumber(offset + limit, 0, total)
+    })
+    return
+  )
+  c.json(200, {ok: true, projects: projects, total: projects.len})
+)

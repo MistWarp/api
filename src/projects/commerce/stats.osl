@@ -1,0 +1,99 @@
+export {
+  handleGetMyStats,
+  projectBuyers,
+  projectRevenue,
+  projectSaves
+}
+
+def projectRevenue(object project) number (
+  if project.contains("revenue") and project.revenue != null (
+    return project.revenue.toNum()
+  )
+  return 0
+)
+
+def projectSaves(object project) number (
+  if project.contains("saves") and project.saves != null (
+    return project.saves.toNum()
+  )
+  return 0
+)
+
+def projectBuyers(object project) array (
+  if project.contains("buyers") and project.buyers != null (
+    return project.buyers.assert(array)
+  )
+  return []
+)
+
+def mergeDayHistory(object into, object from) (
+  array days = from.getKeys()
+  for i days.len (
+    string k = days[i].toStr()
+    number cur = 0
+    if into.contains(k) (
+      cur = into[k].toNum()
+    )
+    into[k] = cur + from[k].toNum()
+  )
+)
+
+def handleGetMyStats(*serve.Context c) (
+  string owner = normalizeUsername(contextString(c, "username"))
+  number analyticsDays = mistwarpBenefitsForUserId(contextString(c, "userId")).analyticsDays.toNum()
+  array projects = projectSearchDocs.where("ownerKey", "==", owner).all()
+  number today = (timestamp / 86400000).toInt()
+
+  number totalViews = 0
+  number totalHearts = 0
+  number totalRevenue = 0
+  number totalBuyers = 0
+  number projectCount = 0
+  number sharedCount = 0
+  object viewHistory = {}
+  object saleHistory = {}
+
+  for i projects.len (
+    object entry = projects[i].assert(object)
+    auto res = loadProject(entry.id.toStr())
+    if res.ok (
+      object p = res.project.assert(object)
+      projectCount += 1
+      if projectVisibility(p) == "public" (
+        sharedCount += 1
+      )
+      totalViews += p.views.toNum()
+      totalHearts += p.loves.assert(array).len
+      totalRevenue += projectRevenue(p)
+      totalBuyers += projectBuyers(p).len
+      if p.contains("viewHistory") and p.viewHistory != null (
+        mergeDayHistory(viewHistory, p.viewHistory.assert(object))
+      )
+      if p.contains("saleHistory") and p.saleHistory != null (
+        mergeDayHistory(saleHistory, p.saleHistory.assert(object))
+      )
+    )
+  )
+
+  number viewsThisMonth = 0
+  array vk = viewHistory.getKeys()
+  for i vk.len (
+    if today - vk[i].toNum() < 30 (
+      viewsThisMonth += viewHistory[vk[i].toStr()].toNum()
+    )
+  )
+
+  object stats = {
+    totalViews: totalViews,
+    viewsThisMonth: viewsThisMonth,
+    totalHearts: totalHearts,
+    totalRevenue: totalRevenue,
+    totalBuyers: totalBuyers,
+    projectCount: projectCount,
+    sharedCount: sharedCount,
+    viewHistory: trimDayHistory(viewHistory, analyticsDays),
+    saleHistory: trimDayHistory(saleHistory, analyticsDays),
+    historyDays: analyticsDays
+  }
+  c.json(200, {ok: true, stats: stats})
+)

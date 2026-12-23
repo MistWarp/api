@@ -1,0 +1,125 @@
+export {
+  addNotification,
+  notifyContentOwner,
+  notifyContentOwnerExcept
+}
+
+def addNotification(string target, string actor, string notifType, object extra) (
+  string targetKey = normalizeUsername(target)
+  string actorKey = normalizeUsername(actor)
+  if targetKey == "" or targetKey == actorKey (
+    return
+  )
+  string targetId = userIdForUsername(target)
+  string actorId = ""
+  if actorKey != "" (
+    actorId = userIdForUsername(actor)
+  )
+  object targetSafety = loadSafety(target)
+  if targetSafety.blocked.assert(array).contains(actorKey) or targetSafety.muted.assert(array).contains(actorKey) (
+    return
+  )
+  if actorKey != "" and userHasBlocked(actor, target) (
+    return
+  )
+  if actorKey != "" and userShadowBanned(actor) (
+    return
+  )
+  object payload = sanitizeNotificationPayload(extra, notifType, actor)
+
+  object item = {
+    id: "n" ++ randomString(12),
+    type: notifType,
+    actor: actor,
+    actorId: actorId,
+    created: timestamp,
+    platform: "mistwarp",
+    platform_data: payload,
+    read: false
+  }
+
+  boolean keepLocal = isStudentUserId(targetId) or isStudentUserId(actorId) or isStudentUsername(actor) or notifType.startsWith("classroom_")
+  if !keepLocal (
+    if postRoturNotification(targetKey, targetId, actor, actorId, notifType, payload) (
+      return
+    )
+    if !roturMessageAllowed(actor, target) (
+      return
+    )
+  )
+
+  sync.lock("notifications:" ++ targetKey)
+  defer sync.unlock("notifications:" ++ targetKey)
+  array items = loadNotifications(targetKey)
+  array next = [item]
+  number kept = 1
+  for i items.len (
+    object existing = items[i]
+    boolean same = existing.type.toStr() == notifType and normalizeUsername(existing.actor.toStr()) == normalizeUsername(actor)
+    object existingPd = {}
+    if typeof(existing.platform_data) == "object" (
+      existingPd = existing.platform_data
+    )
+    array payloadKeys = payload.getKeys()
+    for j payloadKeys.len (
+      string k = payloadKeys[j].toStr()
+      if !existingPd.contains(k) or existingPd[k] != payload[k] (
+        same = false
+      )
+    )
+    if same (
+      continue
+    )
+    if kept < 50 (
+      next.append(existing)
+      kept += 1
+    )
+  )
+  saveNotifications(targetKey, next)
+)
+
+def notifyContentOwner(object content, string actor, string notifType, object extra) (
+  notifyContentOwnerExcept(content, actor, notifType, extra, [])
+)
+
+def notifyContentOwnerExcept(object content, string actor, string notifType, object extra, array skip) (
+  string owner = (content.owner ?? "").toStr()
+  if !isOrgOwned(content) (
+    addNotification(owner, actor, notifType, extra)
+    return
+  )
+  string ownerId = (content.ownerId ?? "").toStr()
+  string fanOutKey = ownerId ++ ":" ++ owner ++ ":" ++ actor ++ ":" ++ notifType ++ ":" ++ extra.toStr()
+  if notifType != "purchase" (
+    if recentOrgFanOuts.get(fanOutKey).assertElse(boolean, false) (
+      return
+    )
+    recentOrgFanOuts.set(fanOutKey, true)
+  )
+  thread.new(notifyOrgPublishers, owner, ownerId, actor, notifType, extra, fanOutKey, skip)
+)
+
+number orgNotificationLimit = 25
+*cache.Cache recentOrgFanOuts = cache.new({capacity: 10000, ttl: 600000})
+
+def notifyOrgPublishers(string owner, string ownerId, string actor, string notifType, object extra, string fanOutKey, array skip) (
+  object snapshot = roturOrgSnapshot(if ownerId != "" then ownerId else owner)
+  if !snapshot.ok and snapshot.contains("unavailable") and snapshot.unavailable == true (
+    recentOrgFanOuts.delete(fanOutKey)
+    return
+  )
+  if !snapshot.ok or (ownerId != "" and (snapshot.org.assertElse(object, {}).id ?? "").toStr() != ownerId) (
+    return
+  )
+  array names = orgPublisherNames(snapshot)
+  number sent = 0
+  for i names.len (
+    if sent >= orgNotificationLimit (
+      return
+    )
+    if normalizeUsername(names[i].toStr()) != normalizeUsername(actor) and !stringArrayContainsUser(skip, names[i].toStr()) (
+      addNotification(names[i].toStr(), actor, notifType, extra)
+      sent += 1
+    )
+  )
+)

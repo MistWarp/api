@@ -1,0 +1,50 @@
+export {
+  handleClosePull
+}
+
+def handleClosePull(*serve.Context c) (
+  object pull = pullDocument(c.param("id"), c.param("index"))
+  if pull.len == 0 or pull.state.toStr() != "open" (
+    c.notFound("open pull request not found")
+    return
+  )
+  auto targetResult = loadProject(pull.targetProjectId.toStr())
+  if !targetResult.ok (
+    c.notFound("project not found")
+    return
+  )
+  object target = targetResult.project.assert(object)
+  if !canClosePull(pull, target, c) (
+    c.forbidden("only the fork owner and project maintainers can close this pull request")
+    return
+  )
+  object closed = closePullLocked(target.id.toStr(), pull.index.toStr())
+  if (closed.writeFailed ?? false) == true (
+    c.internalError("could not close pull request")
+    return
+  )
+  if closed.len == 0 (
+    c.json(409, {ok: false, error: "the pull request is no longer open", code: "pull_not_open"})
+    return
+  )
+  object response = pullResponse(closed)
+  response.canClose = true
+  response.canMerge = canEditProject(target, c)
+  c.json(200, {ok: true, pull: response})
+)
+
+def closePullLocked(string targetId, string pullIndex) object (
+  string pullLock = "pull-comment-count:" ++ targetId ++ ":" ++ pullIndex
+  sync.lock(pullLock)
+  defer sync.unlock(pullLock)
+  object latest = pullDocument(targetId, pullIndex)
+  if latest.len == 0 or (latest.state ?? "").toStr() != "open" (
+    return {}
+  )
+  latest.state = "closed"
+  latest.updated = timestamp
+  if !putDocument(pullDocs, latest["_id"].toStr(), latest) (
+    return {writeFailed: true}
+  )
+  return latest
+)

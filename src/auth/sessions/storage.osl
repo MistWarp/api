@@ -1,0 +1,109 @@
+export {
+  cleanupExpiredSessions,
+  clearAuthCookie,
+  createSession,
+  getSession,
+  sessionCache,
+  setAuthCookie
+}
+
+*cache.Cache sessionCache = cache.new({capacity: 10000, ttl: 3600000})
+
+def setAuthCookie(*serve.Context c, string sessionId) (
+  c.setCookie("auth_token", sessionId, {maxAge: 604800000, path: "/", domain: "", secure: appURL.startsWith("https://"), httpOnly: true})
+)
+
+def clearAuthCookie(*serve.Context c) (
+  c.clearCookie("auth_token")
+)
+
+def createSession(string username, string userId, boolean minor) string (
+  string sessionId = randomString(32)
+  object session = {
+    username: username,
+    userId: userId,
+    minor: minor,
+    createdAt: timestamp
+  }
+  writeFile(sessionsDir ++ sessionId ++ ".json", session)
+  sessionCache.set(sessionId, session)
+  return sessionId
+)
+
+def createScopedSession(string parentToken, object parent, string scope, number expiresAt) string (
+  string sessionId = randomString(32)
+  object session = {
+    username: parent.username,
+    userId: parent.userId,
+    minor: parent.minor == true,
+    createdAt: timestamp,
+    scope: scope,
+    expiresAt: expiresAt,
+    parent: parentToken
+  }
+  writeFile(sessionsDir ++ sessionId ++ ".json", session)
+  sessionCache.set(sessionId, session)
+  return sessionId
+)
+
+def getSession(string token) object (
+  if !isSafePathPart(token) (
+    return {ok: false, error: "invalid token"}
+  )
+  string path = sessionsDir ++ token ++ ".json"
+  object session = {}
+  if sessionCache.has(token) (
+    session = sessionCache.get(token).assert(object)
+  ) else (
+    auto res = readFile(path)
+    if !res.ok (
+      return {ok: false, error: "session not found"}
+    )
+    session = res.data.assert(object)
+    sessionCache.set(token, session)
+  )
+  if timestamp - session.createdAt.toNum() > 604800000 (
+    void fs.remove(path)
+    sessionCache.delete(token)
+    return {ok: false, error: "session expired"}
+  )
+  string scope = (session.scope ?? "").toStr()
+  if scope != "" (
+    string parentToken = (session.parent ?? "").toStr()
+    if timestamp > (session.expiresAt ?? 0).toNum() or parentToken == "" or parentToken == token or !getSession(parentToken).ok (
+      void fs.remove(path)
+      sessionCache.delete(token)
+      return {ok: false, error: "session expired"}
+    )
+  )
+  string username = session.username.toStr()
+  string userId = session.userId.toStr()
+  string mapped = refreshUsernameForId(userId)
+  if mapped != "" (
+    username = mapped
+  )
+  return {ok: true, username: username, userId: userId, minor: session.minor == true, scope: scope}
+)
+
+def deleteSession(string token) boolean (
+  if !isSafePathPart(token) (
+    return false
+  )
+  sessionCache.delete(token)
+  return fs.remove(sessionsDir ++ token ++ ".json")
+)
+
+def cleanupExpiredSessions() (
+  array files = fs.readDir(sessionsDir).unwrapOr([])
+  for i files.len (
+    string path = sessionsDir ++ files[i].toStr()
+    auto res = readFile(path)
+    if res.ok (
+      object session = res.data.assert(object)
+      boolean scopedExpired = (session.scope ?? "").toStr() != "" and (timestamp > (session.expiresAt ?? 0).toNum() or !fs.exists(sessionsDir ++ (session.parent ?? "").toStr() ++ ".json"))
+      if timestamp - session.createdAt.toNum() > 604800000 or scopedExpired (
+        void fs.remove(path)
+      )
+    )
+  )
+)

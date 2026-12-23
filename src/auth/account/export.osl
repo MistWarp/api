@@ -1,0 +1,51 @@
+export {
+  handleExportMyData
+}
+
+def collectMyComments(string username) array (
+  string key = normalizeUsername(username)
+  array mine = []
+  array files = fs.readDir(commentsDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    string source = name.replace(".jsonl", "").replace(".json", "")
+    array comments = loadComments(source)
+    for j comments.len (
+      object comment = comments[j].assert(object)
+      if normalizeUsername(comment.author.toStr()) == key (
+        mine.append({source: source, comment: comment})
+      )
+    )
+  )
+  return mine
+)
+
+def handleExportMyData(*serve.Context c) (
+  string username = contextString(c, "username")
+  object profile = loadProfile(username)
+  auto storedSettings = readFile(settingsPath(username))
+  object settings = {}
+  if storedSettings.ok (
+    settings = storedSettings.data.assert(object)
+  )
+  auto storedAgreement = readFile(acceptancePath(username))
+  object agreement = {}
+  if storedAgreement.ok (
+    agreement = storedAgreement.data.assert(object)
+  )
+  c.json(200, {
+    ok: true,
+    exportedAt: timestamp,
+    account: {username: username, roturUserId: contextString(c, "userId")},
+    profile: profile,
+    projects: ownerIndexEntries(username, true),
+    comments: collectMyComments(username),
+    notifications: loadNotifications(username),
+    activity: loadActivity(username),
+    settings: settings,
+    safety: loadSafety(username),
+    gameData: collectGameDataForUser(contextString(c, "userId")),
+    backpack: collectBackpackForUser(contextString(c, "userId")),
+    agreement: agreement
+  })
+)

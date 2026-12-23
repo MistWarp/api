@@ -1,0 +1,64 @@
+import "std:testing"
+import "std:json"
+import "./play_signals.osl"
+import "./engagement.osl"
+import "./featured.osl"
+
+number now = 8000000000000
+PlaySignals signals = PlaySignals()
+
+object[] entries = []
+for i 60 (
+  entries.append({id: "p" ++ i.toStr(), ownerKey: "owner" ++ (i % 40).toStr(), thumbUrl: "/t.png", weekViews: 1 + (61 - i), loveCount: 1, sharedAt: 1})
+)
+for i 5 (
+  entries.append({id: "new" ++ i.toStr(), ownerKey: "newcomer" ++ i.toStr(), thumbUrl: "/t.png", weekViews: 0, loveCount: 0, sharedAt: now})
+)
+entries.append({id: "bare", ownerKey: "bare", thumbUrl: "", weekViews: 500, loveCount: 0, sharedAt: now})
+Engagement engagement = newEngagement(entries, now)
+engagement.answered["new1"] = true
+
+string[] picked = pickFeatured(entries, engagement, signals, {}, 100)
+testing.assert(picked.len == 9, "a full day has nine projects")
+testing.assert(json.stringify(picked) == json.stringify(pickFeatured(entries, engagement, signals, {}, 100)), "the same day always gives the same picks")
+testing.assert(json.stringify(picked) != json.stringify(pickFeatured(entries, engagement, signals, {}, 101)), "another day gives other picks")
+
+string[string] ownerOf = {}
+for i entries.len (
+  ownerOf[entries[i].id.toStr()] = entries[i].ownerKey.toStr()
+)
+number fresh = 0
+string[boolean] owners = {}
+for i picked.len (
+  if picked[i].startsWith("new") (
+    fresh += 1
+  )
+  owners[ownerOf[picked[i]] ?? ""] = true
+)
+testing.assert(fresh == 3 and !picked[1].startsWith("new"), "three places go to unanswered new projects, never the first")
+testing.assert(owners.getKeys().len == picked.len, "each creator appears once")
+testing.assert(!picked.contains("bare") and !picked.contains("new1"), "projects need a thumbnail, and answered ones do not take a new project place")
+
+object stored = {}
+for d 6 (
+  object next = nextFeatured(stored, entries, engagement, signals, 200 + d)
+  if d > 1 and d < 4 (
+    string[] today = next.projects.assert(string[])
+    object before = stored.recent.assert(object)
+    for i today.len (
+      testing.assert(!before.contains(today[i]), "projects rest for some days after being featured")
+    )
+  )
+  stored = next
+)
+object later = nextFeatured(stored, entries, engagement, signals, 300)
+object laterRecent = later.recent.assert(object)
+testing.assert(laterRecent.getKeys().len == 9, "old picks leave the history")
+
+object[] few = [{id: "one", ownerKey: "x", thumbUrl: "/t.png", weekViews: 3, loveCount: 1, sharedAt: 1}]
+testing.assert(json.stringify(pickFeatured(few, newEngagement(few, now), signals, {one: 99}, 100)) == "[\"one\"]", "a small catalogue repeats rather than going empty")
+testing.assert(pickFeatured([], engagement, signals, {}, 100).len == 0, "an empty catalogue features nothing")
+object written = json.parse(json.stringify(later), {type: "object"}).unwrap().assert(object)
+testing.assert(savedFeatured(written, 300).len == 9 and savedFeatured(written, 301).len == 0, "saved picks last for their day")
+testing.assert(featuredEntries(few, ["gone", "one"]).len == 1, "projects that are no longer listed drop out")
+testing.assert(pickFeatured([{id: "quiet", ownerKey: "x", thumbUrl: "/t.png", weekViews: 0, sharedAt: 1}], Engagement(), signals, {}, 100).len == 1, "a quiet site still features something")

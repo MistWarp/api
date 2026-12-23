@@ -1,0 +1,55 @@
+export {
+  classStudentOrFail,
+  loadStudent,
+  studentForUsername,
+  studentResponse,
+  studentsInClass
+}
+
+def loadStudent(string id) object (
+  if !isStudentUserId(id) (
+    return {}
+  )
+  return (studentDocs.findById(id) ?? {})
+)
+
+def studentForUsername(string username) object (
+  if !isStudentUsername(username) (
+    return {}
+  )
+  string userId = userIdForUsername(username)
+  if userId == "" (
+    return {}
+  )
+  return loadStudent(userId)
+)
+
+def studentsInClass(string classId) array (
+  array students = studentDocs.where("classId", "==", classId).all()
+  students.sortBy("displayKey", "ascending")
+  return students
+)
+
+def studentResponse(object student) object (
+  string username = student.username.toStr()
+  return {
+    id: student["_id"],
+    displayName: student.displayName,
+    username: username,
+    disabled: student.disabled == true,
+    locked: studentLoginLocked(student, timestamp),
+    createdAt: student.createdAt,
+    lastLoginAt: student.lastLoginAt ?? 0,
+    storageBytes: ownerStorageBytes(username),
+    projectCount: ownerIndexEntries(username, true).len
+  }
+)
+
+def classStudentOrFail(*serve.Context c, object classDoc) object (
+  object student = loadStudent(c.param("sid"))
+  if student.len == 0 or student.classId.toStr() != classDoc["_id"].toStr() (
+    c.notFound("student not found")
+    return {}
+  )
+  return student
+)

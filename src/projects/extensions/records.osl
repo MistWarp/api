@@ -1,0 +1,137 @@
+export {}
+
+def extensionSourcePath(string hash) string (
+  return extensionsDir ++ hash ++ ".js"
+)
+
+def extensionRecordPath(string hash) string (
+  return extensionsDir ++ hash ++ ".json"
+)
+
+def extensionHeaderValue(string line, string prefix) string (
+  string value = line.trim(prefix.len + 1, line.len).strip()
+  if value.len > 500 (
+    return value.trim(1, 500)
+  )
+  return value
+)
+
+def extensionMetadata(string hash) object (
+  object metadata = {}
+  if !fs.exists(extensionSourcePath(hash)) (
+    return metadata
+  )
+  *fs.File source = fs.open(extensionSourcePath(hash))
+  for i 50 (
+    if !source.eof() (
+      string line = source.readLine().strip()
+      if line.startsWith("// Name:") (
+        metadata.name = extensionHeaderValue(line, "// Name:")
+      )
+      if line.startsWith("// ID:") (
+        metadata.id = extensionHeaderValue(line, "// ID:")
+      )
+      if line.startsWith("// Description:") (
+        metadata.description = extensionHeaderValue(line, "// Description:")
+      )
+      if line.startsWith("// By:") (
+        metadata.author = extensionHeaderValue(line, "// By:")
+      )
+      if line.startsWith("// License:") (
+        metadata.license = extensionHeaderValue(line, "// License:")
+      )
+    )
+  )
+  source.close()
+  return metadata
+)
+
+def readExtensionRecord(string hash) object (
+  auto res = readFile(extensionRecordPath(hash))
+  if res.ok (
+    return res.data.assert(object)
+  )
+  return {}
+)
+
+def extensionRecord(object policy, string hash) object (
+  object record = readExtensionRecord(hash)
+  if record.getKeys().len > 0 (
+    return record
+  )
+  object hashes = policy.hashes.assert(object)
+  if hashes.contains(hash) (
+    return hashes[hash].assert(object)
+  )
+  return {}
+)
+
+def extensionRecordIsGallery(object record) boolean (
+  if record.contains("gallery") and record.gallery == true (
+    return true
+  )
+  if record.contains("urls") (
+    array urls = record.urls.assert(array)
+    for i urls.len (
+      if isGalleryExtensionUrl(urls[i].toStr()) (
+        return true
+      )
+    )
+  )
+  return false
+)
+
+def extensionStatus(object policy, string hash, string sourceUrl) string (
+  array blockedUrls = policy.blockedUrls.assert(array)
+  if blockedUrls.contains(sourceUrl) (
+    return "blocked"
+  )
+  object record = extensionRecord(policy, hash)
+  if extensionRecordIsGallery(record) (
+    return "trusted"
+  )
+  if record.contains("status") (
+    return record.status.toStr()
+  )
+  return "untrusted"
+)
+
+def ensureExtensionRecords(object policy) boolean (
+  object hashes = policy.hashes.assert(object)
+  array hashKeys = hashes.getKeys()
+  for i hashKeys.len (
+    string hash = hashKeys[i].toStr()
+    if isExtensionHash(hash) and !fs.exists(extensionRecordPath(hash)) (
+      object record = hashes[hash].assert(object)
+      if !record.contains("urls") (
+        record.urls = []
+      )
+      if !record.contains("projects") (
+        record.projects = []
+      )
+      if !writeMissingExtensionRecordLocked(hash, record) (
+        return false
+      )
+    )
+  )
+  array files = fs.readDir(extensionsDir).unwrapOr([])
+  for i files.len (
+    string fileName = files[i].toStr()
+    if fileName.endsWith(".js") (
+      string hash = fileName.split(".")[1]
+      if isExtensionHash(hash) and !fs.exists(extensionRecordPath(hash)) (
+        if !writeMissingExtensionRecordLocked(hash, {status: "untrusted", urls: [], projects: [], firstSeen: timestamp}) (
+          return false
+        )
+      )
+    )
+  )
+  return true
+)
+
+def writeMissingExtensionRecordLocked(string hash, object record) boolean (
+  string lockName = "extension-" ++ hash
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  return fs.exists(extensionRecordPath(hash)) or writeFile(extensionRecordPath(hash), record)
+)

@@ -1,0 +1,57 @@
+export {
+  handleViewProject
+}
+
+*cache.Cache viewDedup = cache.new({capacity: 100000, ttl: 21600000})
+*cache.Cache viewIndexFlush = cache.new({capacity: 100000, ttl: 600000})
+
+def handleViewProject(*serve.Context c) (
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  if !projectIsViewable(project) (
+    c.json(200, {ok: true})
+    return
+  )
+  string viewer = normalizeUsername(contextString(c, "username"))
+  string dedupKey = project.id.toStr() ++ "|" ++ viewer
+  if viewer == "" (
+    dedupKey = project.id.toStr() ++ "|ip:" ++ c.ip()
+  )
+  if viewDedup.has(dedupKey) (
+    c.json(200, {ok: true})
+    return
+  )
+  viewDedup.set(dedupKey, true)
+  project.views = project.views.toNum() + 1
+  object history = {}
+  if project.contains("viewHistory") and project.viewHistory != null (
+    history = project.viewHistory.assert(object)
+  )
+  number today = (timestamp / 86400000).toInt()
+  string dayKey = today.toStr()
+  number dayCount = 0
+  if history.contains(dayKey) (
+    dayCount = history[dayKey].toNum()
+  )
+  object pruned = {}
+  array dayKeys = history.getKeys()
+  for i dayKeys.len (
+    string k = dayKeys[i].toStr()
+    if today - k.toNum() < 31 (
+      pruned[k] = history[k]
+    )
+  )
+  pruned[dayKey] = dayCount + 1
+  project.viewHistory = pruned
+  saveProject(project)
+  string flushKey = project.id.toStr()
+  if !viewIndexFlush.has(flushKey) (
+    viewIndexFlush.set(flushKey, true)
+    upsertIndexEntry(project)
+  )
+  c.json(200, {ok: true})
+)

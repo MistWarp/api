@@ -1,0 +1,100 @@
+import "./snapshots.osl"
+
+export {
+  handleGetAssetBlob,
+  handleGetProjectBlob,
+  handleGetProjectWorkspace
+}
+
+string r2UploadQueueFile = "data/r2-upload-queue.json"
+
+def handleGetAssetBlob(*serve.Context c) (
+  string name = c.param("name")
+  string key = assetObjectKey(name)
+  if !isSafeBlobKey(key) (
+    c.notFound("blob not found")
+    return
+  )
+
+  string localUrl = publicUrl(key)
+  string remoteBase = if r2Local then "" else r2PublicBase
+  string assetUrl = assetUrlForLocation(name, fs.exists(localBlobPath(key)), blobBase() ++ "/assets", remoteBase)
+  if assetUrl != localUrl (
+    c.setHeader("Location", assetUrl)
+    c.setHeader("Cache-Control", remoteAssetRedirectCacheControl)
+    c.status(307)
+    return
+  )
+
+  serveBlobKey(c, key)
+)
+
+def handleGetProjectBlob(*serve.Context c) (
+  string id = c.param("id")
+  if !isSafePathPart(id) (
+    c.notFound("blob not found")
+    return
+  )
+
+  auto projectResult = loadProject(id)
+  if !projectResult.ok (
+    c.notFound("blob not found")
+    return
+  )
+  object project = projectResult.project.assert(object)
+  if projectOwnerBanned(project) (
+    if !bannedKeyMatches(project, (c.query("k") ?? "")) (
+      c.notFound("blob not found")
+      return
+    )
+  ) else if project.shared != true and projectVisibility(project) != "unlisted" (
+    string k = projectViewKey(project)
+    if k == "" or (c.query("k") ?? "") != k (
+      c.notFound("blob not found")
+      return
+    )
+  )
+
+  if serveNotModified(c, project) (
+    return
+  )
+
+  serveProjectJson(c, project)
+)
+
+def handleGetProjectWorkspace(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  auto res = loadProject(c.param("id"))
+  if !res.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = res.project.assert(object)
+  boolean allowed = canSeeInsideProject(project, c)
+  if !allowed and (c.query("pull") ?? "") != "" (
+    allowed = canAccessPullWorkspace(project, (c.query("pull") ?? ""), c)
+  )
+  array keys = projectWorkspaceKeys(project)
+  if !allowed or keys.len == 0 (
+    c.notFound("workspace not found")
+    return
+  )
+  string etag = projectWorkspaceEtag(project)
+  c.setHeader("ETag", etag)
+  c.setHeader("Vary", "Authorization, Cookie")
+  c.setHeader("Cache-Control", "private, no-store")
+  c.setHeader("CDN-Cache-Control", "private, no-store")
+  if (c.header("If-None-Match") ?? "").contains(etag) (
+    c.status(304)
+    return
+  )
+  c.setHeader("Content-Type", "application/x-mistwarp-project")
+  string workspacePath = cachedProjectWorkspacePath(project)
+  if workspacePath == "" (
+    c.internalError("could not assemble project history")
+    return
+  )
+  c.setHeader("Content-Disposition", "attachment; filename=project.mwp")
+  c.file(workspacePath)
+)

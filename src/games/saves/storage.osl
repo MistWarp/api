@@ -1,0 +1,246 @@
+export {
+  collectGameDataForUser,
+  gameDataUserKey,
+  purgeGameDataForProject,
+  purgeGameDataForUser
+}
+
+def gameDataUserKey(string userId) string (
+  return userId.hashSHA256()
+)
+
+def gameSaveNamespace(string context) string (
+  if context == "editor" (
+    return "test"
+  )
+  return "production"
+)
+
+def gameSaveProjectDir(string projectId, string context) string (
+  return gameSavesDir ++ projectId ++ "/" ++ gameSaveNamespace(context) ++ "/"
+)
+
+def gameSavePath(string projectId, string userId, string context) string (
+  return gameSaveProjectDir(projectId, context) ++ gameDataUserKey(userId) ++ ".json"
+)
+
+def gameSaveUsagePath(string userId) string (
+  return gameSaveUsageDir ++ gameDataUserKey(userId) ++ ".json"
+)
+
+def calculateGameSaveStorageBytes(string userId) number (
+  string filename = gameDataUserKey(userId) ++ ".json"
+  number total = 0
+  array projects = fs.readDir(gameSavesDir).unwrapOr([])
+  array namespaces = ["production", "test"]
+  for i projects.len (
+    string projectId = projects[i].toStr()
+    if isSafePathPart(projectId) (
+      for n namespaces.len (
+        string path = gameSavesDir ++ projectId ++ "/" ++ namespaces[n].toStr() ++ "/" ++ filename
+        if fs.exists(path) (
+          total += fs.size(path).unwrapOr(0)
+        )
+      )
+    )
+  )
+  return total
+)
+
+def storedGameSaveBytes(string userId) number (
+  auto loaded = readFile(gameSaveUsagePath(userId))
+  if loaded.ok (
+    return loaded.data.bytes.toNum()
+  )
+  number total = calculateGameSaveStorageBytes(userId)
+  writeFile(gameSaveUsagePath(userId), {bytes: total})
+  return total
+)
+
+def saveGameSaveUsage(string userId, number bytes) boolean (
+  number safeBytes = bytes
+  if safeBytes < 0 (
+    safeBytes = 0
+  )
+  return writeFile(gameSaveUsagePath(userId), {bytes: safeBytes})
+)
+
+def emptyGameSave(string projectId, string userId, string context) object (
+  return {
+    projectId: projectId,
+    userId: userId,
+    context: gameSaveNamespace(context),
+    revision: 0,
+    value: {},
+    updatedAt: 0,
+    lastRequestId: ""
+  }
+)
+
+def loadGameSave(string projectId, string userId, string context) object (
+  auto res = readFile(gameSavePath(projectId, userId, context))
+  if !res.ok (
+    return emptyGameSave(projectId, userId, context)
+  )
+  return res.data.assert(object)
+)
+
+def gameSaveResponse(object save) object (
+  return {
+    revision: save.revision,
+    value: save.value,
+    updatedAt: save.updatedAt,
+    context: save.context
+  }
+)
+
+def storeGameSaveLocked(*serve.Context c, object body, object value, string requestId, string projectId, string userId, string context) object (
+  string lockName = "game-save-storage-" ++ gameDataUserKey(userId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object current = loadGameSave(projectId, userId, context)
+  if current.lastRequestId.toStr() == requestId (
+    c.json(200, {ok: true, replayed: true, save: gameSaveResponse(current)})
+    return {stored: false}
+  )
+  number revision = body.revision.toNum().toInt()
+  if revision != current.revision.toNum().toInt() (
+    c.json(409, {ok: false, error: "save revision is stale", save: gameSaveResponse(current)})
+    return {stored: false}
+  )
+
+  current.value = value
+  current.revision = revision + 1
+  current.updatedAt = timestamp
+  current.lastRequestId = requestId
+  string path = gameSavePath(projectId, userId, context)
+  number previousBytes = if fs.exists(path) then fs.size(path).unwrapOr(0) else 0
+  number nextBytes = json.stringify(current).toBytes().len
+  number usedBytes = storedGameSaveBytes(userId)
+  number projectedBytes = (usedBytes - previousBytes) + nextBytes
+  number storageLimit = mistwarpBenefitsForUserId(userId).gameSaveStorageBytes.toNum()
+  if projectedBytes > storageLimit and !contextBool(c, "isAdmin") (
+    c.json(413, {ok: false, error: "account save storage limit reached", used: usedBytes, limit: storageLimit})
+    return {stored: false}
+  )
+  if !saveGameSaveUsage(userId, projectedBytes) (
+    c.internalError("failed to reserve account save storage")
+    return {stored: false}
+  )
+  void fs.mkdir(gameSaveProjectDir(projectId, context), {recursive: true})
+  if !writeFile(path, current) (
+    saveGameSaveUsage(userId, usedBytes)
+    c.internalError("failed to store project save")
+    return {stored: false}
+  )
+  return {stored: true, save: current}
+)
+
+def deleteGameSavesLocked(string projectId, string userId) boolean (
+  string lockName = "game-save-storage-" ++ gameDataUserKey(userId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  string playPath = gameSavePath(projectId, userId, "play")
+  string testPath = gameSavePath(projectId, userId, "editor")
+  number removedBytes = 0
+  boolean deleted = false
+  if fs.exists(playPath) (
+    removedBytes += fs.size(playPath).unwrapOr(0)
+    deleted = fs.remove(playPath) or deleted
+  )
+  if fs.exists(testPath) (
+    removedBytes += fs.size(testPath).unwrapOr(0)
+    deleted = fs.remove(testPath) or deleted
+  )
+  if removedBytes > 0 (
+    number usedBytes = storedGameSaveBytes(userId)
+    number nextBytes = if usedBytes > removedBytes then usedBytes - removedBytes else 0
+    saveGameSaveUsage(userId, nextBytes)
+  )
+  return deleted
+)
+
+def collectGameDataForUser(string userId) object (
+  string filename = gameDataUserKey(userId) ++ ".json"
+  array saves = []
+  array entitlements = []
+  array projects = fs.readDir(gameSavesDir).unwrapOr([])
+  array namespaces = ["production", "test"]
+  for i projects.len (
+    string projectId = projects[i].toStr()
+    if isSafePathPart(projectId) (
+      for n namespaces.len (
+        string namespace = namespaces[n].toStr()
+        auto loaded = readFile(gameSavesDir ++ projectId ++ "/" ++ namespace ++ "/" ++ filename)
+        if loaded.ok (
+          saves.append({projectId: projectId, context: namespace, save: gameSaveResponse(loaded.data.assert(object))})
+        )
+      )
+    )
+  )
+  array entitlementProjects = fs.readDir(gameEntitlementsDir).unwrapOr([])
+  for i entitlementProjects.len (
+    string projectId = entitlementProjects[i].toStr()
+    if isSafePathPart(projectId) (
+      auto loaded = readFile(gameEntitlementsDir ++ projectId ++ "/" ++ filename)
+      if loaded.ok (
+        entitlements.append({projectId: projectId, entitlements: loaded.data})
+      )
+    )
+  )
+  return {saves: saves, entitlements: entitlements, inventory: loadGameInventory(userId)}
+)
+
+def purgeGameDataForProject(string projectId) (
+  if !isSafePathPart(projectId) (
+    return
+  )
+  array namespaces = ["production", "test"]
+  for n namespaces.len (
+    string namespace = namespaces[n].toStr()
+    string dir = gameSavesDir ++ projectId ++ "/" ++ namespace ++ "/"
+    if fs.exists(dir) (
+      array files = fs.readDir(dir).unwrapOr([])
+      for i files.len (
+        string file = files[i].toStr()
+        if file.endsWith(".json") (
+          string userKey = file.replace(".json", "")
+          void fs.remove(gameSaveUsageDir ++ userKey ++ ".json")
+        )
+        void fs.remove(dir ++ file)
+      )
+      void fs.remove(dir)
+    )
+  )
+  void fs.remove(gameSavesDir ++ projectId ++ "/")
+  string entDir = gameEntitlementsDir ++ projectId ++ "/"
+  if fs.exists(entDir) (
+    array files = fs.readDir(entDir).unwrapOr([])
+    for i files.len (
+      void fs.remove(entDir ++ files[i].toStr())
+    )
+    void fs.remove(entDir)
+  )
+)
+
+def purgeGameDataForUser(string userId) (
+  string filename = gameDataUserKey(userId) ++ ".json"
+  array projects = fs.readDir(gameSavesDir).unwrapOr([])
+  for i projects.len (
+    string projectId = projects[i].toStr()
+    if isSafePathPart(projectId) (
+      void fs.remove(gameSavesDir ++ projectId ++ "/production/" ++ filename)
+      void fs.remove(gameSavesDir ++ projectId ++ "/test/" ++ filename)
+    )
+  )
+  array entitlementProjects = fs.readDir(gameEntitlementsDir).unwrapOr([])
+  for i entitlementProjects.len (
+    string projectId = entitlementProjects[i].toStr()
+    if isSafePathPart(projectId) (
+      void fs.remove(gameEntitlementsDir ++ projectId ++ "/" ++ filename)
+    )
+  )
+  void fs.remove(legacyAccountGameDataDir ++ gameDataUserKey(userId) ++ ".json")
+  void fs.remove(gameInventoryPath(userId))
+  void fs.remove(gameSaveUsagePath(userId))
+)

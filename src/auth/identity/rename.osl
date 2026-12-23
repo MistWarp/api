@@ -1,0 +1,75 @@
+export {}
+
+def renameUser(string userId, string oldName, string newName) (
+  string oldKey = normalizeUsername(oldName)
+  string newKey = normalizeUsername(newName)
+  if !isSafePathPart(oldKey) or !isSafePathPart(newKey) (
+    return
+  )
+  userIdsCache.delete("username:" ++ oldKey)
+  userIdsCache.set("username:" ++ newKey, userId)
+  renameUserInProfiles(oldKey, newKey, newName)
+  renameUserInProjects(oldKey, newKey, newName, userId)
+  renameUserInComments(oldKey, newKey, newName, userId)
+  renameUserInNotifications(userId, oldKey, newKey, newName)
+  renameUserInActivity(oldKey, newKey, newName)
+  renameUserInCommunityDatabase(oldKey, newName, userId)
+  renameUserSafety(oldKey, newKey)
+  renameUserInNews(oldKey, newName)
+  renameUserMonetization(oldKey, newName)
+  renameUserFile(userSettingsDir, oldKey, newKey)
+  renameUserFile(quotaDir, oldKey, newKey)
+  renameUserFile(agreementAcceptDir, oldKey, newKey)
+  array admins = loadAdmins()
+  if admins.contains(oldKey) (
+    saveAdmins(replaceUserInArray(admins, oldKey, newKey))
+  )
+  renameBannedUserLocked(oldKey, newKey)
+  renameShadowBannedUser(oldKey, newKey)
+)
+
+def renameBannedUserLocked(string oldKey, string newKey) (
+  sync.lock("bans")
+  defer sync.unlock("bans")
+  object banData = loadBans()
+  object bans = banData.bans
+  if bans.contains(oldKey) (
+    bans[newKey] = bans[oldKey]
+    bans.delete(oldKey)
+    saveBans(banData)
+  )
+)
+
+def removeBannedUserLocked(string key) (
+  sync.lock("bans")
+  defer sync.unlock("bans")
+  object banData = loadBans()
+  object bans = banData.bans
+  if bans.contains(key) (
+    bans.delete(key)
+    saveBans(banData)
+  )
+)
+
+def backfillOwnerIdForUserProjects(string userId, string username) (
+  string ownerKey = normalizeUsername(username)
+  if userId == "" or ownerKey == "" (
+    return
+  )
+  array matches = projectSearchDocs.where("ownerKey", "==", ownerKey).all()
+  for i matches.len (
+    object entry = matches[i].assert(object)
+    if (entry.ownerType ?? "").toStr() != "org" and (entry.ownerId ?? "").toStr() != userId (
+      entry.ownerId = userId
+      putDocument(projectSearchDocs, entry["_id"].toStr(), entry)
+      auto loaded = loadProject(entry.id.toStr())
+      if loaded.ok (
+        object project = loaded.project.assert(object)
+        if (project.ownerId ?? "").toStr() != userId (
+          project.ownerId = userId
+          saveProject(project)
+        )
+      )
+    )
+  )
+)

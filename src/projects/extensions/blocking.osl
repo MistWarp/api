@@ -1,0 +1,63 @@
+export {
+  projectBlockedExtension
+}
+
+def projectBlockedExtension(object project) string (
+  if !project.contains("extensions") or project.extensions == null (
+    return ""
+  )
+  object policy = loadExtensionPolicy()
+  array extensions = project.extensions.assert(array)
+  for i extensions.len (
+    object extension = extensions[i].assert(object)
+    string extensionUrl = extension.url.toStr()
+    if extensionStatus(policy, extension.hash.toStr(), extensionUrl) == "blocked" (
+      return extensionReviewUrl(extensionUrl)
+    )
+  )
+  return ""
+)
+
+def unshareProjectForBlockedExtension(object project) boolean (
+  if !withdrawProject(project) (
+    return false
+  )
+  notifyContentOwner(project, "MistWarp", "moderation", {message: "Your project \"" ++ project.title.toStr() ++ "\" uses an extension that has been blocked. Remove the extension before sharing the project again."})
+  return true
+)
+
+def unshareProjectsUsingHash(string hash) object (
+  array files = fs.readDir(projectsDir).unwrapOr([])
+  number affected = 0
+  for i files.len (
+    auto res = readFile(projectsDir ++ files[i].toStr())
+    if res.ok (
+      object project = res.data.assert(object)
+      if projectContainsExtensionHash(project, hash) (
+        if !unshareProjectForBlockedExtension(project) (
+          return {ok: false, affected: affected}
+        )
+        affected += 1
+      )
+    )
+  )
+  return {ok: true, affected: affected}
+)
+
+def unshareProjectsUsingUrl(string extensionUrl) object (
+  array files = fs.readDir(projectsDir).unwrapOr([])
+  number affected = 0
+  for i files.len (
+    auto res = readFile(projectsDir ++ files[i].toStr())
+    if res.ok (
+      object project = res.data.assert(object)
+      if projectContainsExtensionUrl(project, extensionUrl) (
+        if !unshareProjectForBlockedExtension(project) (
+          return {ok: false, affected: affected}
+        )
+        affected += 1
+      )
+    )
+  )
+  return {ok: true, affected: affected}
+)

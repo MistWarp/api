@@ -1,0 +1,153 @@
+export {
+  handleCreateGameDataCapability,
+  handleCreateMultiplayerTicket,
+  loadGameDataProject,
+  rejectGameDataCapability
+}
+
+*cache.Cache gameDataCapabilityCache = cache.new({capacity: 100000, ttl: 300000})
+number gameDataCapabilityTtlMs = 300000
+number multiplayerTicketTtlMs = 60000
+boolean multiplayerEnabled = false
+
+def validGameDataContext(string context) boolean (
+  return context == "play" or context == "editor"
+)
+
+def validMultiplayerRoom(string room) boolean (
+  return room.len >= 1 and room.len <= 40 and regex.match("^[A-Za-z0-9_-]+$", room)
+)
+
+def canPlayProjectWithAccountData(object project,*serve.Context c) boolean (
+  return canViewProject(project, c)
+)
+
+def handleCreateMultiplayerTicket(*serve.Context c) (
+  if !multiplayerEnabled (
+    c.json(503, {ok: false, error: "multiplayer is disabled"})
+    return
+  )
+  auto loaded = loadProject(c.param("id"))
+  if !loaded.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = loaded.project.assert(object)
+  object body = requestJSON(c)
+  string context = body.context.toStr().toLower().strip()
+  string room = body.room.toStr().strip()
+  if context == "" (
+    context = "play"
+  )
+  if room == "" (
+    room = "main"
+  )
+  if !validGameDataContext(context) or !validMultiplayerRoom(room) (
+    c.badRequest("invalid multiplayer context or room")
+    return
+  )
+  if context == "editor" and !canEditProject(project, c) (
+    c.forbidden("project editor access required")
+    return
+  )
+  if context == "play" and !canPlayProjectWithAccountData(project, c) (
+    c.forbidden("project access required")
+    return
+  )
+  string ticket = "mwt_" ++ randomString(48)
+  object identity = {
+    projectId: project.id.toStr(),
+    projectVersion: gameDataProjectVersion(project),
+    room: room,
+    context: gameSaveNamespace(context),
+    userId: contextString(c, "userId"),
+    username: contextString(c, "username"),
+    expiresAt: timestamp + multiplayerTicketTtlMs
+  }
+  multiplayerTicketCache.set(ticket, identity)
+  c.json(200, {ok: true, ticket: ticket, connectUrl: realtimeURL, expiresAt: identity.expiresAt})
+)
+
+def gameDataProjectVersion(object project) string (
+  return project.lastUploadAt.toStr()
+)
+
+def handleCreateGameDataCapability(*serve.Context c) (
+  auto loaded = loadProject(c.param("id"))
+  if !loaded.ok (
+    c.notFound("project not found")
+    return
+  )
+  object project = loaded.project.assert(object)
+  object body = requestJSON(c)
+  string context = body.context.toStr().toLower().strip()
+  if !validGameDataContext(context) (
+    c.badRequest("context must be play or editor")
+    return
+  )
+  if context == "editor" and !canEditProject(project, c) (
+    c.forbidden("project editor access required")
+    return
+  )
+  if context == "play" and !canPlayProjectWithAccountData(project, c) (
+    c.forbidden("project access required")
+    return
+  )
+
+  string token = "gdc_" ++ randomString(40)
+  object capability = {
+    projectId: project.id.toStr(),
+    projectVersion: gameDataProjectVersion(project),
+    userId: contextString(c, "userId"),
+    context: context,
+    expiresAt: timestamp + gameDataCapabilityTtlMs
+  }
+  gameDataCapabilityCache.set(token, capability)
+  c.json(200, {
+    ok: true,
+    capability: token,
+    context: gameSaveNamespace(context),
+    expiresAt: capability.expiresAt
+  })
+)
+
+def requireGameDataCapability(*serve.Context c, object project) object (
+  string token = (c.header("X-MistWarp-Game-Data") ?? "")
+  if token == "" or !gameDataCapabilityCache.has(token) (
+    return {ok: false, status: 403, error: "game data capability required"}
+  )
+  object capability = gameDataCapabilityCache.get(token).assertElse(object, {})
+  if capability.len == 0 or capability.expiresAt.toNum() <= timestamp (
+    gameDataCapabilityCache.delete(token)
+    return {ok: false, status: 403, error: "game data capability expired"}
+  )
+  if capability.projectId.toStr() != project.id.toStr() or capability.userId.toStr() != contextString(c, "userId") (
+    return {ok: false, status: 403, error: "game data capability does not match"}
+  )
+  if capability.projectVersion.toStr() != gameDataProjectVersion(project) (
+    gameDataCapabilityCache.delete(token)
+    return {ok: false, status: 409, error: "project changed; reconnect game data"}
+  )
+  return {ok: true, capability: capability}
+)
+
+def rejectGameDataCapability(*serve.Context c, object res) boolean (
+  if res.ok == true (
+    return false
+  )
+  c.json(res.status.toNum().toInt(), {ok: false, error: res.error})
+  return true
+)
+
+def loadGameDataProject(*serve.Context c) object (
+  auto loaded = loadProject(c.param("id"))
+  if !loaded.ok (
+    return {ok: false, status: 404, error: "project not found"}
+  )
+  object project = loaded.project.assert(object)
+  object access = requireGameDataCapability(c, project)
+  if access.ok != true (
+    return access
+  )
+  return {ok: true, project: project, capability: access.capability}
+)

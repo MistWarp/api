@@ -1,0 +1,131 @@
+export {
+  handleAddCoTeacher,
+  handleRemoveCoTeacher,
+  handleTransferClass,
+  teacherIdForUsername
+}
+
+def handleAddCoTeacher(*serve.Context c) (
+  object classDoc = ownedClassOrFail(c)
+  if classDoc.len == 0 return
+  object body = requestJSON(c)
+  string username = normalizeUsername((body.username ?? "").toStr())
+  if username == "" or isStudentUsername(username) (
+    c.badRequest("enter the Rotur username of a teacher")
+    return
+  )
+  string teacherId = teacherIdForUsername(username)
+  if teacherId == "" (
+    c.badRequest("Rotur user not found")
+    return
+  )
+  if isClassTeacher(classDoc, teacherId) (
+    c.badRequest("this person already teaches the class")
+    return
+  )
+  array coTeachers = (classDoc.coTeachers ?? []).assertElse(array, [])
+  if coTeachers.len >= 10 (
+    c.badRequest("a class can have up to 10 co-teachers")
+    return
+  )
+  coTeachers.append({userId: teacherId, username: usernameForId(teacherId)})
+  classDoc.coTeachers = coTeachers
+  putDocument(classDocs, classDoc["_id"].toStr(), classDoc)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "co_teacher_added", {userId: teacherId, username: username})
+  addNotification(usernameForId(teacherId), contextString(c, "username"), "classroom_co_teacher", {classId: classDoc["_id"], className: classDoc.name})
+  c.json(200, {ok: true, class: classResponse(classDoc, c)})
+)
+
+def handleRemoveCoTeacher(*serve.Context c) (
+  object classDoc = taughtClassOrFail(c)
+  if classDoc.len == 0 return
+  string target = c.param("teacher")
+  string userId = contextString(c, "userId")
+  if !isClassOwner(classDoc, userId) and target != userId (
+    c.forbidden("only the class owner can remove other teachers")
+    return
+  )
+  array kept = []
+  array coTeachers = (classDoc.coTeachers ?? []).assertElse(array, [])
+  for i coTeachers.len (
+    object teacher = coTeachers[i].assert(object)
+    if teacher.userId.toStr() != target (
+      kept.append(teacher)
+    )
+  )
+  classDoc.coTeachers = kept
+  putDocument(classDocs, classDoc["_id"].toStr(), classDoc)
+  recordClassroomAudit(classDoc["_id"].toStr(), c, "co_teacher_removed", {userId: target})
+  c.json(200, {ok: true})
+)
+
+def handleTransferClass(*serve.Context c) (
+  object classDoc = ownedClassOrFail(c)
+  if classDoc.len == 0 return
+  object body = requestJSON(c)
+  string username = normalizeUsername((body.username ?? "").toStr())
+  if username == "" or isStudentUsername(username) (
+    c.badRequest("enter the Rotur username of a teacher")
+    return
+  )
+  string nextOwnerId = teacherIdForUsername(username)
+  if nextOwnerId == "" (
+    c.badRequest("Rotur user not found")
+    return
+  )
+  string previousOwnerId = classDoc.ownerId.toStr()
+  if nextOwnerId == previousOwnerId (
+    c.badRequest("you already own this class")
+    return
+  )
+  string classId = classDoc["_id"].toStr()
+  if !transferClassLocked(c, classDoc, body, classId, nextOwnerId, previousOwnerId) (
+    return
+  )
+  invalidateClassroomPool(previousOwnerId)
+  invalidateClassroomPool(nextOwnerId)
+  recordClassroomAudit(classId, c, "class_transferred", {from: previousOwnerId, to: nextOwnerId})
+  addNotification(classDoc.owner.toStr(), contextString(c, "username"), "classroom_transferred", {classId: classId, className: classDoc.name})
+  c.json(200, {ok: true})
+)
+
+def transferClassLocked(*serve.Context c, object classDoc, object body, string classId, string nextOwnerId, string previousOwnerId) boolean (
+  string lockName = classroomPlanLock(nextOwnerId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object plan = classroomPlanFor(nextOwnerId)
+  object usage = classroomUsage(nextOwnerId)
+  number incoming = studentDocs.where("classId", "==", classId).count()
+  if usage.classes.toNum() >= plan.maxClasses.toNum() or usage.seats.toNum() + incoming > plan.seats.toNum() (
+    c.json(413, {ok: false, code: "seat_limit", error: "The new owner's plan does not have room for this class and its students."})
+    return false
+  )
+  array kept = []
+  array coTeachers = (classDoc.coTeachers ?? []).assertElse(array, [])
+  for i coTeachers.len (
+    object teacher = coTeachers[i].assert(object)
+    if teacher.userId.toStr() != nextOwnerId (
+      kept.append(teacher)
+    )
+  )
+  if body.keepAsCoTeacher == true (
+    kept.append({userId: previousOwnerId, username: contextString(c, "username")})
+  )
+  classDoc.coTeachers = kept
+  classDoc.ownerId = nextOwnerId
+  classDoc.owner = usernameForId(nextOwnerId)
+  putDocument(classDocs, classId, classDoc)
+  return true
+)
+
+def teacherIdForUsername(string username) string (
+  string key = normalizeUsername(username)
+  if key == "" or isStudentUsername(key) (
+    return ""
+  )
+  string known = userIdForUsername(key)
+  if known != "" (
+    return known
+  )
+  return discoverUserIdentity(key)
+)

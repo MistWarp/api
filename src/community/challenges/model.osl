@@ -1,0 +1,82 @@
+export {
+  challengeArray,
+  challengeAudienceJudged,
+  challengeCriteria,
+  challengePhase,
+  challengeVotingMode,
+  spaceWriteLock
+}
+
+def challengeArray(object space, string field) array (
+  if space.contains(field) and space[field] != null (
+    return space[field].assertElse(array, [])
+  )
+  return []
+)
+
+def challengeCriteria(object space) array (
+  array criteria = challengeArray(space, "criteria")
+  if criteria.len == 0 (
+    return [{id: "overall", name: "Overall", description: "How strong is the entry as a whole?", weight: 1}]
+  )
+  array normalized = []
+  for i criteria.len (
+    object criterion = criteria[i].assert(object)
+    criterion.weight = clampNumber(criterion.weight.toNum(), 1, 5)
+    normalized.append(criterion)
+  )
+  return normalized
+)
+
+def challengePhase(object space) string (
+  if space.contains("resultsPublishedAt") and space.resultsPublishedAt.toNum() > 0 (
+    return "results"
+  )
+  number startsAt = space.startsAt.toNum()
+  number endsAt = space.endsAt.toNum()
+  number judgingEndsAt = 0
+  if space.contains("judgingEndsAt") (
+    judgingEndsAt = space.judgingEndsAt.toNum()
+  )
+  if startsAt > 0 and timestamp < startsAt (
+    return "upcoming"
+  )
+  if endsAt == 0 or timestamp <= endsAt (
+    return "submissions"
+  )
+  if judgingEndsAt == 0 or timestamp <= judgingEndsAt (
+    return "judging"
+  )
+  return "awaiting-results"
+)
+
+def challengeVotingMode(object space) string (
+  if space.contains("votingMode") and space.votingMode.toStr() == "audience" (
+    return "audience"
+  )
+  return "judges"
+)
+
+def challengeAudienceJudged(object space) boolean (
+  return challengeVotingMode(space) == "audience"
+)
+
+def challengeAudienceVotingEnabled(object space) boolean (
+  return challengeAudienceJudged(space) or (space.contains("communityVoting") and space.communityVoting == true)
+)
+
+def challengeOrgSnapshot(object space) object (
+  if challengeAudienceJudged(space) or !isOrgOwned(space) (
+    return {ok: false}
+  )
+  object snapshot = ownerOrgSnapshotCached(space)
+  string ownerId = (space.ownerId ?? "").toStr()
+  if !snapshot.ok or (ownerId != "" and (snapshot.org.assertElse(object, {}).id ?? "").toStr() != ownerId) (
+    return {ok: false}
+  )
+  return snapshot
+)
+
+def spaceWriteLock(string id) string (
+  return "space-write:" ++ id
+)

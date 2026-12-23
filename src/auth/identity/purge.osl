@@ -1,0 +1,65 @@
+export {
+  purgeUser,
+  purgeUserSessions
+}
+
+def purgeUserSessions(string userId) (
+  array files = fs.readDir(sessionsDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") (
+      auto res = readFile(sessionsDir ++ name)
+      if res.ok (
+        object session = res.data.assert(object)
+        if session.userId.toStr() == userId (
+          void fs.remove(sessionsDir ++ name)
+          sessionCache.delete(name.replace(".json", ""))
+        )
+      )
+    )
+  )
+)
+
+def purgeUser(string userId, string username) (
+  string key = normalizeUsername(username)
+  if !isSafePathPart(key) or usernameOwnedByOtherUser(userId, username) (
+    if userId != "" (
+      purgeGameDataForUser(userId)
+      purgeBackpackForUser(userId)
+      purgeUserSessions(userId)
+      forgetUserIdMapping(userId)
+    )
+    return
+  )
+  purgeUserFromProfiles(key)
+  purgeUserFromProjects(key, userId)
+  purgeUserFromComments(key)
+  purgeUserFromNotifications(key)
+  purgeGameDataForUser(userId)
+  purgeBackpackForUser(userId)
+  purgeUserFromSpaces(username, userId)
+  purgeUserCommunityRecords(username, userId)
+  purgeUserFromNews(username)
+  removeUserFromSafetyLists(username)
+  void fs.remove(activityDir ++ key ++ ".json")
+  void fs.remove(userSettingsDir ++ key ++ ".json")
+  void fs.remove(quotaDir ++ key ++ ".json")
+  void fs.remove(agreementAcceptDir ++ key ++ ".json")
+  void fs.remove(safetyDir ++ key ++ ".json")
+  array admins = loadAdmins()
+  if admins.contains(key) (
+    saveAdmins(removeUserFromArray(admins, key))
+  )
+  removeBannedUserLocked(key)
+  removeShadowBannedUser(key)
+  purgeUserSessions(userId)
+  object idData = loadUserIds()
+  object idUsers = idData.users
+  if idUsers.contains(userId) (
+    idUsers.delete(userId)
+    saveUserIds(idData)
+  )
+  userIdsCache.set(userId, "")
+  userIdsCache.set("username:" ++ key, "")
+  identityRefreshCache.set(userId, "")
+)

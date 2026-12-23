@@ -1,0 +1,147 @@
+export {
+  indexEntryFromProject,
+  refreshIndexUrls,
+  removeFromIndex,
+  upsertIndexEntry
+}
+
+def weekViewsOf(object project) number (
+  if !project.contains("viewHistory") or project.viewHistory == null (
+    return 0
+  )
+  object history = project.viewHistory.assert(object)
+  array keys = history.getKeys()
+  number today = (timestamp / 86400000).toInt()
+  number total = 0
+  for i keys.len (
+    string k = keys[i].toStr()
+    if today - k.toNum() < 7 (
+      total += history[k].toNum()
+    )
+  )
+  return total
+)
+
+def loadIndex() object (
+  auto res = readFile(indexFile)
+  if !res.ok (
+    return {projects: {}}
+  )
+  return res.data.assert(object)
+)
+
+def saveIndex(object index) boolean (
+  return writeFile(indexFile, index)
+)
+
+def indexEntryFromProject(object project) object (
+  array loves = project.loves.assert(array)
+  array broken = []
+  if project.contains("brokenhearts") (
+    broken = project.brokenhearts.assert(array)
+  )
+  array tags = []
+  if project.contains("tags") and project.tags != null (
+    tags = project.tags.assert(array)
+  )
+  array contributors = []
+  if project.contains("collaborators") and project.collaborators != null (
+    array collaborators = project.collaborators.assert(array)
+    for i collaborators.len (
+      object collaborator = collaborators[i].assert(object)
+      string username = collaborator.username.toStr().strip()
+      if username != "" and !contributors.contains(username) (
+        contributors.append(username)
+      )
+    )
+  )
+  if project.contains("mergedContributors") and project.mergedContributors != null (
+    array merged = project.mergedContributors.assert(array)
+    for i merged.len (
+      string username = merged[i].toStr().strip()
+      if username != "" and normalizeUsername(username) != normalizeUsername(project.owner.toStr()) and !contributors.contains(username) (
+        contributors.append(username)
+      )
+    )
+  )
+  number acceptedChanges = 0
+  if project.contains("acceptedChanges") and project.acceptedChanges != null (
+    acceptedChanges = project.acceptedChanges.toNum()
+  )
+  string ownerId = ""
+  if project.contains("ownerId") and project.ownerId != null (
+    ownerId = project.ownerId.toStr()
+  )
+  if ownerId == "" and project.contains("owner") and project.owner != null (
+    ownerId = userIdForUsername(project.owner.toStr())
+  )
+  string remixRoot = ""
+  if project.contains("remixRoot") and project.remixRoot != null (
+    remixRoot = project.remixRoot.toStr()
+  )
+  number lastUploadAt = 0
+  if project.contains("lastUploadAt") and project.lastUploadAt != null (
+    lastUploadAt = project.lastUploadAt.toNum()
+  )
+  string vanitySlug = ""
+  if project.contains("vanitySlug") and project.vanitySlug != null (
+    vanitySlug = project.vanitySlug.toStr()
+  )
+  return {
+    id: project.id,
+    owner: project.owner,
+    ownerId: ownerId,
+    ownerKey: normalizeUsername(project.owner.toStr()),
+    ownerType: if isOrgOwned(project) then "org" else "",
+    vanityClaim: vanitySlug,
+    vanitySlug: if (project.vanityLapsedAt ?? 0).toNum() > 0 then "" else vanitySlug,
+    title: project.title,
+    thumbUrl: thumbUrlFor(project),
+    views: project.views,
+    loveCount: loves.len,
+    brokenHeartCount: broken.len,
+    remixParent: project.remixParent,
+    remixRoot: remixRoot,
+    shared: project.shared,
+    visibility: projectVisibility(project),
+    revenue: projectRevenue(project),
+    created: project.created,
+    edited: project.edited,
+    sharedAt: project.sharedAt,
+    lastUploadAt: lastUploadAt,
+    sizeBytes: projectSizeBytes(project),
+    historyBytes: projectHistoryBytes(project),
+    weekViews: weekViewsOf(project),
+    teamSize: contributors.len + 1,
+    contributors: contributors,
+    acceptedChanges: acceptedChanges,
+    moderationHidden: project.contains("moderationHidden") and project.moderationHidden != null,
+    tags: tags
+  }
+)
+
+def refreshIndexUrls() boolean (
+  array projects = projectSearchDocs.all()
+  boolean changed = false
+  for i projects.len (
+    object entry = projects[i].assert(object)
+    string thumbUrl = thumbUrlFor(entry)
+    if entry.thumbUrl.toStr() != thumbUrl (
+      entry.thumbUrl = thumbUrl
+      putDocument(projectSearchDocs, entry["_id"].toStr(), entry)
+      changed = true
+    )
+  )
+  if changed (
+    sharedProjectsCache.delete("projects")
+  )
+  return true
+)
+
+def upsertIndexEntry(object project) boolean (
+  return syncSearchProject(project)
+)
+
+def removeFromIndex(string id) boolean (
+  return removeSearchProject(id)
+)

@@ -1,0 +1,158 @@
+export {
+  handleCreateReport,
+  handleCreateSupportRequest
+}
+
+def reportSourceKey(*serve.Context c) string (
+  if contextBool(c, "authenticated") (
+    return "user:" ++ contextString(c, "userId")
+  )
+  return "ip:" ++ c.ip().hashSHA256()
+)
+
+def canAppendPendingReport(array reports, string sourceKey) boolean (
+  number totalPending = 0
+  number sourcePending = 0
+  for i reports.len (
+    object report = reports[i].assert(object)
+    if report.resolved != true (
+      totalPending += 1
+      if (report.sourceKey ?? "").toStr() == sourceKey (
+        sourcePending += 1
+      )
+    )
+  )
+  return totalPending < 1000 and sourcePending < 10
+)
+
+array roturReportCategories = ["spam", "harassment", "hate", "sexual", "violence", "scam", "other", "csea", "threat_to_life", "self_harm", "terrorism"]
+
+def reportCategory(object body, string reason) string (
+  string category = (body.category ?? "").toStr()
+  if roturReportCategories.contains(category) (
+    return category
+  )
+  object worded = {
+    "Inappropriate or explicit content": "sexual",
+    "Harassment or bullying": "harassment",
+    "Spam or misleading": "spam",
+    "Hateful or abusive behaviour": "hate",
+    "Dangerous or illegal activity": "violence"
+  }
+  array wordings = worded.getKeys()
+  for i wordings.len (
+    if reason.startsWith(wordings[i].toStr()) (
+      return worded[wordings[i].toStr()].toStr()
+    )
+  )
+  return "other"
+)
+
+def handleCreateReport(*serve.Context c) (
+  object body = requestJSON(c)
+  string reportType = body.type.toStr()
+  string target = body.target.toStr()
+  string reason = body.reason.toStr().strip()
+
+  if reportType != "project" and reportType != "user" and reportType != "comment" and reportType != "bounty" (
+    c.badRequest("invalid report type")
+    return
+  )
+  if target == "" or target.len > 200 or reason == "" or reason.len > 1000 (
+    c.badRequest("invalid report")
+    return
+  )
+  if reportType == "project" and !loadProject(target).ok (
+    c.badRequest("project not found")
+    return
+  )
+
+  object report = {
+    id: "r" ++ randomString(12),
+    reporter: contextString(c, "username"),
+    sourceKey: reportSourceKey(c),
+    type: reportType,
+    target: target,
+    reason: reason,
+    category: reportCategory(body, reason),
+    created: timestamp,
+    resolved: false
+  }
+  if body.contains("context") and body.context != null (
+    report.context = body.context.toStr().trim(1, 5000)
+  )
+  object reported = reportedContent(report)
+  report.snapshot = reported.snapshot.toStr().trim(1, 4000)
+  if reported.user.toStr() != "" (
+    report.subject = reported.user.toStr()
+    report.targetUser = reported.user.toStr()
+  )
+  if roturAppReady() (
+    report.rotur = "pending"
+  )
+  string appended = appendPendingReportLocked(c, report, "too many pending reports")
+  if appended == "full" (
+    return
+  )
+  if appended != "saved" (
+    c.internalError("could not save report")
+    return
+  )
+  if reportType == "project" (
+    snapshotProjectEvidence(target)
+  )
+  thread.new(fileRoturReport, report)
+  c.json(201, {ok: true})
+)
+
+def handleCreateSupportRequest(*serve.Context c) (
+  object body = requestJSON(c)
+  string requestType = body.type.toStr().toLower().strip()
+  string username = body.username.toStr().trim(1, 80)
+  string subject = body.subject.toStr().strip()
+  string message = body.message.toStr().strip()
+  if contextBool(c, "authenticated") (
+    username = contextString(c, "username")
+  )
+  if requestType != "account" and requestType != "safety" and requestType != "legal" and requestType != "appeal" (
+    c.badRequest("choose a support topic")
+    return
+  )
+  if username == "" or subject == "" or subject.len > 120 or message == "" or message.len > 3000 (
+    c.badRequest("add your username, a subject, and a message")
+    return
+  )
+  object report = {
+    id: "s" ++ randomString(12),
+    reporter: username,
+    sourceKey: reportSourceKey(c),
+    type: "support",
+    supportType: requestType,
+    target: username,
+    reason: subject,
+    context: message,
+    created: timestamp,
+    resolved: false
+  }
+  string appended = appendPendingReportLocked(c, report, "too many pending support requests")
+  if appended == "full" (
+    return
+  )
+  if appended != "saved" (
+    c.internalError("could not save support request")
+    return
+  )
+  c.json(201, {ok: true, id: report.id})
+)
+
+def appendPendingReportLocked(*serve.Context c, object report, string fullMessage) string (
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array reports = loadReports()
+  if !canAppendPendingReport(reports, report.sourceKey.toStr()) (
+    c.json(429, {ok: false, error: fullMessage})
+    return "full"
+  )
+  reports.append(report)
+  return if saveReports(reports) then "saved" else "unsaved"
+)

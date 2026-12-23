@@ -1,0 +1,143 @@
+export {
+  canAccessPullProjectCommit,
+  canAccessPullWorkspace,
+  canInspectPullWithSource
+}
+
+def isPullSourceOwnerWithSource(object pull, object source,*serve.Context c) boolean (
+  if !contextBool(c, "authenticated") (
+    return false
+  )
+  if source.len > 0 and projectRoleFor(source, c) == "owner" (
+    return true
+  )
+  return identityMatches(
+    (pull.sourceOwnerId ?? "").toStr(),
+    pull.sourceOwner.toStr(),
+    contextString(c, "userId"),
+    contextString(c, "username")
+  )
+)
+
+def isPullSourceOwner(object pull,*serve.Context c) boolean (
+  if !contextBool(c, "authenticated") (
+    return false
+  )
+  auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+  object source = if sourceResult.ok then sourceResult.project.assert(object) else {}
+  return isPullSourceOwnerWithSource(pull, source, c)
+)
+
+def canClosePullWithSource(object pull, object target, object source,*serve.Context c) boolean (
+  return canEditProject(target, c) or isPullSourceOwnerWithSource(pull, source, c)
+)
+
+def canClosePull(object pull, object target,*serve.Context c) boolean (
+  return canEditProject(target, c) or isPullSourceOwner(pull, c)
+)
+
+def canInspectPullWithSource(object pull, object target, object source,*serve.Context c) boolean (
+  if !sourcePolicyAllowsViewer(target, c) or projectHiddenFrom(target, c) (
+    return false
+  )
+  if source.len == 0 or !sourcePolicyAllowsViewer(source, c) or projectHiddenFrom(source, c) (
+    return false
+  )
+  if canSeeInsideProject(target, c) (
+    return true
+  )
+  if !contextBool(c, "authenticated") (
+    return false
+  )
+  return canEditProject(target, c) or isPullSourceOwnerWithSource(pull, source, c)
+)
+
+def canInspectPull(object pull, object target,*serve.Context c) boolean (
+  auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+  object source = if sourceResult.ok then sourceResult.project.assert(object) else {}
+  return canInspectPullWithSource(pull, target, source, c)
+)
+
+def canAccessPullWorkspace(object project, string pullIndex,*serve.Context c) boolean (
+  if !sourcePolicyAllowsViewer(project, c) or !contextBool(c, "authenticated") (
+    return false
+  )
+  array matches = []
+  object targetPull = pullDocument(project.id.toStr(), pullIndex)
+  if targetPull.len > 0 (
+    matches.append(targetPull)
+  )
+  array sourcePulls = pullDocs.where("sourceProjectId", "==", project.id.toStr()).where("index", "==", pullIndex.toNum()).limit(20).all()
+  for i sourcePulls.len (
+    object sourcePull = sourcePulls[i].assert(object)
+    if targetPull.len == 0 or sourcePull["_id"].toStr() != targetPull["_id"].toStr() (
+      matches.append(sourcePull)
+    )
+  )
+  for i matches.len (
+    object pull = matches[i].assert(object)
+    boolean isTarget = pull.targetProjectId.toStr() == project.id.toStr()
+    boolean isSource = pull.sourceProjectId.toStr() == project.id.toStr()
+    if isTarget or isSource (
+      object target = project
+      boolean targetOk = true
+      if !isTarget (
+        auto targetResult = loadProject(pull.targetProjectId.toStr())
+        targetOk = targetResult.ok
+        if targetOk (
+          target = targetResult.project.assert(object)
+        )
+      )
+      object source = project
+      if !isSource (
+        auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+        source = if sourceResult.ok then sourceResult.project.assert(object) else {}
+      )
+      if targetOk and canInspectPullWithSource(pull, target, source, c) and (canEditProject(target, c) or isPullSourceOwnerWithSource(pull, source, c)) (
+        return true
+      )
+    )
+  )
+  return false
+)
+
+def canAccessPullProjectCommit(object project, string targetId, string pullIndex, string sha,*serve.Context c) boolean (
+  if !sourcePolicyAllowsViewer(project, c) (
+    return false
+  )
+  object pull = pullDocument(targetId, pullIndex)
+  if pull.len == 0 (
+    return false
+  )
+  boolean isTarget = pull.targetProjectId.toStr() == project.id.toStr()
+  boolean isSource = pull.sourceProjectId.toStr() == project.id.toStr()
+  if !isTarget and !isSource (
+    return false
+  )
+  object target = project
+  if !isTarget (
+    auto targetResult = loadProject(pull.targetProjectId.toStr())
+    if !targetResult.ok (
+      return false
+    )
+    target = targetResult.project.assert(object)
+  )
+  object source = project
+  if !isSource (
+    auto sourceResult = loadProject(pull.sourceProjectId.toStr())
+    if !sourceResult.ok (
+      return false
+    )
+    source = sourceResult.project.assert(object)
+  )
+  if !canInspectPullWithSource(pull, target, source, c) (
+    return false
+  )
+  if pullCommitRecordedFor(pull, isTarget, isSource, sha) (
+    return true
+  )
+  if isSource (
+    return livePullHead(pull, source) == sha
+  )
+  return isLivePullBase(pull, target, source, sha)
+)

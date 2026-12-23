@@ -1,0 +1,160 @@
+export {
+  cleanupExpiredStagedUploadParts
+}
+
+number maxStagedUploadBytesPerUser = 4294967296
+number maxStagedUploadBytes = 17179869184
+number maxStagedUploadsPerUser = 32
+number maxStagedUploads = 512
+
+def stagedUploadPartMetaPath(string token) string (
+  return tmpDir ++ "upload-part-" ++ token ++ ".json"
+)
+
+def stagedUploadPartDataPath(string token) string (
+  return tmpDir ++ "upload-part-" ++ token ++ ".bin"
+)
+
+def validStagedUploadPartKind(string kind) boolean (
+  return kind == "project" or kind == "workspace" or kind == "mergeTree"
+)
+
+def validUploadPartToken(string token) boolean (
+  return token.len <= 64 and regex.match("^[A-Za-z0-9]+$", token)
+)
+
+def uploadPartLock(string token) string (
+  return "upload-part-" ++ token
+)
+
+def removeStagedUploadPart(string token, object metadata) (
+  if metadata.contains("chunks") (
+    removeUploadPartChunks(token, metadata.chunks.toNum())
+  )
+  void fs.remove(stagedUploadPartDataPath(token))
+  void fs.remove(stagedUploadPartMetaPath(token))
+)
+
+def readStagedUploadPart(string token, string projectId, string kind, string userId) object (
+  if !validUploadPartToken(token) (
+    return {ok: false, error: "invalid staged upload token"}
+  )
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  if !loaded.ok (
+    return {ok: false, error: "staged upload expired; upload it again"}
+  )
+  object metadata = loaded.data.assert(object)
+  if metadata.projectId.toStr() != projectId or metadata.kind.toStr() != kind or metadata.userId.toStr() != userId (
+    return {ok: false, error: "staged upload does not match this project"}
+  )
+  if metadata.contains("complete") and metadata.complete != true and metadata.expires.toNum() >= timestamp (
+    return {ok: false, error: "staged upload is incomplete"}
+  )
+  if metadata.expires.toNum() < timestamp or !fs.exists(stagedUploadPartDataPath(token)) (
+    removeStagedUploadPart(token, metadata)
+    return {ok: false, error: "staged upload expired; upload it again"}
+  )
+  byte[] data = fs.readFileBytes(stagedUploadPartDataPath(token)).unwrapOr("".toBytes())
+  if data.len != metadata.size.toNum() (
+    removeStagedUploadPart(token, metadata)
+    return {ok: false, error: "staged upload is incomplete"}
+  )
+  return {ok: true, file: {data: data, size: data.len}}
+)
+
+def discardSavedUploadPart(string token) (
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  if loaded.ok (
+    removeStagedUploadPart(token, loaded.data.assert(object))
+  )
+)
+
+def uploadPartMetadataFile(string filename) boolean (
+  return filename.startsWith("upload-part-") and filename.endsWith(".json")
+)
+
+def cleanupExpiredStagedUploadParts() (
+  array files = fs.readDir(tmpDir).unwrapOr([])
+  for i files.len (
+    string filename = files[i].toStr()
+    if uploadPartMetadataFile(filename) (
+      auto loaded = readFile(tmpDir ++ filename)
+      if !loaded.ok or loaded.data.expires.toNum() < timestamp (
+        string token = filename.replace("upload-part-", "").replace(".json", "")
+        cleanupExpiredUploadPart(token)
+      )
+    )
+  )
+)
+
+def reserveUploadPart(string token, object metadata) string (
+  sync.lock("upload-part-admission")
+  defer sync.unlock("upload-part-admission")
+  string userId = metadata.userId.toStr()
+  number reservedBytes = metadata.size.toNum() * 2
+  number userBytes = reservedBytes
+  number parts = 1
+  number userParts = 1
+  array files = fs.readDir(tmpDir).unwrapOr([])
+  for file in files (
+    string filename = file.toStr()
+    if uploadPartMetadataFile(filename) (
+      auto loaded = readFile(tmpDir ++ filename)
+      if loaded.ok (
+        object existing = loaded.data.assert(object)
+        if existing.kind != "asset" or existing.complete != true (
+          number bytes = existing.size.toNum() * 2
+          reservedBytes += bytes
+          parts += 1
+          if existing.userId.toStr() == userId (
+            userBytes += bytes
+            userParts += 1
+          )
+        )
+      )
+    )
+  )
+  if reservedBytes > maxStagedUploadBytes or userBytes > maxStagedUploadBytesPerUser or parts > maxStagedUploads or userParts > maxStagedUploadsPerUser (
+    return "full"
+  )
+  if !writeFile(stagedUploadPartMetaPath(token), metadata) (
+    return "failed"
+  )
+  return ""
+)
+
+def cleanupExpiredUploadPart(string token) (
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  if !loaded.ok or loaded.data.expires.toNum() < timestamp (
+    object metadata = if loaded.ok then loaded.data.assert(object) else {}
+    removeStagedUploadPart(token, metadata)
+  )
+)
+
+def uploadPartChunkPath(string token, number index) string (
+  return tmpDir ++ "upload-part-" ++ token ++ ".chunk." ++ index.toInt().toStr()
+)
+
+def removeUploadPartChunks(string token, number count) (
+  for i count (
+    void fs.remove(uploadPartChunkPath(token, i - 1))
+  )
+)
+
+def assembleUploadPart(string token, number count, number expectedBytes) boolean (
+  string outputPath = stagedUploadPartDataPath(token)
+  array chunkPaths = []
+  for i count (
+    chunkPaths.append(uploadPartChunkPath(token, i - 1))
+  )
+  return storagefs.ConcatenateFiles(outputPath, chunkPaths, expectedBytes)
+)

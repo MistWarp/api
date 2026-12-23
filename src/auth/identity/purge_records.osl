@@ -1,0 +1,193 @@
+export {}
+
+def removeUserFromArray(array items, string key) array (
+  array next = []
+  for i items.len (
+    string value = items[i].toStr()
+    if normalizeUsername(value) != key (
+      next.append(value)
+    )
+  )
+  return next
+)
+
+def purgeUserFromProfiles(string key) (
+  void fs.remove(usersDir ++ key ++ ".json")
+  void profileSearchDocs.deleteOne({_id: key})
+  array files = fs.readDir(usersDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") (
+      auto res = readFile(usersDir ++ name)
+      if res.ok (
+        object other = res.data.assert(object)
+        boolean changed = false
+        array followers = other.followers.assert(array)
+        if stringArrayContainsUser(followers, key) (
+          other.followers = removeUserFromArray(followers, key)
+          changed = true
+        )
+        array following = other.following.assert(array)
+        if stringArrayContainsUser(following, key) (
+          other.following = removeUserFromArray(following, key)
+          changed = true
+        )
+        if other.contains("purchases") and other.purchases != null (
+          array purchases = other.purchases.assert(array)
+          for j purchases.len (
+            object purchase = purchases[j].assert(object)
+            if normalizeUsername(purchase.seller.toStr()) == key (
+              purchase.seller = "Deleted User"
+              purchases[j] = purchase
+              changed = true
+            )
+          )
+          other.purchases = purchases
+        )
+        if changed (
+          saveProfile(other)
+        )
+      )
+    )
+  )
+)
+
+def purgeUserFromProjects(string key, string userId) (
+  array files = fs.readDir(projectsDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") (
+      auto res = loadProject(name.replace(".json", ""))
+      if res.ok (
+        object project = res.project.assert(object)
+        if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, key) (
+          purgeProject(project)
+          continue
+        )
+        boolean changed = false
+        array loves = project.loves.assert(array)
+        if stringArrayContainsUser(loves, key) (
+          project.loves = removeUserFromArray(loves, key)
+          changed = true
+        )
+        if project.contains("everLoved") and project.everLoved != null (
+          array everLoved = project.everLoved.assertElse(array, [])
+          if stringArrayContainsUser(everLoved, key) (
+            project.everLoved = removeUserFromArray(everLoved, key)
+            changed = true
+          )
+        )
+        if project.contains("brokenhearts") and project.brokenhearts != null (
+          array broken = project.brokenhearts.assert(array)
+          if stringArrayContainsUser(broken, key) (
+            project.brokenhearts = removeUserFromArray(broken, key)
+            changed = true
+          )
+        )
+        if project.contains("buyers") and project.buyers != null (
+          array buyers = project.buyers.assert(array)
+          array keptBuyers = []
+          for j buyers.len (
+            object buyer = buyers[j].assert(object)
+            if normalizeUsername(buyer.user.toStr()) != key (
+              keptBuyers.append(buyer)
+            ) else (
+              changed = true
+            )
+          )
+          project.buyers = keptBuyers
+        )
+        if project.contains("collaborators") and project.collaborators != null (
+          array collaborators = project.collaborators.assert(array)
+          array keptCollaborators = []
+          for j collaborators.len (
+            object collaborator = collaborators[j].assert(object)
+            if normalizeUsername(collaborator.username.toStr()) != key (
+              keptCollaborators.append(collaborator)
+            ) else (
+              changed = true
+            )
+          )
+          project.collaborators = keptCollaborators
+        )
+        if project.contains("mergedContributors") and project.mergedContributors != null (
+          array contributors = project.mergedContributors.assert(array)
+          array keptContributors = removeUserFromArray(contributors, key)
+          if keptContributors.len != contributors.len (
+            project.mergedContributors = keptContributors
+            changed = true
+          )
+        )
+        if changed (
+          saveProject(project)
+          upsertIndexEntry(project)
+        )
+      )
+    )
+  )
+  array trashFiles = fs.readDir(trashDir).unwrapOr([])
+  for i trashFiles.len (
+    string name = trashFiles[i].toStr()
+    if name.endsWith(".json") (
+      auto res = readFile(trashDir ++ name)
+      if res.ok (
+        object project = res.data.assert(object)
+        if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, key) (
+          purgeProject(project)
+        )
+      )
+    )
+  )
+)
+
+def purgeUserFromComments(string key) (
+  void fs.remove(commentsDir ++ "profile-" ++ key ++ ".jsonl")
+  void fs.remove(commentsDir ++ "profile-" ++ key ++ ".json")
+  array files = fs.readDir(commentsDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    string ckey = name.replace(".jsonl", "").replace(".json", "")
+    array comments = loadComments(ckey)
+    boolean changed = false
+    for j comments.len (
+      object comment = comments[j]
+      if normalizeUsername(comment.author.toStr()) == key (
+        comment.author = "Deleted User"
+        comment.authorId = ""
+        changed = true
+      )
+    )
+    if changed (
+      saveComments(ckey, comments)
+    )
+  )
+)
+
+def purgeUserFromNotifications(string key) (
+  void fs.remove(notificationsDir ++ key ++ ".json")
+  array files = fs.readDir(notificationsDir).unwrapOr([])
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") (
+      auto res = readFile(notificationsDir ++ name)
+      if res.ok (
+        object data = res.data.assert(object)
+        array items = data.items.assert(array)
+        array kept = []
+        boolean changed = false
+        for j items.len (
+          object item = items[j]
+          if item.contains("actor") and item.actor != null and normalizeUsername(item.actor.toStr()) == key (
+            changed = true
+          ) else (
+            kept.append(item)
+          )
+        )
+        if changed (
+          data.items = kept
+          writeFile(notificationsDir ++ name, data)
+        )
+      )
+    )
+  )
+)

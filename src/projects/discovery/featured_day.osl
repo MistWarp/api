@@ -1,0 +1,31 @@
+export {
+  handleFeaturedProject
+}
+
+def featuredToday(object[] entries, number day) object[] (
+  sync.lock("featured-projects")
+  defer sync.unlock("featured-projects")
+  object read = readFile(featuredFile)
+  object stored = if read.ok then read.data.assert(object) else {}
+  object[] saved = featuredEntries(entries, savedFeatured(stored, day))
+  if saved.len > 0 (
+    return saved
+  )
+  object picked = nextFeatured(stored, rankedProjects(entries), currentEngagement(), currentPlaySignals(), day)
+  if !writeFile(featuredFile, picked) (
+    log "WARNING: could not save the featured projects"
+  )
+  return featuredEntries(entries, picked.projects.assert(string[]))
+)
+
+def handleFeaturedProject(*serve.Context c) (
+  object[] entries = projectsVisibleToEveryone(sharedIndexEntries())
+  number today = (timestamp / dayMs).toInt()
+  object[] featured = featuredToday(entries, today)
+  if featured.len == 0 (
+    c.json(404, {ok: false, error: "no shared projects yet"})
+    return
+  )
+  c.setHeader("Cache-Control", "public, max-age=300")
+  c.json(200, {ok: true, day: today, project: featured[1], projects: featured})
+)

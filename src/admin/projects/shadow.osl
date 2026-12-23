@@ -1,0 +1,43 @@
+export {
+  handleLiftProjectShadowBan,
+  handleShadowBanProject
+}
+
+def handleShadowBanProject(*serve.Context c) (
+  object project = loadModeratedProject(c)
+  if project.len == 0 (
+    return
+  )
+  string reason = moderationReason(requestJSON(c))
+  if reason.len > 1000 (
+    c.badRequest("reason is too long")
+    return
+  )
+  string id = project.id.toStr()
+  boolean saved = saveShadowBanProjectLocked(c, project, id, reason)
+  if !saved (
+    c.internalError("could not save the shadow ban")
+    return
+  )
+  c.json(200, {ok: true, project: projectResponse(project, c)})
+)
+
+def saveShadowBanProjectLocked(*serve.Context c, object project, string id, string reason) boolean (
+  sync.lock("shadowbans")
+  defer sync.unlock("shadowbans")
+  object data = loadShadowBans()
+  object projects = data.projects.assertElse(object, {})
+  projects[id] = {reason: reason, by: contextString(c, "username"), created: timestamp, title: project.title, owner: project.owner}
+  data.projects = projects
+  boolean saved = saveShadowBans(data)
+  return saved
+)
+
+def handleLiftProjectShadowBan(*serve.Context c) (
+  object project = loadModeratedProject(c)
+  if project.len == 0 (
+    return
+  )
+  removeShadowBannedProject(project.id.toStr())
+  c.json(200, {ok: true, project: projectResponse(project, c)})
+)

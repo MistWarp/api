@@ -725,7 +725,8 @@ def upload_flow(server, step, ids, steps):
         "a project can be created with tags": created_status == 201 and tagged_tags == ["games", "3"],
         "tags that are not a list are ignored": odd_status == 201,
     }})
-    for made in (tagged, odd_created):
+    for made, name in ((tagged, "<tagged>"), (odd_created, "<odd-tags>")):
+        ids[str(made.get("id", ""))] = name
         server.call("DELETE", f"/v1/projects/{made.get('id')}", "sam")
 
     head, edited = head_and_edited()

@@ -1,0 +1,54 @@
+export {
+  classroomTermsStatus,
+  handleAcceptClassroomTerms,
+  requireClassroomTerms
+}
+
+def classroomTermsRecord(string userId) object (
+  return (classroomTermsDocs.findById(userId) ?? {})
+)
+
+def classroomTermsStatus(string userId) object (
+  object record = classroomTermsRecord(userId)
+  boolean accepted = classroomTermsAccepted(record)
+  return {
+    version: classroomTermsVersion,
+    accepted: accepted,
+    acceptedAt: if accepted then record.acceptedAt else 0,
+    organisation: if accepted then record.organisation else ""
+  }
+)
+
+def requireClassroomTerms(*serve.Context c) (
+  if contextBool(c, "isStudent") (
+    c.next()
+    return
+  )
+  if !classroomTermsAccepted(classroomTermsRecord(contextString(c, "userId"))) (
+    c.json(428, {
+      ok: false,
+      code: "classroom_terms_required",
+      error: "Accept the Classroom terms on the Classroom page before adding classes or students.",
+      version: classroomTermsVersion
+    })
+    c.abort()
+    return
+  )
+  c.next()
+)
+
+def handleAcceptClassroomTerms(*serve.Context c) (
+  object body = requestJSON(c)
+  if (body.version ?? "").toStr() != classroomTermsVersion (
+    c.json(409, {ok: false, code: "terms_changed", error: "The Classroom terms have changed. Reload the page and read the new version.", version: classroomTermsVersion})
+    return
+  )
+  if !classroomTermsBodyValid(body) (
+    c.badRequest("confirm you are authorised and name your school or organisation")
+    return
+  )
+  string userId = contextString(c, "userId")
+  object record = classroomTermsAcceptance(classroomTermsRecord(userId), body, contextString(c, "username"), timestamp)
+  putDocument(classroomTermsDocs, userId, record)
+  c.json(200, {ok: true, terms: classroomTermsStatus(userId)})
+)

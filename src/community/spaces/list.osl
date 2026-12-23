@@ -1,0 +1,152 @@
+export {
+  handleGetSpace,
+  handleGetSpaceManagement,
+  handleListSpaces,
+  handleMySpaces
+}
+
+def handleListSpaces(*serve.Context c) (
+  string kind = (c.query("kind") ?? "").toLower().strip()
+  string q = (c.query("q") ?? "").toLower().strip()
+  number limit = clampNumber(c.queryInt("limit", 24), 1, 100)
+  number offset = c.queryInt("offset", 0)
+  number startsBefore = c.queryInt("startsBefore", 0)
+  number endsAfter = c.queryInt("endsAfter", 0)
+  number resultsAfter = c.queryInt("resultsAfter", 0)
+  array stored = []
+
+  if q == "" and kind == "challenge" and resultsAfter > 0 (
+    stored = spaceDocs.where("visibility", "==", "public").where("kind", "==", kind).where("resultsPublishedAt", ">=", resultsAfter).sort("resultsPublishedAt", "desc").limit(limit).all()
+    array spaces = []
+    for i stored.len (
+      object published = stored[i].assert(object)
+      object listed = spaceListResponse(published, c)
+      listed.resultsPublishedAt = published.resultsPublishedAt
+      listed.winner = challengeWinner(published, challengeProjects(published, c))
+      if listed.winner.len > 0 (
+        spaces.append(listed)
+      )
+    )
+    c.json(200, {ok: true, total: spaces.len, spaces: spaces})
+    return
+  )
+
+  if q == "" and kind == "challenge" and startsBefore > 0 and endsAfter > 0 (
+    number total = spaceDocs.where("visibility", "==", "public").where("kind", "==", kind).where("startsAt", "<=", startsBefore).where("endsAt", ">=", endsAfter).count()
+    offset = clampNumber(offset, 0, total)
+    stored = spaceDocs.where("visibility", "==", "public").where("kind", "==", kind).where("startsAt", "<=", startsBefore).where("endsAt", ">=", endsAfter).sort("startsAt", "asc").limit(offset + limit).all()
+    array page = paginate(stored, offset, limit)
+    array spaces = []
+    for i page.len (
+      spaces.append(spaceListResponse(page[i].assert(object), c))
+    )
+    c.json(200, {ok: true, total: total, spaces: spaces})
+    return
+  )
+
+  if q == "" (
+    number total = 0
+    if kind != "" (
+      total = spaceDocs.where("visibility", "==", "public").where("kind", "==", kind).count()
+      offset = clampNumber(offset, 0, total)
+      stored = spaceDocs.where("visibility", "==", "public").where("kind", "==", kind).sort("edited", "desc").limit(offset + limit).all()
+    ) else (
+      total = spaceDocs.where("visibility", "==", "public").count()
+      offset = clampNumber(offset, 0, total)
+      stored = spaceDocs.where("visibility", "==", "public").sort("edited", "desc").limit(offset + limit).all()
+    )
+    array page = paginate(stored, offset, limit)
+    array spaces = []
+    for i page.len (
+      spaces.append(spaceListResponse(page[i].assert(object), c))
+    )
+    c.json(200, {ok: true, total: total, spaces: spaces})
+    return
+  )
+
+  if kind != "" (
+    stored = spaceDocs.where("visibility", "==", "public").where("kind", "==", kind).sort("edited", "desc").all()
+  ) else (
+    stored = spaceDocs.where("visibility", "==", "public").sort("edited", "desc").all()
+  )
+  array matches = []
+  for i stored.len (
+    object space = stored[i].assert(object)
+    boolean include = space.visibility.toStr() == "public"
+    if include and kind != "" (
+      include = space.kind.toStr() == kind
+    )
+    if include and q != "" (
+      include = space.title.toStr().toLower().contains(q) or space.description.toStr().toLower().contains(q)
+    )
+    if include (
+      number score = spaceSearchScore(space.title.toStr(), space.description.toStr(), space.owner.toStr(), q)
+      matches.append({rank: searchRank(score, spaceFollowers(space).len), space: space})
+    )
+  )
+  matches.sortBy("rank", "descending")
+  number total = matches.len
+  offset = clampNumber(offset, 0, total)
+  array page = paginate(matches, offset, limit)
+  array spaces = []
+  for i page.len (
+    object row = page[i].assert(object)
+    spaces.append(spaceListResponse(row.space.assert(object), c))
+  )
+  c.json(200, {ok: true, total: total, spaces: spaces})
+)
+
+def handleGetSpace(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 or !canViewSpace(space, c) (
+    c.notFound("space not found")
+    return
+  )
+  c.json(200, {ok: true, space: spaceResponse(space, c)})
+)
+
+def handleMySpaces(*serve.Context c) (
+  string userKey = normalizeUsername(contextString(c, "username"))
+  array memberships = spaceMemberDocs.where("userKey", "==", userKey).all()
+  array stored = []
+  object seen = {}
+  for i memberships.len (
+    object membership = memberships[i].assert(object)
+    object space = (spaceDocs.findById(membership.spaceId.toStr()) ?? {})
+    if space.len > 0 (
+      seen[space["_id"].toStr()] = true
+      stored.append(space)
+    )
+  )
+  array allSpaces = spaceDocs.all()
+  for i allSpaces.len (
+    object space = allSpaces[i].assert(object)
+    string spaceId = space["_id"].toStr()
+    if !seen.contains(spaceId) (
+      if isSpaceOwner(space, c) (
+        seen[spaceId] = true
+        stored.append(space)
+      )
+    )
+  )
+  stored.sortBy("edited", "descending")
+  array spaces = []
+  for i stored.len (
+    object space = stored[i].assert(object)
+    spaces.append(spaceListResponse(space, c))
+  )
+  c.json(200, {ok: true, spaces: spaces})
+)
+
+def handleGetSpaceManagement(*serve.Context c) (
+  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  if space.len == 0 (
+    c.notFound("space not found")
+    return
+  )
+  if !canManageSpace(space, c) (
+    c.forbidden("you cannot manage this space")
+    return
+  )
+  c.json(200, {ok: true, space: spaceManagementResponse(space, c)})
+)

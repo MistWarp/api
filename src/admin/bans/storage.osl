@@ -1,0 +1,98 @@
+export {
+  banReasonFor,
+  cachedBans,
+  isBannedUser,
+  loadBans,
+  saveBans
+}
+
+// osl-disable-next-line OSL-UNTYPED-GLOBAL
+auto bansCache = cache.new({capacity: 2, ttl: 300000})
+
+def loadBans() object (
+  auto res = readFile(bansFile)
+  if !res.ok (
+    return {bans: {}}
+  )
+  return res.data.assert(object)
+)
+
+def saveBans(object data) boolean (
+  bansCache.delete("bans")
+  bansCache.delete("owners")
+  return writeFile(bansFile, data)
+)
+
+def cachedBans() object (
+  if bansCache.has("bans") (
+    return bansCache.get("bans").assert(object)
+  )
+  object data = loadBans()
+  bansCache.set("bans", data)
+  return data
+)
+
+def bannedOwners() object (
+  if bansCache.has("owners") (
+    return bansCache.get("owners").assert(object)
+  )
+  sync.lock("banned-owners")
+  defer sync.unlock("banned-owners")
+  if bansCache.has("owners") (
+    object built = bansCache.get("owners").assert(object)
+    return built
+  )
+  object bans = cachedBans().bans.assertElse(object, {})
+  object users = loadUserIds().users.assertElse(object, {})
+  object idsByKey = {}
+  array userIds = users.getKeys()
+  for i userIds.len (
+    string userId = userIds[i].toStr()
+    string key = normalizeUsername(users[userId].toStr())
+    if bans.contains(key) (
+      idsByKey[key] = userId
+    )
+  )
+  object banned = bannedOwnerSet(bans, idsByKey)
+  bansCache.set("owners", banned)
+  return banned
+)
+
+def isBannedUser(string username) boolean (
+  string key = normalizeUsername(username)
+  if key == "" (
+    return false
+  )
+  object data = cachedBans()
+  object bans = data.bans
+  return bans.contains(key)
+)
+
+def banReasonFor(string username) string (
+  string key = normalizeUsername(username)
+  if key == "" (
+    return ""
+  )
+  object data = cachedBans()
+  object bans = data.bans
+  if !bans.contains(key) (
+    return ""
+  )
+  object entry = bans[key]
+  if entry.contains("reason") and entry.reason != null (
+    return entry.reason.toStr()
+  )
+  return ""
+)
+
+def bansForUpdate() object (
+  object data = loadBans()
+  data.unbans = (data.unbans ?? {}).assertElse(object, {})
+  return data
+)
+
+def bansSnapshotLocked() object (
+  sync.lock("bans")
+  defer sync.unlock("bans")
+  return bansForUpdate()
+)

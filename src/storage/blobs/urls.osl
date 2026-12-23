@@ -1,0 +1,102 @@
+import "./snapshots.osl"
+
+export {
+  assetsBaseUrl,
+  projectAssetsMirrorBaseUrl,
+  projectJsonBaseUrl,
+  projectJsonUrlFor,
+  projectViewKey,
+  publicUrl
+}
+
+def localProjectJsonPathFor(object project, number hops) string (
+  string id = project.id.toStr()
+  string stagedPath = stagingJsonPath(id)
+  if fs.exists(stagedPath) (
+    return stagedPath
+  )
+
+  string blobPath = localBlobPath(project.jsonKey.toStr())
+  if fs.exists(blobPath) (
+    return blobPath
+  )
+
+  if hops >= 100 or !isUntouchedRemix(project) (
+    return ""
+  )
+
+  string parentId = project.remixParent.toStr()
+  if parentId == id (
+    return ""
+  )
+  auto parentResult = loadProject(parentId)
+  if !parentResult.ok (
+    return ""
+  )
+  return localProjectJsonPathFor(parentResult.project.assert(object), hops + 1)
+)
+
+def projectViewKey(object project) string (
+  if project.contains("viewKey") and project.viewKey != null (
+    return project.viewKey.toStr()
+  )
+  return ""
+)
+
+def projectJsonBaseUrl(object project) string (
+  string base = publicUrl(project.jsonKey.toStr())
+  if project.jsonKey.toStr().startsWith("project-json/") or localProjectJsonPathFor(project, 0) != "" or (project.contains("pendingJson") and project.pendingJson == true) (
+    base = appURL ++ "/v1/projects/" ++ project.id.toStr() ++ "/project.json"
+  )
+  return base
+)
+
+def projectJsonUrlFor(object project) string (
+  string base = projectJsonBaseUrl(project)
+  if project.shared != true (
+    string k = projectViewKey(project)
+    if k != "" (
+      return base ++ "?k=" ++ k
+    )
+  )
+  return base
+)
+
+def blobBase() string (
+  return appURL ++ "/blobs"
+)
+
+def r2DirectUrl(string key) string (
+  if key == "" or r2PublicBase == "" (
+    return ""
+  )
+  return r2PublicBase ++ "/" ++ key
+)
+
+def publicUrl(string key) string (
+  if key == "" (
+    return ""
+  )
+  return blobBase() ++ "/" ++ key
+)
+
+def assetsBaseUrl() string (
+  return blobBase() ++ "/assets"
+)
+
+def assetsMirrorBaseUrl() string (
+  return assetsMirrorBaseFor(r2Local, r2PublicBase)
+)
+
+def projectAssetsMirrorBaseUrl(object project) string (
+  string mirror = assetsMirrorBaseUrl()
+  if mirror == "" (
+    return ""
+  )
+  string[] assetKeys = []
+  array assets = (project.assets ?? []).assertElse(array, [])
+  for i assets.len (
+    assetKeys.append(assetObjectKey(assets[i].toStr()))
+  )
+  return if projectAssetsPending(assetKeys, pendingR2UploadKeys()) then "" else mirror
+)

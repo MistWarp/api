@@ -1,0 +1,95 @@
+export {
+  canRemixProject,
+  canSeeInsideProject,
+  hasBought,
+  projectIsViewable,
+  projectRemixable,
+  projectSeeInside,
+  projectVisibility,
+  sourcePolicyAllowsViewer
+}
+
+def projectVisibility(object project) string (
+  if project.contains("visibility") and project.visibility != null (
+    string v = project.visibility.toStr()
+    if v == "public" or v == "unlisted" or v == "private" (
+      if v == "public" and project.shared != true (
+        return "private"
+      )
+      return v
+    )
+  )
+  if project.shared == true (
+    return "public"
+  )
+  return "private"
+)
+
+def projectIsViewable(object project) boolean (
+  if projectOwnerBanned(project) (
+    return false
+  )
+  return projectVisibility(project) != "private"
+)
+
+def hasBought(object project, string userLower) boolean (
+  if userLower == "" (
+    return false
+  )
+  array buyers = projectBuyers(project)
+  for i buyers.len (
+    object entry = buyers[i]
+    if normalizeUsername(entry.user.toStr()) == userLower (
+      return true
+    )
+  )
+  return false
+)
+
+def projectRemixable(object project) boolean (
+  return !project.contains("remixable") or project.remixable != false
+)
+
+def projectSeeInside(object project) boolean (
+  return !project.contains("seeInside") or project.seeInside != false
+)
+
+def sourcePolicyAllowsViewer(object project,*serve.Context c) boolean (
+  boolean owner = contextBool(c, "authenticated") and projectRoleFor(project, c) == "owner"
+  return projectSourcePolicyAllows(project, owner)
+)
+
+def canSeeInsideProject(object project,*serve.Context c) boolean (
+  if contextBool(c, "authenticated") and contextBool(c, "isAdmin") (
+    return true
+  )
+  if projectOwnerBanned(project) (
+    return false
+  )
+  if !canEditProject(project, c) and canSaveLiveProject(project, c) (
+    return true
+  )
+  if !sourcePolicyAllowsViewer(project, c) (
+    return false
+  )
+  if canEditProject(project, c) (
+    return true
+  )
+  if canViewForkProject(project, c) (
+    return true
+  )
+  if !projectSeeInside(project) (
+    return false
+  )
+  return projectIsViewable(project)
+)
+
+def canRemixProject(object project,*serve.Context c) boolean (
+  if !sourcePolicyAllowsViewer(project, c) (
+    return false
+  )
+  if !projectRemixable(project) (
+    return canEditProject(project, c)
+  )
+  return canSeeInsideProject(project, c)
+)

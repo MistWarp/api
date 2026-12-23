@@ -1,0 +1,72 @@
+export {
+  setCommentPin
+}
+
+def commentParentId(object comment) string (
+  if comment.contains("parent") and comment.parent != null (
+    return comment.parent.toStr()
+  )
+  return ""
+)
+
+def isCommentPinned(object comment) boolean (
+  return comment.contains("pinned") and comment.pinned == true
+)
+
+def commentPinnedAt(object comment) number (
+  if comment.contains("pinnedAt") and comment.pinnedAt != null (
+    return comment.pinnedAt.toNum()
+  )
+  return 0
+)
+
+def setCommentPin(string key, string cid, string requester, string moderator, boolean isAdmin, boolean pinned) object (
+  string lockName = "comments:" ++ key
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  array comments = loadComments(key)
+  object target = {}
+  boolean found = false
+  for i comments.len (
+    object existing = comments[i]
+    if existing.id.toStr() == cid (
+      target = existing
+      found = true
+    )
+  )
+  if !found (
+    return {ok: false, error: "comment not found", status: 404}
+  )
+  if commentParentId(target) != "" (
+    return {ok: false, error: "only top-level comments can be pinned", status: 400}
+  )
+
+  string requesterKey = normalizeUsername(requester)
+  boolean allowed = isAdmin
+  allowed = allowed or requesterKey == normalizeUsername(moderator)
+  if !allowed (
+    return {ok: false, error: "not allowed", status: 403}
+  )
+
+  for i comments.len (
+    object existing = comments[i]
+    if existing.id.toStr() == cid (
+      if pinned (
+        existing.pinned = true
+        existing.pinnedAt = timestamp
+      ) else (
+        existing.pinned = false
+        if existing.contains("pinnedAt") (
+          existing.delete("pinnedAt")
+        )
+      )
+      comments[i] = existing
+      target = existing
+    )
+  )
+  boolean saved = saveComments(key, comments)
+  if !saved (
+    return {ok: false, error: "could not save comment", status: 500}
+  )
+  return {ok: true, comment: target}
+)

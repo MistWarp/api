@@ -1,0 +1,132 @@
+export {
+  handleCreateProject,
+  ownedProjectSlotCount
+}
+
+def handleCreateProject(*serve.Context c) (
+  object body = requestJSON(c)
+  object owner = creationOwner(c, body, "projects")
+  if !owner.ok (
+    c.json(owner.status.toNum(), {ok: false, code: owner.code, error: owner.error})
+    return
+  )
+  number projectLimit = mistwarpBenefitsForUserId(owner.ownerId.toStr()).maxProjects.toNum()
+  if !contextBool(c, "isAdmin") and ownedProjectSlotCount(owner.ownerId.toStr(), owner.owner.toStr()) >= projectLimit (
+    c.json(413, {ok: false, error: "project limit reached; delete a trashed project permanently or upgrade your plan"})
+    return
+  )
+
+  string title = body.title.toStr().strip()
+  if title == "" (
+    c.badRequest("title is required")
+    return
+  )
+  if title.len > 100 (
+    c.badRequest("title too long")
+    return
+  )
+
+  string remixParent = ""
+  if body.contains("remixParent") and body.remixParent != null (
+    remixParent = body.remixParent.toStr()
+    auto parentResult = loadProject(remixParent)
+    if !parentResult.ok (
+      c.badRequest("remix parent not found")
+      return
+    )
+    if !canRemixProject(parentResult.project.assert(object), c) (
+      c.forbidden("this project cannot be remixed")
+      return
+    )
+  )
+
+  string scratchOrigin = ""
+  if body.contains("scratchOrigin") and body.scratchOrigin != null (
+    scratchOrigin = body.scratchOrigin.toStr()
+  )
+
+  string id = generateId()
+  object project = {
+    id: id,
+    owner: owner.owner,
+    ownerId: owner.ownerId,
+    ownerType: owner.ownerType,
+    branding: {},
+    vanitySlug: "",
+    title: title,
+    description: "",
+    instructions: "",
+    repo: null,
+    jsonKey: projectJsonKey(id),
+    workspaceKey: "",
+    gitHead: "",
+    gitBranch: "main",
+    gitCommits: [],
+    gitGraph: {branches: [], branchLogs: [], nodes: []},
+    viewKey: randomString(16),
+    created: timestamp,
+    edited: timestamp,
+    sharedAt: 0,
+    shared: false,
+    lastUploadAt: 0,
+    remixParent: remixParent,
+    remixShare: if remixParent == "" then 0 else 10,
+    remixNotified: false,
+    scratchOrigin: scratchOrigin,
+    views: 0,
+    loves: [],
+    brokenhearts: [],
+    assets: [],
+    tags: [],
+    collaborators: []
+  }
+
+  if typeof(body.tags ?? null) == "array" and !isStudentUserId(owner.ownerId.toStr()) (
+    void applyTags(project, body)
+  )
+
+  if !saveProject(project) (
+    c.internalError("failed to save project")
+    return
+  )
+  upsertIndexEntry(project)
+
+  c.json(201, {ok: true, id: id})
+)
+
+def ownedProjectSlotCount(string userId, string username) number (
+  number byName = ownerIndexCount(username, true)
+  number byId = 0
+  if userId != "" (
+    byId = projectSearchDocs.where("ownerId", "==", userId).count()
+  )
+  return (if byId > byName then byId else byName) + trashedProjectsOwnedBy(userId, username).len
+)
+
+def projectFirstShared(object project) (
+  if !isOrgOwned(project) (
+    addActivity(project.owner.toStr(), "share", {projectId: project.id, projectTitle: project.title})
+    roturBadgeEvent(project.owner.toStr(), "project_shared", 0)
+  )
+  notifyPublishedRemix(project)
+)
+
+def notifyPublishedRemix(object project) (
+  if !project.contains("remixNotified") or project.remixNotified != false or !project.contains("remixParent") or project.remixParent.toStr() == "" (
+    return
+  )
+  auto parentResult = loadProject(project.remixParent.toStr())
+  if !parentResult.ok (
+    return
+  )
+  object parent = parentResult.project.assert(object)
+  notifyContentOwner(parent, project.owner.toStr(), "remix", {projectId: project.id, projectTitle: parent.title})
+  if normalizeUsername(parent.owner.toStr()) != normalizeUsername(project.owner.toStr()) and !isOrgOwned(parent) (
+    roturBadgeEvent(parent.owner.toStr(), "remixed", 0)
+  )
+  if !isOrgOwned(project) (
+    addActivity(project.owner.toStr(), "remix", {projectId: project.id, projectTitle: project.title, parentId: parent.id, parentTitle: parent.title})
+  )
+  project.remixNotified = true
+  saveProject(project)
+)
