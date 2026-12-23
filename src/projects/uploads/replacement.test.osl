@@ -1,0 +1,57 @@
+import "std:testing"
+import "std:cache"
+import "std:serve"
+import "std:json"
+import "std:regex"
+import "../requests/refusal.osl"
+import "../../storage/blobs/addressing.osl"
+import "../../storage/records/revision.osl"
+import "./policy.osl"
+import "./replacement.osl"
+
+number approvals = 0
+
+def validGitObjectId(string oid) boolean (
+  return regex.match("^[a-f0-9]{40}$", oid)
+)
+
+def randomString(number length) string (
+  approvals += 1
+  return approvals.toStr() ++ "r" * length
+)
+def contextString(*serve.Context c, string key) string (
+  return ""
+)
+def editorCanDeleteProject(object project) boolean (
+  return (project.lastUploadAt ?? 0).toNum() == 0
+)
+def canEditProject(object project, *serve.Context c) boolean (
+  return false
+)
+def loadRequestedProject(*serve.Context c) object? (
+  return null
+)
+def requestJSON(*serve.Context c) object (
+  return {}
+)
+
+string approval = approveHistoryReplacement("p1", "u1", "rev")
+testing.assert(historyReplacementApproved(approval, "p1", "u1", "rev"), "an approval covers the project, person and save it was made for")
+testing.assert(!historyReplacementApproved(approval, "p2", "u1", "rev"), "an approval does not cover another project")
+testing.assert(!historyReplacementApproved(approval, "p1", "u2", "rev"), "an approval does not cover another person")
+testing.assert(!historyReplacementApproved(approval, "p1", "u1", "newer"), "an approval ends when the project is saved again")
+testing.assert(!historyReplacementApproved("", "p1", "u1", "rev") and !historyReplacementApproved("unknown", "p1", "u1", "rev"), "missing and unknown approvals are refused")
+forgetHistoryReplacement(approval)
+testing.assert(!historyReplacementApproved(approval, "p1", "u1", "rev"), "a used approval cannot be used again")
+historyReplacementCache.set("old", {projectId: "p1", userId: "u1", revision: "rev", expires: timestamp - 1})
+testing.assert(!historyReplacementApproved("old", "p1", "u1", "rev"), "an expired approval is refused")
+
+object saved = {id: "p1", lastUploadAt: 5, gitHead: "a" * 40}
+UploadRequest replacing = UploadRequest()
+replacing.replaceHistory = true
+testing.assert(editorReplaceRefusal(replacing, saved, true, "u1").body.code == "editor_scope", "the editor cannot replace saved history on its own")
+replacing.replaceApproval = approveHistoryReplacement("p1", "u1", projectSaveRevision(saved))
+testing.assert(!isRefused(editorReplaceRefusal(replacing, saved, true, "u1")), "the editor can replace saved history once it is approved")
+replacing.replaceApproval = ""
+testing.assert(!isRefused(editorReplaceRefusal(replacing, {id: "p1", lastUploadAt: 0}, true, "u1")), "an empty project needs no approval")
+testing.assert(!isRefused(editorReplaceRefusal(replacing, saved, false, "u1")), "a full session needs no approval")
