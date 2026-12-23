@@ -128,20 +128,20 @@ def rankedProjects(object[] entries) object[] (
   return engagementOrder(entries, currentEngagement(), currentPlaySignals())
 )
 
-def featuredToday(object[] entries, number day) array (
+def featuredToday(object[] entries, number day) object[] (
   sync.lock("featured-projects")
   defer sync.unlock("featured-projects")
   object read = readFile(featuredFile)
   object stored = if read.ok then read.data.assert(object) else {}
-  array saved = (stored.projects ?? []).assertElse(array, [])
-  if (stored.day ?? 0).toNum() == day and featuredEntries(entries, saved).len > 0 (
+  object[] saved = featuredEntries(entries, savedFeatured(stored, day))
+  if saved.len > 0 (
     return saved
   )
   object picked = nextFeatured(stored, rankedProjects(entries), currentEngagement(), currentPlaySignals(), day)
   if !writeFile(featuredFile, picked) (
     log "WARNING: could not save the featured projects"
   )
-  return picked.projects.assert(array)
+  return featuredEntries(entries, picked.projects.assert(string[]))
 )
 
 def handleExplore(*serve.Context c) (
@@ -242,7 +242,7 @@ def handleRelatedProjects(*serve.Context c) (
 def handleFeaturedProject(*serve.Context c) (
   object[] entries = projectsVisibleToEveryone(sharedIndexEntries())
   number today = (timestamp / dayMs).toInt()
-  object[] featured = featuredEntries(entries, featuredToday(entries, today))
+  object[] featured = featuredToday(entries, today)
   if featured.len == 0 (
     c.json(404, {ok: false, error: "no shared projects yet"})
     return

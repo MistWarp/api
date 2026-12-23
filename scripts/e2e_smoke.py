@@ -59,12 +59,27 @@ SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
 CHECK_STEPS.add("small thumbnail checks")
+CHECK_STEPS.add("featured checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
 SAVE_PATH = re.compile(r"^/v1/projects/([^/]+)(/upload)?$")
 HEX = re.compile(r"^[0-9a-f]{32,64}$")
 ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T")
+
+
+def featured_checks(server):
+    first_status, first, _ = server.call("GET", "/v1/projects/featured")
+    again_status, again, _ = server.call("GET", "/v1/projects/featured")
+    picks = [entry["id"] for entry in first.get("projects", [])]
+    listed = {entry["id"] for entry in server.call("GET", "/v1/explore?limit=50")[1].get("projects", [])}
+    return {
+        "featured answers": first_status in (200, 404) and again_status == first_status,
+        "featured keeps the day's picks": picks == [entry["id"] for entry in again.get("projects", [])],
+        "featured only lists shared projects": set(picks) <= listed,
+        "featured leads with its first pick": first_status == 404 or first["project"]["id"] == picks[0],
+        "someone is featured": bool(picks) or not listed,
+    }
 
 
 def free_port():
@@ -698,6 +713,8 @@ def upload_flow(server, step, ids, steps):
         "an unreadable width gives the full thumbnail": odd_status == 200 and odd == full,
         "a private small thumbnail needs its key": server.call("GET", plain_path + "?w=240")[0] == 404,
     }})
+
+    steps.append({"step": "featured checks", "status": 0, "body": featured_checks(server)})
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})
@@ -1562,7 +1579,6 @@ def run(binary, sb3, keep):
         step("agreement", "GET", "/v1/agreement")
         step("explore", "GET", "/v1/explore")
         step("explore trending", "GET", "/v1/explore?sort=trending")
-        step("featured projects", "GET", "/v1/projects/featured")
         step("classroom available", "GET", "/v1/classroom/available")
         step("me", "GET", "/v1/me", "sam")
         step("accept agreement", "POST", "/v1/agreement/accept", "sam", {})

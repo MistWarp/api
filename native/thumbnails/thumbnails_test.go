@@ -1,8 +1,10 @@
 package thumbnails
 
 import (
+	"bytes"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"math/rand"
 	"os"
@@ -130,4 +132,78 @@ func TestVariantHandlesConcurrentRequests(t *testing.T) {
 		})
 	}
 	group.Wait()
+}
+
+func TestVariantRemembersImagesItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "p1.png")
+	writeSource(t, source, 960, 720, 255)
+	whole, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, whole[:len(whole)/2], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(dir, "small")
+	if got := Variant(source, small, "p1", "240"); got != source {
+		t.Fatalf("a broken image gave %q", got)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !failed(variantPath(small, "p1", 240), info) {
+		t.Fatal("the failure was not remembered")
+	}
+	if err := os.WriteFile(source, whole, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	later := info.ModTime().Add(time.Minute)
+	if err := os.Chtimes(source, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if got := Variant(source, small, "p1", "240"); got == source {
+		t.Fatal("a repaired image was not resized")
+	}
+}
+
+func TestVariantGivesTheSourceWhenBusyButServesReadyCopies(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small")
+	ready := filepath.Join(dir, "ready.png")
+	writeSource(t, ready, 960, 720, 255)
+	copied := Variant(ready, small, "ready", "240")
+	waiting := filepath.Join(dir, "waiting.png")
+	writeSource(t, waiting, 960, 720, 255)
+	for range cap(slots) {
+		slots <- struct{}{}
+	}
+	defer func() {
+		for range cap(slots) {
+			<-slots
+		}
+	}()
+	if got := Variant(ready, small, "ready", "240"); got != copied || got == ready {
+		t.Fatalf("a ready copy gave %q", got)
+	}
+	if got := Variant(waiting, small, "waiting", "240"); got != waiting {
+		t.Fatalf("a busy resizer gave %q", got)
+	}
+}
+
+func TestVariantKeepsPhotosWithOrientation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "photo.png")
+	var plain bytes.Buffer
+	if err := jpeg.Encode(&plain, image.NewRGBA(image.Rect(0, 0, 960, 720)), nil); err != nil {
+		t.Fatal(err)
+	}
+	exif := append([]byte{0xff, 0xd8, 0xff, 0xe1, 0, 8}, []byte("Exif\x00\x00")...)
+	if err := os.WriteFile(path, append(exif, plain.Bytes()[2:]...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := Variant(path, filepath.Join(dir, "small"), "photo", "240"); got != path {
+		t.Fatalf("a photo with orientation gave %q", got)
+	}
 }

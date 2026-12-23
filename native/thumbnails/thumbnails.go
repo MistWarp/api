@@ -2,6 +2,7 @@ package thumbnails
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"image"
 	"image/jpeg"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -19,6 +21,9 @@ import (
 const (
 	maxSide     = 4096
 	jpegQuality = 82
+	slotWait    = 2 * time.Second
+	maxFailures = 4096
+	exifBytes   = 4096
 )
 
 var (
@@ -26,7 +31,11 @@ var (
 	slots  = make(chan struct{}, 2)
 	locks  [64]sync.Mutex
 
+	failuresLock sync.Mutex
+	failures     = map[string]time.Time{}
+
 	errUnsized = errors.New("the thumbnail cannot be resized")
+	errBusy    = errors.New("too many thumbnails are being resized")
 )
 
 func variantPath(dir, id string, width int) string {
@@ -59,17 +68,56 @@ func current(path string, source os.FileInfo) bool {
 	return err == nil && variant.ModTime().Equal(source.ModTime())
 }
 
+func failed(path string, source os.FileInfo) bool {
+	failuresLock.Lock()
+	defer failuresLock.Unlock()
+	when, found := failures[path]
+	return found && when.Equal(source.ModTime())
+}
+
+func rememberFailure(path string, source os.FileInfo) {
+	failuresLock.Lock()
+	defer failuresLock.Unlock()
+	if len(failures) >= maxFailures {
+		clear(failures)
+	}
+	failures[path] = source.ModTime()
+}
+
+func takeSlot() bool {
+	timer := time.NewTimer(slotWait)
+	defer timer.Stop()
+	select {
+	case slots <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func mayBeRotated(file *os.File, format string) bool {
+	if format != "jpeg" {
+		return false
+	}
+	head := make([]byte, exifBytes)
+	count, _ := file.ReadAt(head, 0)
+	return bytes.Contains(head[:count], []byte("Exif\x00\x00"))
+}
+
 func decode(path string) (image.Image, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	config, _, err := image.DecodeConfig(file)
+	config, format, err := image.DecodeConfig(file)
 	if err != nil {
 		return nil, err
 	}
 	if config.Width <= 0 || config.Height <= 0 || config.Width > maxSide || config.Height > maxSide {
+		return nil, errUnsized
+	}
+	if format == "gif" || mayBeRotated(file, format) {
 		return nil, errUnsized
 	}
 	if _, err := file.Seek(0, 0); err != nil {
@@ -117,9 +165,6 @@ func write(scaled *image.RGBA, path string, source os.FileInfo) error {
 
 func render(sourcePath, dir, id string, width int) (string, error) {
 	path := variantPath(dir, id, width)
-	lock := lockFor(path)
-	lock.Lock()
-	defer lock.Unlock()
 	info, err := os.Stat(sourcePath)
 	if err != nil {
 		return "", err
@@ -127,10 +172,28 @@ func render(sourcePath, dir, id string, width int) (string, error) {
 	if current(path, info) {
 		return path, nil
 	}
-	slots <- struct{}{}
+	if failed(path, info) {
+		return "", errUnsized
+	}
+	if !takeSlot() {
+		return "", errBusy
+	}
 	defer func() { <-slots }()
+	lock := lockFor(path)
+	lock.Lock()
+	defer lock.Unlock()
+	if info, err = os.Stat(sourcePath); err != nil {
+		return "", err
+	}
+	if current(path, info) {
+		return path, nil
+	}
+	if failed(path, info) {
+		return "", errUnsized
+	}
 	source, err := decode(sourcePath)
 	if err != nil {
+		rememberFailure(path, info)
 		return "", err
 	}
 	if err := write(scale(source, width), path, info); err != nil {
@@ -171,6 +234,10 @@ func ContentType(path string) string {
 
 func Remove(dir, id string) {
 	for _, width := range widths {
-		os.Remove(variantPath(dir, id, width))
+		path := variantPath(dir, id, width)
+		lock := lockFor(path)
+		lock.Lock()
+		os.Remove(path)
+		lock.Unlock()
 	}
 }

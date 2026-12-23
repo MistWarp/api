@@ -6,6 +6,7 @@ number featuredPoolSize = 60
 number featuredRestDays = 6
 number freshWindowMs = 1209600000
 number dayMs = 86400000
+number quietWeight = 0.01
 
 struct FeaturedChoice (
   string id = ""
@@ -60,9 +61,9 @@ def engagedChoices(object[] ranked, Engagement engagement, PlaySignals signals, 
   for i ranked.len (
     object entry = ranked[i]
     number rank = engagementRank(entry, engagement, signals)
-    if choices.len < featuredPoolSize and rank > 0 and hasThumbnail(entry) (
+    if choices.len < featuredPoolSize and hasThumbnail(entry) (
       string id = entry.id.toStr()
-      choices.append(FeaturedChoice(id, entryOwnerKey(entry), weightedDraw(day.toStr() ++ ":" ++ id, rank), i))
+      choices.append(FeaturedChoice(id, entryOwnerKey(entry), weightedDraw(day.toStr() ++ ":" ++ id, if rank > quietWeight then rank else quietWeight), i))
     )
   )
   return choices.sort(compareFeaturedChoices)
@@ -140,14 +141,26 @@ def nextFeatured(object stored, object[] ranked, Engagement engagement, PlaySign
   return {day: day, projects: ids, recent: recent}
 )
 
-def featuredEntries(object[] entries, array ids) object[] (
+def savedFeatured(object stored, number day) string[] (
+  string[] ids = []
+  if (stored.day ?? 0).toNum() != day (
+    return ids
+  )
+  array saved = (stored.projects ?? []).assertElse(array, [])
+  for i saved.len (
+    ids.append(saved[i].toStr())
+  )
+  return ids
+)
+
+def featuredEntries(object[] entries, string[] ids) object[] (
   string[object] byId = {}
   for i entries.len (
     byId[entries[i].id.toStr()] = entries[i]
   )
   object[] found = []
   for i ids.len (
-    string id = ids[i].toStr()
+    string id = ids[i]
     if byId.contains(id) (
       found.append(byId[id].assert(object))
     )
