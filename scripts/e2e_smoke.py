@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,7 @@ CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
+CHECK_STEPS.add("small thumbnail checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -69,6 +71,16 @@ def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def opaque_png(width, height):
+    rows = b"".join(b"\x00" + bytes((x * y * channel) % 251 for x in range(width) for channel in (3, 5, 7)) for y in range(height))
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
 def default_sb3():
@@ -673,6 +685,19 @@ def upload_flow(server, step, ids, steps):
     with server.faulty("projects"):
         upload("upload metadata save failure", files={"project": sb3_archive(unsaved), "thumbnail": b"\x89PNG unsaved thumbnail"})
     steps.append({"step": "thumbnail after failed uploads", "status": 0, "body": server.thumbnail(real_id(ids, "<history>"))})
+    history_path = "/v1/projects/" + real_id(ids, "<history>")
+    server.form(history_path + "/thumbnail", "sam", {}, {"thumbnail": opaque_png(960, 720)})
+    thumb_url = server.call("GET", history_path, "sam")[1].get("project", {}).get("thumbUrl", "").replace(server.base, "")
+    plain_path = thumb_url.split("?", 1)[0]
+    full_status, full, full_headers = server.call("GET", thumb_url)
+    small_status, small, small_headers = server.call("GET", thumb_url + "&w=240")
+    odd_status, odd, _ = server.call("GET", thumb_url + "&w=abc")
+    steps.append({"step": "small thumbnail checks", "status": 0, "body": {
+        "the full thumbnail is a png": full_status == 200 and full_headers.get("Content-Type") == "image/png",
+        "a small one is a smaller jpeg": small_status == 200 and small_headers.get("Content-Type") == "image/jpeg" and small.get("rawBytes", 0) < full.get("rawBytes", 0),
+        "an unreadable width gives the full thumbnail": odd_status == 200 and odd == full,
+        "a private small thumbnail needs its key": server.call("GET", plain_path + "?w=240")[0] == 404,
+    }})
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})
