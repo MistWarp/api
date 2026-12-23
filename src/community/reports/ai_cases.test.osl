@@ -1,0 +1,52 @@
+import "std:testing"
+import "./ai_cases.osl"
+
+def reportBy(string id, boolean counted) object (
+  return {reporter: id, reporterId: id, uses: ["art"], details: "", counted: counted, created: 1}
+)
+
+def askedCase() object (
+  object found = {projectId: "p1", state: "open", reports: [], pastReporters: []}
+  for i 3 (
+    void withAiReport(found, reportBy("u" ++ i.toStr(), true), 1000)
+  )
+  return found
+)
+
+object quiet = {projectId: "p1", state: "open", reports: [], pastReporters: []}
+testing.assert(withAiReport(quiet, reportBy("a", true), 1) == "kept" and withAiReport(quiet, reportBy("a", true), 1) == "repeat", "each person is counted once")
+testing.assert(withAiReport(quiet, reportBy("n1", false), 1) == "kept" and withAiReport(quiet, reportBy("n2", false), 1) == "kept" and withAiReport(quiet, reportBy("n3", false), 1) == "kept" and quiet.state == "open", "new accounts never reach the threshold")
+testing.assert(withAiReport(quiet, reportBy("b", true), 1) == "kept" and withAiReport(quiet, reportBy("c", true), 5) == "ask" and quiet.state == "asked" and quiet.askedAt == 5, "the third counted report asks the creator")
+testing.assert(withAiReport(quiet, reportBy("d", true), 6) == "kept" and quiet.askedAt == 5, "later reports don't ask again")
+
+object labelled = askedCase()
+testing.assert(creatorAnsweredAiCase(labelled, "assisted", 2000) == "labelled" and labelled.state == "closed" and labelled.reports.len == 0, "adding a label settles the reports")
+testing.assert(withAiReport(labelled, reportBy("u1", true), 3000) == "repeat", "people can't report the same project again after it was settled")
+testing.assert(creatorAnsweredAiCase(labelled, "none", 4000) == "review" and labelled.answer == "removed", "taking the label off again goes to a moderator")
+
+object denied = askedCase()
+testing.assert(creatorAnsweredAiCase(denied, "none", 2000) == "review" and denied.answer == "none" and denied.state == "review", "saying no AI was used goes to a moderator")
+testing.assert(creatorAnsweredAiCase(denied, "none", 2000) == "", "one answer makes one review")
+testing.assert(creatorAnsweredAiCase(denied, "generated", 2100) == "labelled", "a creator can still add the label during review")
+
+object untouched = {projectId: "p1", state: "open", reports: [], pastReporters: []}
+testing.assert(creatorAnsweredAiCase(untouched, "none", 1) == "" and creatorAnsweredAiCase(untouched, "generated", 1) == "", "ordinary disclosures don't open a review")
+
+object dismissed = askedCase()
+closeAiCase(dismissed, "dismiss", 2000)
+testing.assert(creatorAnsweredAiCase(dismissed, "none", 2100) == "", "a dismissed case stays closed")
+testing.assert(withAiReport(dismissed, reportBy("x", true), 2200) == "kept" and dismissed.state == "open", "a dismissed project needs a fresh set of reports")
+
+testing.assert(!aiAnswerOverdue(askedCase(), 1000 + 604800000) and aiAnswerOverdue(askedCase(), 1001 + 604800000), "creators get 7 days to answer")
+testing.assert(aiReporterCounts(1, true, 604800001) and !aiReporterCounts(2, true, 604800001) and !aiReporterCounts(1, false, 604800001) and !aiReporterCounts(0, true, 604800001), "only trusted accounts at least 7 days old count")
+testing.assert(aiReviewContext(askedCase()).contains("@u1 (art)") and aiCaseUses(askedCase()) == ["art"], "moderators see who reported what")
+
+object named = askedCase()
+forgetAiReporter(named, "u1")
+testing.assert(!aiReviewContext(named).contains("@u1") and aiReviewContext(named).contains("@Deleted User (art)"), "deleted accounts leave the moderator's summary")
+testing.assert(aiCaseReporterNames(named).len == 2, "deleted accounts aren't told the outcome")
+
+object forgotten = askedCase()
+closeAiCase(forgotten, "dismiss", 2000)
+forgetAiReporter(forgotten, "u1")
+testing.assert(!aiCaseHasReporter(forgotten, "u1") and aiCaseHasReporter(forgotten, "u2"), "deleted accounts are forgotten")

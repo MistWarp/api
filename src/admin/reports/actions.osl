@@ -14,7 +14,7 @@ def handleReportAction(*serve.Context c) (
   object body = requestJSON(c)
   string id = body.id.toStr()
   string action = body.action.toStr()
-  boolean validAction = action == "dismiss" or action == "unshare_project" or action == "hide_project" or action == "ban_user" or action == "warn_user"
+  boolean validAction = action == "dismiss" or action == "unshare_project" or action == "hide_project" or action == "ban_user" or action == "warn_user" or action == "label_ai"
   if !validAction (
     c.badRequest("invalid action")
     return
@@ -35,6 +35,10 @@ def handleReportAction(*serve.Context c) (
     return
   )
 
+  array aiReporters = aiCaseReportersFor(found.target.toStr())
+  if action == "label_ai" and !labelReportedProject(c, found, body) (
+    return
+  )
   if action == "hide_project" (
     string hideReason = moderationReason(body)
     if hideReason == "" or hideReason.len > 1000 (
@@ -111,9 +115,46 @@ def handleReportAction(*serve.Context c) (
   if found.type.toStr() == "project" (
     maybeClearProjectEvidence(found.target.toStr())
   )
+  settleAiReview(found, action, contextString(c, "username"), aiReporters)
   closeRoturReport(found, if action == "dismiss" then "dismissed" else "resolved")
   addNotification(found.reporter.toStr(), contextString(c, "username"), "report_update", {action: action, reportType: found.type})
   c.json(200, {ok: true})
+)
+
+def labelReportedProject(*serve.Context c, object found, object body) boolean (
+  if found.type.toStr() != "project" (
+    c.badRequest("only projects can have an AI label")
+    return false
+  )
+  string projectId = found.target.toStr()
+  object outcome = {status: 404}
+  runLocked(projectSaveLock(projectId), def() -> (
+    outcome.status = saveModeratorAiLabel(projectId, (body.level ?? "").toStr(), cleanAiUses(body.uses ?? []))
+  ))
+  if outcome.status == 400 (
+    c.badRequest("choose an AI label")
+  ) else if outcome.status == 404 (
+    c.notFound("project not found")
+  ) else if outcome.status != 200 (
+    c.internalError("could not save the AI label")
+  )
+  return outcome.status == 200
+)
+
+def saveModeratorAiLabel(string projectId, string level, array uses) number (
+  auto loaded = loadProject(projectId)
+  if !loaded.ok (
+    return 404
+  )
+  object project = loaded.project.assert(object)
+  if !setModeratorAiLabel(project, level, uses) (
+    return 400
+  )
+  if !saveProject(project) (
+    return 500
+  )
+  upsertIndexEntry(project)
+  return 200
 )
 
 def markReportActionLocked(string id, string resolvedBy, string action) boolean (

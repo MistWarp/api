@@ -1,0 +1,113 @@
+export {
+  aiDisclosureLevel,
+  aiDisclosureResponse,
+  aiLabelSettled,
+  applyAiDisclosure,
+  cleanAiUses,
+  entriesForAiFilter,
+  setModeratorAiLabel
+}
+
+array aiDisclosureLevels = ["", "none", "assisted", "generated"]
+array aiDisclosureUses = ["code", "art", "audio", "writing"]
+
+def cleanAiUses(any value) array (
+  if typeof(value) != "array" (
+    return []
+  )
+  array incoming = value.assert(array)
+  array uses = []
+  for i aiDisclosureUses.len (
+    if incoming.contains(aiDisclosureUses[i]) (
+      uses.append(aiDisclosureUses[i])
+    )
+  )
+  return uses
+)
+
+def storedAiDisclosure(object project) object (
+  if !project.contains("aiDisclosure") or project.aiDisclosure == null (
+    return {}
+  )
+  return project.aiDisclosure.assertElse(object, {})
+)
+
+def aiDisclosureLevel(object project) string (
+  return (storedAiDisclosure(project).level ?? "").toStr()
+)
+
+def aiLabelSettled(object project) boolean (
+  string level = aiDisclosureLevel(project)
+  return level == "assisted" or level == "generated" or (storedAiDisclosure(project).setBy ?? "").toStr() == "moderator"
+)
+
+def aiDisclosureResponse(object project) object (
+  object stored = storedAiDisclosure(project)
+  return {
+    level: (stored.level ?? "").toStr(),
+    uses: (stored.uses ?? []).assertElse(array, []),
+    setBy: (stored.setBy ?? "").toStr()
+  }
+)
+
+def aiDisclosureRecord(string level, array uses, string setBy) object (
+  if level == "" (
+    return {}
+  )
+  return {level: level, uses: if level == "none" then [] else uses, setBy: setBy, updated: timestamp}
+)
+
+def applyAiDisclosure(object project, object body, boolean moderator) Refusal (
+  if !body.contains("aiDisclosure") (
+    return noRefusal()
+  )
+  if typeof(body.aiDisclosure) != "object" (
+    return refuse(400, "AI disclosure must be an object")
+  )
+  object incoming = body.aiDisclosure.assert(object)
+  string level = (incoming.level ?? "").toStr()
+  if !aiDisclosureLevels.contains(level) (
+    return refuse(400, "AI disclosure must be none, assisted, or generated")
+  )
+  array uses = cleanAiUses(incoming.uses ?? [])
+  if aiDisclosureResponse(project).setBy == "moderator" and !moderator (
+    return refuseWithBody(403, {ok: false, code: "ai_label_locked", error: "A moderator set this project's AI label. Contact support if it's wrong."})
+  )
+  project.aiDisclosure = aiDisclosureRecord(level, uses, if moderator then "moderator" else "creator")
+  return noRefusal()
+)
+
+def setModeratorAiLabel(object project, string level, array uses) boolean (
+  if level != "assisted" and level != "generated" (
+    return false
+  )
+  project.aiDisclosure = aiDisclosureRecord(level, uses, "moderator")
+  return true
+)
+
+def entryPassesAiFilter(string level, string filter) boolean (
+  if filter == "hide-generated" (
+    return level != "generated"
+  )
+  if filter == "hide-ai" (
+    return level != "generated" and level != "assisted"
+  )
+  if filter == "declared-none" (
+    return level == "none"
+  )
+  return true
+)
+
+def entriesForAiFilter(array entries, string filter) array (
+  if filter == "" (
+    return entries
+  )
+  array kept = []
+  for i entries.len (
+    object entry = entries[i]
+    if entryPassesAiFilter((entry.aiLevel ?? "").toStr(), filter) (
+      kept.append(entry)
+    )
+  )
+  return kept
+)

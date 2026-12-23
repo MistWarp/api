@@ -1,4 +1,5 @@
 export {
+  anonymiseAiReviewsBy,
   anonymiseReportsBy,
   loadReports,
   saveReports
@@ -44,6 +45,14 @@ def saveReports(array reports) boolean (
   return writeFile(reportsFile, {reports: compactReports(reports)})
 )
 
+def appendModeratorReport(object report) boolean (
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array reports = loadReports()
+  reports.append(report)
+  return saveReports(reports)
+)
+
 def updateReport(string id, object fields) boolean (
   sync.lock("reports-storage")
   defer sync.unlock("reports-storage")
@@ -82,5 +91,26 @@ def anonymiseReportsBy(string username, string userId) (
   )
   if changed (
     saveReports(reports)
+  )
+)
+
+def anonymiseAiReviewsBy(string userId) (
+  sync.lock("reports-storage")
+  defer sync.unlock("reports-storage")
+  array reports = loadReports()
+  boolean changed = false
+  for i reports.len (
+    object report = reports[i].assert(object)
+    object review = {reports: (report.aiReports ?? []).assertElse(array, [])}
+    if aiCaseHasReporter(review, userId) (
+      forgetAiReporter(review, userId)
+      report.aiReports = review.reports
+      report.context = aiReviewContext(review)
+      reports[i] = report
+      changed = true
+    )
+  )
+  if changed (
+    void saveReports(reports)
   )
 )

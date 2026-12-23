@@ -1,0 +1,180 @@
+export {}
+
+number aiReportsToAsk = 3
+number aiReporterMinimumAgeMs = 604800000
+number aiAnswerWindowMs = 604800000
+number maxAiReports = 100
+
+def aiCaseReports(object found) array (
+  return (found.reports ?? []).assertElse(array, [])
+)
+
+def aiCasePastReporters(object found) array (
+  return (found.pastReporters ?? []).assertElse(array, [])
+)
+
+def aiCaseState(object found) string (
+  return (found.state ?? "open").toStr()
+)
+
+def aiCaseHasReporter(object found, string reporterId) boolean (
+  if aiCasePastReporters(found).contains(reporterId) (
+    return true
+  )
+  array reports = aiCaseReports(found)
+  for i reports.len (
+    if (reports[i].assert(object).reporterId ?? "").toStr() == reporterId (
+      return true
+    )
+  )
+  return false
+)
+
+def aiReportsCounted(object found) number (
+  array reports = aiCaseReports(found)
+  number counted = 0
+  for i reports.len (
+    if reports[i].assert(object).counted == true (
+      counted += 1
+    )
+  )
+  return counted
+)
+
+def aiCaseReporterNames(object found) array (
+  array reports = aiCaseReports(found)
+  array names = []
+  for i reports.len (
+    object report = reports[i].assert(object)
+    if (report.reporterId ?? "").toStr() != "" (
+      names.append((report.reporter ?? "").toStr())
+    )
+  )
+  return names
+)
+
+def aiCaseUses(object found) array (
+  array reports = aiCaseReports(found)
+  array uses = []
+  for i reports.len (
+    array named = (reports[i].assert(object).uses ?? []).assertElse(array, [])
+    for j named.len (
+      if !uses.contains(named[j]) (
+        uses.append(named[j])
+      )
+    )
+  )
+  return uses
+)
+
+def withAiReport(object found, object report, number now) string (
+  if aiCaseHasReporter(found, report.reporterId.toStr()) (
+    return "repeat"
+  )
+  array reports = aiCaseReports(found)
+  if reports.len >= maxAiReports (
+    return "full"
+  )
+  reports.append(report)
+  found.reports = reports
+  if aiCaseState(found) == "closed" (
+    found.state = "open"
+  )
+  if aiCaseState(found) == "open" and aiReportsCounted(found) >= aiReportsToAsk (
+    found.state = "asked"
+    found.askedAt = now
+    found.answer = ""
+    return "ask"
+  )
+  return "kept"
+)
+
+def closeAiCase(object found, string outcome, number now) (
+  array past = aiCasePastReporters(found)
+  array reports = aiCaseReports(found)
+  for i reports.len (
+    string reporterId = (reports[i].assert(object).reporterId ?? "").toStr()
+    if reporterId != "" and !past.contains(reporterId) (
+      past.append(reporterId)
+    )
+  )
+  found.pastReporters = past
+  found.reports = []
+  found.state = "closed"
+  found.outcome = outcome
+  found.closedAt = now
+)
+
+def creatorAnsweredAiCase(object found, string level, number now) string (
+  string state = aiCaseState(found)
+  boolean labelled = level == "assisted" or level == "generated"
+  if labelled and (state == "asked" or state == "review") (
+    closeAiCase(found, "labelled", now)
+    return "labelled"
+  )
+  if labelled (
+    return ""
+  )
+  boolean removedLabel = state == "closed" and (found.outcome ?? "").toStr() == "labelled"
+  if state != "asked" and !removedLabel (
+    return ""
+  )
+  found.state = "review"
+  found.answer = if removedLabel then "removed" else if level == "none" then "none" else "declined"
+  return "review"
+)
+
+def aiAnswerOverdue(object found, number now) boolean (
+  return aiCaseState(found) == "asked" and now - (found.askedAt ?? 0).toNum() > aiAnswerWindowMs
+)
+
+def aiReporterCounts(number accountCreated, boolean trusted, number now) boolean (
+  return trusted and accountCreated > 0 and now - accountCreated >= aiReporterMinimumAgeMs
+)
+
+def aiReviewReason(object found) string (
+  string answer = (found.answer ?? "").toStr()
+  if answer == "none" (
+    return "People reported undisclosed AI. The creator says no AI was used."
+  )
+  if answer == "declined" (
+    return "People reported undisclosed AI. The creator chose not to add a label."
+  )
+  if answer == "removed" (
+    return "The creator removed the AI label they added after people reported undisclosed AI."
+  )
+  return "People reported undisclosed AI. The creator didn't answer within 7 days."
+)
+
+def aiReviewContext(object found) string (
+  array reports = aiCaseReports(found)
+  array lines = []
+  for i reports.len (
+    object report = reports[i].assert(object)
+    string details = (report.details ?? "").toStr()
+    string named = (report.uses ?? []).assertElse(array, []).join(", ")
+    lines.append("@" ++ (report.reporter ?? "").toStr() ++ " (" ++ named ++ ")" ++ (if details == "" then "" else ": " ++ details))
+  )
+  return lines.join("\n").trim(1, 4000)
+)
+
+def forgetAiReporter(object found, string reporterId) (
+  array reports = aiCaseReports(found)
+  for i reports.len (
+    object report = reports[i].assert(object)
+    if (report.reporterId ?? "").toStr() == reporterId (
+      report.reporter = "Deleted User"
+      report.reporterId = ""
+      reports[i] = report
+    )
+  )
+  array past = []
+  array previous = aiCasePastReporters(found)
+  for i previous.len (
+    if previous[i].toStr() != reporterId (
+      past.append(previous[i])
+    )
+  )
+  found.reports = reports
+  found.pastReporters = past
+)

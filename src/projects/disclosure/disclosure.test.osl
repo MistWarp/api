@@ -1,0 +1,24 @@
+import "std:testing"
+import "../requests/refusal.osl"
+import "./disclosure.osl"
+
+object project = {id: "p1"}
+testing.assert(aiDisclosureLevel(project) == "" and aiDisclosureResponse(project).uses.len == 0, "projects start without a disclosure")
+testing.assert(!isRefused(applyAiDisclosure(project, {}, false)) and !project.contains("aiDisclosure"), "nothing changes when it isn't sent")
+testing.assert(applyAiDisclosure(project, {aiDisclosure: "none"}, false).status == 400 and applyAiDisclosure(project, {aiDisclosure: {level: "lots"}}, false).status == 400, "unknown levels are refused")
+testing.assert(!isRefused(applyAiDisclosure(project, {aiDisclosure: {level: "assisted", uses: ["art", "code", "vibes", "art"]}}, false)), "creators can disclose AI")
+testing.assert(aiDisclosureLevel(project) == "assisted" and aiDisclosureResponse(project).uses == ["code", "art"] and aiDisclosureResponse(project).setBy == "creator", "only known uses are kept")
+void applyAiDisclosure(project, {aiDisclosure: {level: "none", uses: ["code"]}}, false)
+testing.assert(aiDisclosureResponse(project).uses.len == 0, "no AI means no uses")
+void applyAiDisclosure(project, {aiDisclosure: {level: ""}}, false)
+testing.assert(aiDisclosureLevel(project) == "" and aiDisclosureResponse(project).setBy == "", "a disclosure can be cleared")
+
+testing.assert(!setModeratorAiLabel(project, "none", []) and setModeratorAiLabel(project, "generated", ["art"]), "moderators can only add AI labels")
+testing.assert(applyAiDisclosure(project, {aiDisclosure: {level: "none"}}, false).body.code == "ai_label_locked" and aiDisclosureLevel(project) == "generated", "creators can't change a moderator's label")
+testing.assert(!isRefused(applyAiDisclosure(project, {aiDisclosure: {level: ""}}, true)) and aiDisclosureLevel(project) == "", "moderators can lift their label")
+
+array entries = [{id: "a", aiLevel: "generated"}, {id: "b", aiLevel: "assisted"}, {id: "c", aiLevel: "none"}, {id: "d"}]
+testing.assert(entriesForAiFilter(entries, "").len == 4 and entriesForAiFilter(entries, "nonsense").len == 4, "no filter shows everything")
+testing.assert(entriesForAiFilter(entries, "hide-generated").len == 3, "AI-made projects can be hidden")
+testing.assert(entriesForAiFilter(entries, "hide-ai").len == 2, "all labelled AI can be hidden")
+testing.assert(entriesForAiFilter(entries, "declared-none").len == 1, "only declared projects can be shown")

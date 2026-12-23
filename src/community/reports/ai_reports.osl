@@ -1,0 +1,231 @@
+export {
+  aiCaseReportersFor,
+  aiLabelRequest,
+  anonymiseAiReportsBy,
+  handleReportAi,
+  recordAiAnswer,
+  sendOverdueAiCasesToReview,
+  settleAiCaseByModerator,
+  settleAiReview
+}
+
+string aiReportsLock = "ai-reports"
+
+def loadAiCase(string projectId) object (
+  return (aiReportDocs.findById(projectId) ?? {projectId: projectId, state: "open", reports: [], pastReporters: []})
+)
+
+def handleReportAi(*serve.Context c) (
+  auto loaded = loadProject(c.param("id"))
+  if !loaded.ok or !canViewProject(loaded.project.assert(object), c) (
+    c.notFound("project not found")
+    return
+  )
+  object project = loaded.project.assert(object)
+  if projectRoleFor(project, c) != "" (
+    c.badRequest("you can add an AI label to your own project")
+    return
+  )
+  if aiLabelSettled(project) (
+    c.json(409, {ok: false, code: "ai_already_labelled", error: "This project already has an AI label, or a moderator has checked it."})
+    return
+  )
+  object body = requestJSON(c)
+  array uses = cleanAiUses(body.uses ?? [])
+  string details = (body.details ?? "").toStr().strip()
+  if uses.len == 0 (
+    c.badRequest("choose what looks AI-made")
+    return
+  )
+  if details.len > 500 (
+    c.badRequest("details can be up to 500 characters")
+    return
+  )
+  string username = contextString(c, "username")
+  string userId = contextString(c, "userId")
+  number accountCreated = if profileExists(username) then (loadProfile(username).created ?? 0).toNum() else 0
+  object report = {
+    reporter: username,
+    reporterId: userId,
+    uses: uses,
+    details: details,
+    counted: aiReporterCounts(accountCreated, playerUnbanned(username, userId), timestamp),
+    created: timestamp
+  }
+  string kept = keepAiReport(project.id.toStr(), report)
+  if kept == "failed" (
+    c.internalError("could not save report")
+    return
+  )
+  if kept == "ask" (
+    notifyContentOwner(project, "", "ai_label_request", {projectId: project.id, projectTitle: project.title})
+  )
+  c.json(201, {ok: true})
+)
+
+def keepAiReport(string projectId, object report) string (
+  sync.lock(aiReportsLock)
+  defer sync.unlock(aiReportsLock)
+  object found = loadAiCase(projectId)
+  string kept = withAiReport(found, report, timestamp)
+  if kept == "repeat" or kept == "full" (
+    return kept
+  )
+  return if putDocument(aiReportDocs, projectId, found) then kept else "failed"
+)
+
+def aiLabelRequest(object project) object (
+  if aiLabelSettled(project) (
+    return {}
+  )
+  object found = loadAiCase(project.id.toStr())
+  if aiCaseState(found) != "asked" (
+    return {}
+  )
+  return {uses: aiCaseUses(found), askedAt: found.askedAt, answerBy: found.askedAt.toNum() + aiAnswerWindowMs}
+)
+
+def recordAiAnswer(object project) (
+  string projectId = project.id.toStr()
+  sync.lock(aiReportsLock)
+  defer sync.unlock(aiReportsLock)
+  object found = loadAiCase(projectId)
+  string reportId = (found.reportId ?? "").toStr()
+  string answered = creatorAnsweredAiCase(found, aiDisclosureLevel(project), timestamp)
+  if answered == "labelled" (
+    found.reportId = ""
+    if putDocument(aiReportDocs, projectId, found) and reportId != "" (
+      void updateReport(reportId, {resolved: true, action: "creator_labelled", resolvedAt: timestamp})
+      maybeClearProjectEvidence(projectId)
+    )
+  )
+  if answered == "review" (
+    queueAiReview(project, found)
+  )
+)
+
+def queueAiReview(object project, object found) boolean (
+  string projectId = project.id.toStr()
+  string reportId = "a" ++ randomString(12)
+  found.state = "review"
+  found.reportId = reportId
+  if !appendModeratorReport({
+    id: reportId,
+    reporter: "",
+    sourceKey: "ai-reports",
+    type: "project",
+    target: projectId,
+    category: "undisclosed_ai",
+    reason: aiReviewReason(found),
+    context: aiReviewContext(found),
+    aiUses: aiCaseUses(found),
+    aiReports: aiCaseReports(found),
+    subject: project.owner.toStr(),
+    targetUser: project.owner.toStr(),
+    created: timestamp,
+    resolved: false
+  }) (
+    return false
+  )
+  snapshotProjectEvidence(projectId)
+  return putDocument(aiReportDocs, projectId, found)
+)
+
+def sendOverdueAiCasesToReview() (
+  array waiting = aiReportDocs.where("state", "==", "asked").all() catch (err) (
+    log "WARNING: could not read AI reports: " ++ err.toStr()
+    return
+  )
+  for i waiting.len (
+    object entry = waiting[i].assert(object)
+    if aiAnswerOverdue(entry, timestamp) (
+      sendOverdueAiCaseToReview(entry.projectId.toStr())
+    )
+  )
+)
+
+def sendOverdueAiCaseToReview(string projectId) (
+  auto loaded = loadProject(projectId)
+  if !loaded.ok (
+    return
+  )
+  sync.lock(aiReportsLock)
+  defer sync.unlock(aiReportsLock)
+  object found = loadAiCase(projectId)
+  if !aiAnswerOverdue(found, timestamp) (
+    return
+  )
+  object project = loaded.project.assert(object)
+  if aiLabelSettled(project) (
+    closeAiCase(found, if aiDisclosureResponse(project).setBy == "moderator" then "moderated" else "labelled", timestamp)
+    void putDocument(aiReportDocs, projectId, found)
+    return
+  )
+  void queueAiReview(project, found)
+)
+
+def aiCaseReportersFor(string projectId) array (
+  return aiCaseReporterNames(loadAiCase(projectId))
+)
+
+def settleAiCaseByModerator(object project, string moderator) (
+  string projectId = project.id.toStr()
+  string level = aiDisclosureLevel(project)
+  boolean labelled = level == "assisted" or level == "generated"
+  string action = if labelled then "label_ai" else "dismiss"
+  array reporters = aiCaseReportersFor(projectId)
+  closeReviewedAiCase(projectId, action, moderator)
+  notifyAiReviewOutcome(project, reporters, action, moderator)
+)
+
+def settleAiReview(object report, string action, string moderator, array reporters) (
+  string projectId = report.target.toStr()
+  if report.type.toStr() != "project" or (action != "label_ai" and (report.category ?? "").toStr() != "undisclosed_ai") (
+    return
+  )
+  closeReviewedAiCase(projectId, action, moderator)
+  auto loaded = loadProject(projectId)
+  notifyAiReviewOutcome(if loaded.ok then loaded.project.assert(object) else {}, reporters, action, moderator)
+)
+
+def notifyAiReviewOutcome(object project, array reporters, string action, string moderator) (
+  for i reporters.len (
+    addNotification(reporters[i].toStr(), moderator, "report_update", {action: action, reportType: "project"})
+  )
+  if action == "label_ai" and project.contains("id") (
+    notifyContentOwner(project, moderator, "ai_label_added", {projectId: project.id, projectTitle: project.title})
+  )
+)
+
+def closeReviewedAiCase(string projectId, string action, string moderator) (
+  sync.lock(aiReportsLock)
+  defer sync.unlock(aiReportsLock)
+  if aiReportDocs.findById(projectId) == null (
+    return
+  )
+  object found = loadAiCase(projectId)
+  string reportId = (found.reportId ?? "").toStr()
+  closeAiCase(found, if action == "label_ai" then "moderated" else action, timestamp)
+  found.reportId = ""
+  if putDocument(aiReportDocs, projectId, found) and reportId != "" (
+    void updateReport(reportId, {resolved: true, action: action, resolvedBy: moderator, resolvedAt: timestamp})
+    maybeClearProjectEvidence(projectId)
+  )
+)
+
+def anonymiseAiReportsBy(string userId) (
+  if userId == "" (
+    return
+  )
+  sync.lock(aiReportsLock)
+  defer sync.unlock(aiReportsLock)
+  anonymiseAiReviewsBy(userId)
+  array cases = aiReportDocs.all()
+  for i cases.len (
+    object found = cases[i].assert(object)
+    if aiCaseHasReporter(found, userId) (
+      forgetAiReporter(found, userId)
+      void putDocument(aiReportDocs, found.projectId.toStr(), found)
+    )
+  )
+)

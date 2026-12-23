@@ -30,6 +30,12 @@ def updateProjectOnce(*serve.Context c, object body, object knownIdentities) boo
     releaseStorageHolds(lookups, if outcome.saved then outcome.transfer.holdKey else "")
     rememberIdentities(lookups, knownIdentities)
   )
+  if body.contains("aiDisclosure") and contextBool(c, "isAdmin") and isOrgOwned(snapshot) (
+    if orgSnapshotUnavailable(ownerOrgSnapshot(snapshot)) (
+      void refused(c, roturUnavailableRefusal(snapshot.owner.toStr()))
+      return false
+    )
+  )
   void applyProjectUpdate(c, snapshot, body, lookups, OwnerTransfer())
   lookups.replay = true
   runLocked(projectSaveLock(c.param("id")), def() -> (
@@ -74,6 +80,13 @@ def finishProjectUpdate(*serve.Context c, object body, UpdateOutcome outcome) (
   if body.contains("collaborators") (
     notifyNewTeammates(outcome.project, outcome.previousTeam, contextString(c, "username"))
   )
+  if body.contains("aiDisclosure") (
+    if labelsAsModerator(c, outcome.project) (
+      settleAiCaseByModerator(outcome.project, contextString(c, "username"))
+    ) else (
+      recordAiAnswer(outcome.project)
+    )
+  )
   c.json(200, {ok: true, project: projectResponse(outcome.project, c)})
 )
 
@@ -108,6 +121,8 @@ def applyContentChanges(*serve.Context c, object project, object body, UpdateLoo
   refusal = applyCredits(project, body)
   if isRefused(refusal) return refusal
   applyProjectFlags(project, body)
+  refusal = applyAiDisclosure(project, body, labelsAsModerator(c, project))
+  if isRefused(refusal) return refusal
   refusal = projectSaleRefusal(body)
   if isRefused(refusal) return refusal
   refusal = applyRemixShareUpdate(c, project, body, lookups)

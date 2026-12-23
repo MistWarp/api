@@ -62,6 +62,7 @@ CHECK_STEPS.add("history replacement approval checks")
 CHECK_STEPS.add("small thumbnail checks")
 CHECK_STEPS.add("featured checks")
 CHECK_STEPS.add("tagged create checks")
+CHECK_STEPS.add("AI disclosure checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -82,6 +83,76 @@ def featured_checks(server):
         "featured leads with its first pick": first_status == 404 or first["project"]["id"] == picks[0],
         "someone is featured": bool(picks) or not listed,
     }
+
+
+def ai_disclosure_checks(server):
+    def project(who="sam"):
+        return server.call("GET", path, who)[1].get("project", {})
+
+    def queued():
+        reports = server.call("GET", "/v1/admin/reports", "mist")[1].get("reports", [])
+        return [entry for entry in reports if entry.get("category") == "undisclosed_ai" and not entry.get("resolved")]
+
+    def explore(ai):
+        entries = server.call("GET", "/v1/explore?limit=50&ai=" + ai)[1].get("projects", [])
+        return {entry["id"]: entry.get("aiLevel") for entry in entries}
+
+    reporters = ("alice", "bob", "vic")
+    for name in reporters:
+        server.age_profile(name)
+    created_status, made, _ = server.call("POST", "/v1/projects", "sam", {"title": "AI", "aiDisclosure": {"level": "none"}})
+    project_id = made.get("id", "")
+    path = "/v1/projects/" + project_id
+    server.upload(project_id, "sam", default_sb3())
+    server.call("POST", path + "/visibility", "sam", {"visibility": "public"})
+    report = {"uses": ["art"], "details": "Six fingers"}
+    results = {
+        "a project can be created with a disclosure": created_status == 201 and project()["aiDisclosure"]["level"] == "none",
+        "an unknown level is refused": server.call("PUT", path, "sam", {"aiDisclosure": {"level": "lots"}})[0] == 400,
+        "strangers can't set the label": server.call("PUT", path, "alice", {"aiDisclosure": {"level": "generated"}})[0] == 403,
+        "the editor can't change the label": server.call("PUT", path, "sam_editor", {"aiDisclosure": {"level": "generated"}})[0] == 403,
+        "creators can't report themselves": server.call("POST", path + "/ai-report", "sam", report)[0] == 400,
+        "reports say what looks AI-made": server.call("POST", path + "/ai-report", "alice", {"uses": []})[0] == 400,
+        "a signed-out report is refused": server.call("POST", path + "/ai-report", None, report)[0] == 401,
+    }
+    server.call("POST", path + "/ai-report", "alice", report)
+    server.call("POST", path + "/ai-report", "alice", report)
+    server.call("POST", path + "/ai-report", "bob", report)
+    results["two people reporting asks nothing"] = "aiLabelRequest" not in project()
+    server.call("POST", path + "/ai-report", "vic", report)
+    asked = project()
+    results["the third person asks the creator"] = asked.get("aiLabelRequest", {}).get("uses") == ["art"]
+    results["reports never add a label"] = asked["aiDisclosure"]["level"] == "none"
+    results["only the creator sees the request"] = "aiLabelRequest" not in project("alice")
+    results["moderators wait for the creator"] = queued() == []
+    server.call("PUT", path, "sam", {"aiDisclosure": {"level": "none"}})
+    queue = queued()
+    results["a no goes to moderators"] = len(queue) == 1 and queue[0]["target"] == project_id and "Six fingers" in queue[0]["context"]
+    review = queue[0]["id"] if queue else ""
+    results["a moderator picks a real label"] = server.call("POST", "/v1/admin/reports/action", "mist", {"id": review, "action": "label_ai", "level": "none"})[0] == 400
+    labelled = server.call("POST", "/v1/admin/reports/action", "mist", {"id": review, "action": "label_ai", "level": "generated", "uses": ["art"]})[0]
+    results["a moderator can add the label"] = labelled == 200 and project()["aiDisclosure"] == {"level": "generated", "uses": ["art"], "setBy": "moderator"} and queued() == []
+    locked_status, locked, _ = server.call("PUT", path, "sam", {"aiDisclosure": {"level": "none"}})
+    results["the creator can't undo it"] = locked_status == 403 and locked.get("code") == "ai_label_locked"
+    results["labelled projects can't be reported"] = server.call("POST", path + "/ai-report", "bob", report)[0] == 409
+    results["explore can hide it"] = explore("").get(project_id) == "generated" and project_id not in explore("hide-generated") and project_id not in explore("hide-ai")
+    server.call("PUT", path, "mist", {"aiDisclosure": {"level": ""}})
+    results["an appeal can lift the label"] = project()["aiDisclosure"]["level"] == ""
+    second = server.call("POST", "/v1/projects", "sam", {"title": "AI again"})[1].get("id", "")
+    path = "/v1/projects/" + second
+    server.upload(second, "sam", default_sb3())
+    server.call("POST", path + "/visibility", "sam", {"visibility": "public"})
+    for name in reporters:
+        server.call("POST", path + "/ai-report", name, report)
+    results["moderators aren't asked to answer"] = "aiLabelRequest" in project() and "aiLabelRequest" not in project("mist") and project("mist").get("labelsAiAsModerator") is True
+    server.call("PUT", path, "sam", {"aiDisclosure": {"level": "none"}})
+    waiting = len(queued())
+    server.call("PUT", path, "mist", {"aiDisclosure": {"level": "generated"}})
+    results["labelling from the project page settles the review"] = waiting == 1 and queued() == [] and "aiLabelRequest" not in project()
+    server.call("DELETE", path, "sam")
+    path = "/v1/projects/" + project_id
+    server.call("DELETE", path, "sam")
+    return project_id, results
 
 
 def free_port():
@@ -316,6 +387,14 @@ class Server:
             return {}
         with open(path) as handle:
             return json.load(handle)
+
+    def age_profile(self, username):
+        profile = self.profile(username) or {"userId": USERS[username], "username": username, "bio": "", "featuredProject": "", "followers": [], "following": []}
+        profile["created"] = 1700000000000
+        folder = os.path.join(self.dir, "data", "users")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, username + ".json"), "w") as handle:
+            json.dump(profile, handle)
 
     def extension_policy(self):
         path = os.path.join(self.dir, "data", "extensions.json")
@@ -733,6 +812,10 @@ def upload_flow(server, step, ids, steps):
     for made, name in ((tagged, "<tagged>"), (odd_created, "<odd-tags>")):
         ids[str(made.get("id", ""))] = name
         server.call("DELETE", f"/v1/projects/{made.get('id')}", "sam")
+
+    ai_project, ai_results = ai_disclosure_checks(server)
+    ids[ai_project] = "<ai>"
+    steps.append({"step": "AI disclosure checks", "status": 0, "body": ai_results})
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})
