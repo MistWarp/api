@@ -60,6 +60,7 @@ CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
 CHECK_STEPS.add("small thumbnail checks")
 CHECK_STEPS.add("featured checks")
+CHECK_STEPS.add("tagged create checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -715,6 +716,17 @@ def upload_flow(server, step, ids, steps):
     }})
 
     steps.append({"step": "featured checks", "status": 0, "body": featured_checks(server)})
+
+    created_status, tagged, _ = server.call("POST", "/v1/projects", "sam", {"title": "Tagged", "tags": ["Games", "bad tag!", 3]})
+    tagged_path = f"/v1/projects/{tagged.get('id')}"
+    tagged_tags = server.call("GET", tagged_path, "sam")[1].get("project", {}).get("tags")
+    odd_status, odd_created, _ = server.call("POST", "/v1/projects", "sam", {"title": "Odd tags", "tags": "games"})
+    steps.append({"step": "tagged create checks", "status": 0, "body": {
+        "a project can be created with tags": created_status == 201 and tagged_tags == ["games", "3"],
+        "tags that are not a list are ignored": odd_status == 201,
+    }})
+    for made in (tagged, odd_created):
+        server.call("DELETE", f"/v1/projects/{made.get('id')}", "sam")
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})
