@@ -1,0 +1,156 @@
+export {}
+
+number featuredCount = 9
+number featuredFreshCount = 3
+number featuredPoolSize = 60
+number featuredRestDays = 6
+number freshWindowMs = 1209600000
+number dayMs = 86400000
+
+struct FeaturedChoice (
+  string id = ""
+  string owner = ""
+  number draw = 0
+  number index = 0
+)
+
+class FeaturedPicks (
+  string[] ids = []
+  string[boolean] used = {}
+  string[boolean] owners = {}
+
+  def take(FeaturedChoice choice) boolean (
+    if self.used.contains(choice.id) or self.owners.contains(choice.owner) (
+      return false
+    )
+    self.used[choice.id] = true
+    self.owners[choice.owner] = true
+    self.ids.append(choice.id)
+    return true
+  )
+)
+
+def seededFraction(string seed) number (
+  string digest = seed.hashSHA256()
+  string digits = "0123456789abcdef"
+  number total = 0
+  for i 8 (
+    total = (total * 16) + (digits.index(digest[i]) - 1)
+  )
+  return (total + 1) / 4294967297
+)
+
+def weightedDraw(string seed, number weight) number (
+  return 0 - (seededFraction(seed).ln() / weight)
+)
+
+def compareFeaturedChoices(FeaturedChoice a, FeaturedChoice b) int (
+  if a.draw != b.draw (
+    return if a.draw < b.draw then -1 else 1
+  )
+  return (a.index - b.index).toInt()
+)
+
+def hasThumbnail(object entry) boolean (
+  return (entry.thumbUrl ?? "").toStr() != ""
+)
+
+def engagedChoices(object[] ranked, Engagement engagement, PlaySignals signals, number day) FeaturedChoice[] (
+  FeaturedChoice[] choices = []
+  for i ranked.len (
+    object entry = ranked[i]
+    number rank = engagementRank(entry, engagement, signals)
+    if choices.len < featuredPoolSize and rank > 0 and hasThumbnail(entry) (
+      string id = entry.id.toStr()
+      choices.append(FeaturedChoice(id, entryOwnerKey(entry), weightedDraw(day.toStr() ++ ":" ++ id, rank), i))
+    )
+  )
+  return choices.sort(compareFeaturedChoices)
+)
+
+def freshChoices(object[] entries, Engagement engagement, number day, number now) FeaturedChoice[] (
+  FeaturedChoice[] choices = []
+  for i entries.len (
+    object entry = entries[i]
+    string id = entry.id.toStr()
+    boolean fresh = now - (entry.sharedAt ?? 0).toNum() <= freshWindowMs
+    boolean unanswered = (entry.loveCount ?? 0).toNum() == 0 and !engagement.answered.contains(id)
+    if fresh and unanswered and hasThumbnail(entry) (
+      choices.append(FeaturedChoice(id, entryOwnerKey(entry), weightedDraw("fresh:" ++ day.toStr() ++ ":" ++ id, 1), i))
+    )
+  )
+  return choices.sort(compareFeaturedChoices)
+)
+
+def takeChoices(FeaturedPicks picks, FeaturedChoice[] choices, object recent, boolean allowRecent, number limit) (
+  number taken = 0
+  for i choices.len (
+    if taken < limit and (allowRecent or !recent.contains(choices[i].id)) and picks.take(choices[i]) (
+      taken += 1
+    )
+  )
+)
+
+def mixFreshPicks(string[] engaged, string[] fresh) string[] (
+  string[] mixed = []
+  number nextFresh = 1
+  for i engaged.len (
+    mixed.append(engaged[i])
+    if i % 2 == 0 and nextFresh <= fresh.len (
+      mixed.append(fresh[nextFresh])
+      nextFresh += 1
+    )
+  )
+  while nextFresh <= fresh.len (
+    mixed.append(fresh[nextFresh])
+    nextFresh += 1
+  )
+  return mixed
+)
+
+def pickFeatured(object[] ranked, Engagement engagement, PlaySignals signals, object recent, number day) string[] (
+  FeaturedPicks picks = FeaturedPicks()
+  takeChoices(picks, freshChoices(ranked, engagement, day, engagement.now), recent, false, featuredFreshCount)
+  string[] fresh = picks.ids
+  picks.ids = []
+  FeaturedChoice[] engaged = engagedChoices(ranked, engagement, signals, day)
+  takeChoices(picks, engaged, recent, false, featuredCount - fresh.len)
+  takeChoices(picks, engaged, recent, true, featuredCount - fresh.len - picks.ids.len)
+  return mixFreshPicks(picks.ids, fresh)
+)
+
+def recentFeatured(object history, number day) object (
+  object recent = {}
+  string[] ids = history.getKeys()
+  for i ids.len (
+    number shown = history[ids[i]].toNum()
+    if day - shown <= featuredRestDays (
+      recent[ids[i]] = shown
+    )
+  )
+  return recent
+)
+
+def nextFeatured(object stored, object[] ranked, Engagement engagement, PlaySignals signals, number day) object (
+  object recent = recentFeatured((stored.recent ?? {}).assertElse(object, {}), day)
+  string[] ids = pickFeatured(ranked, engagement, signals, recent, day)
+  for i ids.len (
+    recent[ids[i]] = day
+  )
+  return {day: day, projects: ids, recent: recent}
+)
+
+def featuredEntries(object[] entries, array ids) object[] (
+  string[object] byId = {}
+  for i entries.len (
+    byId[entries[i].id.toStr()] = entries[i]
+  )
+  object[] found = []
+  for i ids.len (
+    string id = ids[i].toStr()
+    if byId.contains(id) (
+      found.append(byId[id].assert(object))
+    )
+  )
+  return found
+)

@@ -1561,6 +1561,8 @@ def run(binary, sb3, keep):
     try:
         step("agreement", "GET", "/v1/agreement")
         step("explore", "GET", "/v1/explore")
+        step("explore trending", "GET", "/v1/explore?sort=trending")
+        step("featured projects", "GET", "/v1/projects/featured")
         step("classroom available", "GET", "/v1/classroom/available")
         step("me", "GET", "/v1/me", "sam")
         step("accept agreement", "POST", "/v1/agreement/accept", "sam", {})

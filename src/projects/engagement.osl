@@ -1,0 +1,153 @@
+export {}
+
+number engagementHalfLifeMs = 1209600000
+number engagementWindowMs = 7776000000
+number fullPlaySeconds = 600
+number commentWeight = 1.5
+number reviewWeight = 2
+number remixWeight = 3
+number loveWeight = 0.5
+number viewWeight = 0.5
+number sameOwnerShare = 0.6
+
+class Engagement (
+  string[string] owners = {}
+  string[string[]] teams = {}
+  string[number] scores = {}
+  string[boolean] counted = {}
+  string[boolean] answered = {}
+  number now = 0
+
+  def isInsider(string projectId, string person) boolean (
+    return person == (self.owners[projectId] ?? "") or (self.teams[projectId] ?? []).contains(person)
+  )
+
+  def add(string projectId, string person, string kind, number at, number weight) (
+    if projectId == "" or person == "" or !self.owners.contains(projectId) or self.isInsider(projectId, person) (
+      return
+    )
+    if kind == "comment" or kind == "review" (
+      self.answered[projectId] = true
+    )
+    number age = self.now - at
+    if age > engagementWindowMs (
+      return
+    )
+    string key = projectId ++ "|" ++ kind ++ "|" ++ person
+    if self.counted.contains(key) (
+      return
+    )
+    self.counted[key] = true
+    self.scores[projectId] = (self.scores[projectId] ?? 0) + (weight * engagementDecay(age))
+  )
+)
+
+def engagementDecay(number age) number (
+  number elapsed = if age < 0 then 0 else age
+  return 0.5 ^ (elapsed / engagementHalfLifeMs)
+)
+
+def playDepth(number durationMs) number (
+  number seconds = if durationMs < 0 then 0 else durationMs / 1000
+  number depth = (1 + (seconds / 30)).ln() / (1 + (fullPlaySeconds / 30)).ln()
+  return if depth > 1 then 1 else depth
+)
+
+def personKey(any username) string (
+  return username.toStr().toLower().strip()
+)
+
+def entryOwnerKey(object entry) string (
+  return personKey(entry.ownerKey ?? entry.owner ?? "")
+)
+
+def newEngagement(object[] entries, number now) Engagement (
+  Engagement engagement = Engagement()
+  engagement.now = now
+  for i entries.len (
+    object entry = entries[i]
+    string id = entry.id.toStr()
+    engagement.owners[id] = entryOwnerKey(entry)
+    string[] team = []
+    array contributors = (entry.contributors ?? []).assertElse(array, [])
+    for j contributors.len (
+      team.append(personKey(contributors[j]))
+    )
+    engagement.teams[id] = team
+  )
+  return engagement
+)
+
+def countRemixes(Engagement engagement, object[] entries) (
+  for i entries.len (
+    object entry = entries[i]
+    engagement.add((entry.remixParent ?? "").toStr(), entryOwnerKey(entry), "remix", (entry.sharedAt ?? 0).toNum(), remixWeight)
+  )
+)
+
+def countPlays(Engagement engagement, object[] rows) (
+  for i rows.len (
+    object row = rows[i]
+    engagement.add((row.projectId ?? "").toStr(), personKey(row.username ?? ""), "play", (row.updated ?? 0).toNum(), playDepth((row.duration ?? 0).toNum()))
+  )
+)
+
+def countComments(Engagement engagement, object[] rows) (
+  for i rows.len (
+    object row = rows[i]
+    string key = (row.key ?? "").toStr()
+    if key.startsWith("project-") (
+      engagement.add(key.replace("project-", ""), personKey(row.authorKey ?? ""), "comment", (row.created ?? 0).toNum(), commentWeight)
+    )
+  )
+)
+
+def countReviews(Engagement engagement, object[] rows) (
+  for i rows.len (
+    object row = rows[i]
+    engagement.add((row.projectId ?? "").toStr(), personKey(row.authorKey ?? row.author ?? ""), "review", (row.edited ?? 0).toNum(), reviewWeight)
+  )
+)
+
+def approval(object entry) number (
+  number loves = (entry.loveCount ?? 0).toNum()
+  number broken = (entry.brokenHeartCount ?? 0).toNum()
+  return (loves + 3) / (loves + broken + 3)
+)
+
+def engagementRank(object entry, Engagement engagement, PlaySignals signals) number (
+  string id = entry.id.toStr()
+  number views = (entry.weekViews ?? 0).toNum()
+  number loves = (entry.loveCount ?? 0).toNum()
+  number interest = (engagement.scores[id] ?? 0) + (viewWeight * (1 + views).ln())
+  if interest <= 0 (
+    return 0
+  )
+  return (interest + (loveWeight * (1 + loves).ln())) * holdWeight(signals, id) * approval(entry)
+)
+
+def spreadOwners(RankedEntry[] sorted, object[] entries) RankedEntry[] (
+  string[number] seen = {}
+  RankedEntry[] spread = []
+  for i sorted.len (
+    RankedEntry item = sorted[i]
+    string owner = entryOwnerKey(entries[item.index])
+    number earlier = seen[owner] ?? 0
+    seen[owner] = earlier + 1
+    spread.append(RankedEntry(item.index, item.rank * (sameOwnerShare ^ earlier), item.views))
+  )
+  return spread.sort(compareRankedEntries)
+)
+
+def engagementOrder(object[] entries, Engagement engagement, PlaySignals signals) object[] (
+  RankedEntry[] ranked = []
+  for i entries.len (
+    ranked.append(RankedEntry(i, engagementRank(entries[i], engagement, signals), (entries[i].weekViews ?? 0).toNum()))
+  )
+  RankedEntry[] spread = spreadOwners(ranked.sort(compareRankedEntries), entries)
+  object[] ordered = []
+  for i spread.len (
+    ordered.append(entries[spread[i].index])
+  )
+  return ordered
+)

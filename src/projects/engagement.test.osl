@@ -1,0 +1,76 @@
+import "std:testing"
+import "./play-signals.osl"
+import "./engagement.osl"
+
+number now = 8000000000000
+number day = 86400000
+
+def orderOf(object[] items) string (
+  string res = ""
+  for i items.len (
+    res ++= items[i].id.toStr()
+  )
+  return res
+)
+
+def closeTo(number a, number b) boolean (
+  return (a - b).abs() < 0.0001
+)
+
+object[] entries = [
+  {id: "a", ownerKey: "maker", contributors: ["Helper"], weekViews: 0, loveCount: 0, sharedAt: now},
+  {id: "b", ownerKey: "other", weekViews: 0, loveCount: 0, remixParent: "a", sharedAt: now},
+  {id: "c", ownerKey: "third", weekViews: 0, loveCount: 0, sharedAt: now}
+]
+
+Engagement plays = newEngagement(entries, now)
+countPlays(plays, [
+  {projectId: "a", username: "Fan", duration: 600000, updated: now},
+  {projectId: "a", username: "maker", duration: 600000, updated: now},
+  {projectId: "a", username: "helper", duration: 600000, updated: now},
+  {projectId: "c", username: "fan", duration: 600000, updated: now - (14 * day)},
+  {projectId: "b", username: "fan", duration: 600000, updated: now - (91 * day)},
+  {projectId: "gone", username: "fan", duration: 600000, updated: now}
+])
+testing.assert(closeTo(plays.scores["a"] ?? 0, 1), "a full play by someone else counts once, the owner and contributors do not")
+testing.assert(closeTo(plays.scores["c"] ?? 0, 0.5), "a two week old play is worth half")
+testing.assert(!plays.scores.contains("b"), "plays outside the window are ignored")
+testing.assert(!plays.scores.contains("gone"), "projects that are not listed get no score")
+testing.assert(playDepth(3000) < 0.1 and playDepth(120000) > 0.4 and playDepth(9000000) == 1, "longer plays count for more up to a cap")
+
+Engagement talk = newEngagement(entries, now)
+countComments(talk, [
+  {key: "project-a", authorKey: "fan", created: now},
+  {key: "project-a", authorKey: "fan", created: now},
+  {key: "project-c", authorKey: "third", created: now},
+  {key: "profile-b", authorKey: "fan", created: now}
+])
+testing.assert(closeTo(talk.scores["a"] ?? 0, commentWeight), "many comments from one person count once")
+testing.assert(talk.answered.contains("a") and !talk.answered.contains("c"), "replies by the owner do not count as an answer")
+countRemixes(talk, entries)
+countReviews(talk, [{projectId: "a", authorKey: "fan", edited: now}])
+testing.assert(closeTo(talk.scores["a"] ?? 0, commentWeight + remixWeight + reviewWeight), "remixes and reviews add to comments")
+
+PlaySignals unplayed = PlaySignals()
+testing.assert(engagementRank({id: "c", weekViews: 0, loveCount: 5}, talk, unplayed) == 0, "old loves alone do not make a project trend")
+testing.assert(engagementRank({id: "c", weekViews: 9, loveCount: 2, brokenHeartCount: 9}, talk, unplayed) < engagementRank({id: "c", weekViews: 9, loveCount: 2}, talk, unplayed), "broken hearts lower the rank")
+
+object[] mixed = [
+  {id: "v", ownerKey: "x", weekViews: 80, loveCount: 0},
+  {id: "a", ownerKey: "maker", weekViews: 5, loveCount: 0},
+  {id: "z", ownerKey: "y", weekViews: 0, loveCount: 0}
+]
+testing.assert(orderOf(engagementOrder(mixed, talk, unplayed)) == "avz", "people taking part outrank views alone")
+
+object[] flooded = [
+  {id: "1", ownerKey: "x", weekViews: 50},
+  {id: "2", ownerKey: "x", weekViews: 49},
+  {id: "3", ownerKey: "y", weekViews: 30}
+]
+testing.assert(orderOf(engagementOrder(flooded, newEngagement(flooded, now), unplayed)) == "132", "one creator does not fill the top spots")
+
+object[] tied = []
+for i 30 (
+  tied.append({id: "t" ++ (100 + i).toStr(), ownerKey: "o" ++ i.toStr(), weekViews: 5})
+)
+testing.assert(orderOf(engagementOrder(tied, newEngagement(tied, now), unplayed)).startsWith("t101t102t103t104t105t106t107t108t109t110t111t112t113t114t115"), "equal ranks keep their incoming order on long lists")
