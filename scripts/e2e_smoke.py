@@ -61,6 +61,7 @@ CHECK_STEPS.add("editor history checks")
 CHECK_STEPS.add("history replacement approval checks")
 CHECK_STEPS.add("small thumbnail checks")
 CHECK_STEPS.add("featured checks")
+CHECK_STEPS.add("exposure checks")
 CHECK_STEPS.add("tagged create checks")
 CHECK_STEPS.add("AI disclosure checks")
 CHECK_STEPS.add("build kind checks")
@@ -84,6 +85,34 @@ def featured_checks(server):
         "featured leads with its first pick": first_status == 404 or first["project"]["id"] == picks[0],
         "someone is featured": bool(picks) or not listed,
     }
+
+
+def exposure_checks(server):
+    def record(body, origin="https://mistwarp.org"):
+        return server.call("POST", "/v1/events/projects", None, body, origin=origin)[0]
+
+    def row():
+        status, report, _ = server.call("GET", "/v1/admin/discovery", "mist")
+        found = [entry for entry in report.get("projects", []) if entry["id"] == project_id]
+        return status, report, found[0] if found else {}
+
+    project_id = server.call("POST", "/v1/projects", "sam", {"title": "Seen"})[1].get("id", "")
+    server.upload(project_id, "sam", default_sb3())
+    server.call("POST", "/v1/projects/" + project_id + "/visibility", "sam", {"visibility": "public"})
+    before = row()[2]
+    results = {
+        "a shown project counts": record({"surface": "related", "shown": [project_id, project_id, "nope"]}) == 202,
+        "an opened project counts": record({"surface": "related", "opened": project_id}) == 202,
+        "other places are refused": record({"surface": "elsewhere", "shown": [project_id]}) == 400,
+        "other sites are ignored": record({"surface": "related", "shown": [project_id]}, "https://example.com") == 202,
+        "only admins see the counts": server.call("GET", "/v1/admin/discovery", "sam")[0] == 403,
+    }
+    status, report, after = row()
+    results["admins see each project"] = status == 200 and after.get("shown") == before["shown"] + 1 and after.get("opened") == before["opened"] + 1
+    results["admins see each place"] = report["surfaces"]["related"] == {"shown": 1, "opened": 1}
+    results["counts survive a second look"] = row()[2] == after
+    server.call("DELETE", "/v1/projects/" + project_id, "sam")
+    return project_id, results
 
 
 def ai_disclosure_checks(server):
@@ -364,11 +393,13 @@ class Server:
         if not self.keep:
             shutil.rmtree(self.dir)
 
-    def call(self, method, path, who=None, body=None, raw=None, content_type="application/json", timeout=30):
+    def call(self, method, path, who=None, body=None, raw=None, content_type="application/json", timeout=30, origin=None):
         data = raw if raw is not None else (None if body is None else json.dumps(body).encode("utf-8"))
         request = urllib.request.Request(self.base + path, data=data, method=method)
         if who:
             request.add_header("Authorization", "Bearer tok_" + who)
+        if origin:
+            request.add_header("Origin", origin)
         if data is not None:
             request.add_header("Content-Type", content_type)
         try:
@@ -831,6 +862,9 @@ def upload_flow(server, step, ids, steps):
     }})
 
     steps.append({"step": "featured checks", "status": 0, "body": featured_checks(server)})
+    seen_project, seen_results = exposure_checks(server)
+    ids[seen_project] = "<seen>"
+    steps.append({"step": "exposure checks", "status": 0, "body": seen_results})
 
     created_status, tagged, _ = server.call("POST", "/v1/projects", "sam", {"title": "Tagged", "tags": ["Games", "bad tag!", 3]})
     tagged_path = f"/v1/projects/{tagged.get('id')}"

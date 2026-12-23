@@ -1,0 +1,94 @@
+export {}
+
+string embeddingModel = "@cf/google/embeddinggemma-2"
+number embeddingSize = 768
+number maxEmbeddedImageBytes = 4194304
+number invalidInputCode = 5004
+
+struct Embedding (
+  string outcome = "failed"
+  number[] vector = []
+)
+
+def embeddingsConfigured() boolean (
+  return cloudflareAccountId != "" and cloudflareAiToken != ""
+)
+
+def embeddingAnswer(string body) object (
+  return json.parse(body, {type: "object"}).unwrapOr({}).assertElse(object, {})
+)
+
+def isRefusedInput(string body) boolean (
+  array errors = (embeddingAnswer(body).errors ?? []).assertElse(array, [])
+  for i errors.len (
+    if (errors[i].assertElse(object, {}).code ?? 0).toNum() == invalidInputCode (
+      return true
+    )
+  )
+  return false
+)
+
+def embeddingOutcome(number status, string body) string (
+  if status == 200 (
+    return "ok"
+  )
+  if status == 401 or status == 403 or status == 429 (
+    return "unavailable"
+  )
+  return if status == 413 or status == 422 or (status == 400 and isRefusedInput(body)) then "refused" else "failed"
+)
+
+def embeddingFrom(number status, string body) Embedding (
+  string outcome = embeddingOutcome(status, body)
+  if outcome != "ok" (
+    return Embedding(outcome, [])
+  )
+  array data = ((embeddingAnswer(body).result ?? {}).assertElse(object, {}).data ?? []).assertElse(array, [])
+  if data.len == 0 (
+    return Embedding("failed", [])
+  )
+  number[] vector = unitVector(storedNumbers((data[1].assertElse(object, {}).embedding ?? []).assertElse(array, [])))
+  return if vector.len == embeddingSize then Embedding("ok", vector) else Embedding("failed", [])
+)
+
+def requestEmbedding(object input) Embedding (
+  input.dimensions = embeddingSize
+  object response = requests.post(cloudflareApiBase ++ "/accounts/" ++ url.escape(cloudflareAccountId) ++ "/ai/run/" ++ embeddingModel, {
+    headers: {"Authorization": "Bearer " ++ cloudflareAiToken, "Content-Type": "application/json"},
+    body: json.stringify(input),
+    timeoutMs: 30000
+  }).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  if response.status != 200 (
+    log "WARNING: the embedding model answered " ++ response.status.toStr()
+  )
+  return embeddingFrom(response.status.toNum(), (response.body ?? "").toStr())
+)
+
+def embedText(string text) Embedding (
+  return requestEmbedding({input: [text]})
+)
+
+def embedTextWithImage(string text, byte[] image, string mime) Embedding (
+  return requestEmbedding({messages: [[{role: "user", content: [
+    {type: "text", text: text},
+    {type: "image_url", image_url: {url: "data:" ++ mime ++ ";base64," ++ btoa(image)}}
+  ]}]]})
+)
+
+def embedDocument(string text, byte[] image, string mime) Embedding (
+  Embedding described = embedText(text)
+  if described.outcome != "ok" or image.len == 0 or image.len > maxEmbeddedImageBytes (
+    return described
+  )
+  Embedding pictured = embedTextWithImage(text, image, mime)
+  if pictured.outcome == "refused" (
+    return described
+  )
+  if pictured.outcome == "failed" (
+    return Embedding("partial", described.vector)
+  )
+  if pictured.outcome != "ok" (
+    return pictured
+  )
+  return Embedding("ok", unitVector(addVectors(described.vector, pictured.vector)))
+)

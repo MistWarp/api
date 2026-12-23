@@ -1,0 +1,34 @@
+import "std:testing"
+import "./nearest.osl"
+
+def closeTo(number a, number b) boolean (
+  return (a - b).abs() < 0.0001
+)
+
+testing.assert(closeTo(dotProduct(unitVector([3, 4]), [1, 0]), 0.6), "vectors are scaled to length one")
+testing.assert(unitVector([0, 0]).len == 0, "an empty vector has no direction")
+
+object[] docs = [
+  {"_id": "rat", vector: [1, 0, 0, 0.1], stamp: "s1"},
+  {"_id": "rat2", vector: [1, 0, 0, 0.12]},
+  {"_id": "mouse", vector: [0.9, 0.35, 0, 0]},
+  {"_id": "os", vector: [0, 0, 1, 0]},
+  {"_id": "os2", vector: [0, 0.3, 1, 0]},
+  {"_id": "bare", vector: [1, 0, 0, 0], thin: true},
+  {"_id": "refused", vector: []}
+]
+ProjectVectors index = buildProjectVectors(docs)
+SimilarProject[] found = similarTo(index, "rat")
+testing.assert(found.len == 2 and found[1].id == "rat2" and found[2].id == "mouse", "the closest projects come first, without unrelated or thin ones")
+testing.assert(similarTo(index, "bare").len == 0, "thin projects have no real matches")
+testing.assert(similarTo(index, "refused").len == 0 and similarTo(index, "missing").len == 0, "projects without a vector have no matches")
+testing.assert(areNearCopies(index, "rat", "rat2") and !areNearCopies(index, "rat", "os"), "near copies are recognised")
+testing.assert(isThinProject(index, "bare") and !isThinProject(index, "rat"), "thin projects are remembered")
+testing.assert(index.stamps["rat"] == "s1" and index.stamps.contains("refused"), "every stored project keeps its stamp")
+testing.assert(!index.ready() and !ProjectVectors().ready(), "a handful of projects is too few to compare")
+
+object[] many = []
+for i 30 (
+  many.append({"_id": "p" ++ i.toStr(), vector: [i, 1]})
+)
+testing.assert(buildProjectVectors(many).ready(), "a full catalogue is ready")

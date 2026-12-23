@@ -1,0 +1,46 @@
+export {}
+
+number maxProseLength = 1200
+
+struct ProjectDocument (
+  string text = ""
+  boolean thin = false
+)
+
+def proseField(object project, string field) string (
+  string value = (project[field] ?? "").toStr()
+  value = regex.replace("https?://\\S+", value, " ")
+  return regex.replace("\\s+", value, " ").strip().trim(1, maxProseLength)
+)
+
+def documentParts(object project, string digest) object (
+  array lines = digest.split("\n")
+  string content = if lines.len > 0 then lines[1].toStr() else ""
+  string extra = if lines.len > 1 then lines[2].toStr() else ""
+  return {content: content, extra: extra, description: proseField(project, "description"), instructions: proseField(project, "instructions")}
+)
+
+def projectDocument(object project, string digest) ProjectDocument (
+  object parts = documentParts(project, digest)
+  string title = (project.title ?? "").toStr().strip()
+  string[] kept = []
+  string tags = (project.tags ?? []).assertElse(array, []).join(", ")
+  if tags != "" (
+    kept.append("tags: " ++ tags)
+  )
+  if parts.description != "" (
+    kept.append("description: " ++ parts.description.toStr())
+  )
+  if parts.instructions != "" (
+    kept.append("instructions: " ++ parts.instructions.toStr())
+  )
+  if parts.content != "" (
+    kept.append(parts.content.toStr())
+  )
+  if parts.extra != "" (
+    kept.append(parts.extra.toStr())
+  )
+  string body = if kept.len == 0 then "none" else kept.join("; ")
+  boolean thin = projectdigest.Thin(title, parts.description.toStr() ++ " " ++ parts.instructions.toStr(), parts.content.toStr())
+  return ProjectDocument("title: " ++ (if title == "" then "none" else title) ++ " | text: " ++ body, thin)
+)

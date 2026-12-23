@@ -1,0 +1,195 @@
+import "./nearest.osl"
+
+export {
+  currentProjectVectors,
+  projectVectorLoop,
+  similarProjects
+}
+
+string vectorVersion = "1"
+number vectorPassLimit = 100
+number vectorPassSeconds = 120
+number vectorRetryMs = 3600000
+number maxDigestBytes = 33554432
+number maxFailuresInARow = 3
+
+string[number] vectorRetryAt = {}
+
+// osl-disable-next-line OSL-UNTYPED-GLOBAL
+auto projectVectorCache = cache.new({capacity: 2, ttl: 86400000})
+
+// osl-disable-next-line OSL-UNTYPED-GLOBAL
+auto similarProjectCache = cache.new({capacity: 500, ttl: 600000})
+
+def readProjectVectors() ProjectVectors (
+  if projectVectorCache.has("index") (
+    return projectVectorCache.get("index").assert(ProjectVectors)
+  )
+  sync.lock("project-vectors")
+  defer sync.unlock("project-vectors")
+  if projectVectorCache.has("index") (
+    return projectVectorCache.get("index").assert(ProjectVectors)
+  )
+  array stored = projectVectorDocs.all() catch (err) (
+    log "WARNING: could not read project vectors: " ++ err.toStr()
+    return ProjectVectors()
+  )
+  object[] docs = []
+  for i stored.len (
+    docs.append(stored[i].assert(object))
+  )
+  ProjectVectors index = buildProjectVectors(docs)
+  projectVectorCache.set("index", index)
+  return index
+)
+
+def currentProjectVectors() ProjectVectors (
+  return if embeddingsConfigured() then readProjectVectors() else ProjectVectors()
+)
+
+def similarProjects(ProjectVectors index, string id) SimilarProject[] (
+  if similarProjectCache.has(id) (
+    return similarProjectCache.get(id).assert(SimilarProject[])
+  )
+  SimilarProject[] found = similarTo(index, id)
+  similarProjectCache.set(id, found)
+  return found
+)
+
+def forgetProjectVectors() (
+  sync.lock("project-vectors")
+  defer sync.unlock("project-vectors")
+  projectVectorCache.clear()
+  similarProjectCache.clear()
+)
+
+def vectorStamp(object entry) string (
+  return [vectorVersion, (entry.edited ?? 0).toStr(), (entry.lastUploadAt ?? 0).toStr(), (entry.thumbUrl ?? "").toStr(), (entry.title ?? "").toStr()].join("|")
+)
+
+def projectDigest(object project) object (
+  string gzipPath = tmpDir ++ project.id.toStr() ++ "." ++ randomString(8) ++ ".digest.json.gz"
+  if !copyStoredProjectJsonToPath(project, gzipPath) (
+    void fs.remove(gzipPath)
+    return {ok: false, text: ""}
+  )
+  string text = projectdigest.ReadGzip(gzipPath, maxDigestBytes)
+  void fs.remove(gzipPath)
+  return {ok: true, text: text}
+)
+
+def mayEmbed(object project) boolean (
+  return projectVisibility(project) == "public" and projectIsViewable(project) and !projectHiddenByModerator(project)
+)
+
+def refreshProjectVector(object entry, string stamp) string (
+  string id = entry.id.toStr()
+  auto loaded = loadProject(id)
+  if !loaded.ok or !mayEmbed(loaded.project.assert(object)) (
+    return "skipped"
+  )
+  object project = loaded.project.assert(object)
+  object digest = projectDigest(project)
+  if !digest.ok (
+    return "skipped"
+  )
+  ProjectDocument document = projectDocument(project, digest.text.toStr())
+  string thumbnail = thumbnailFileFor(project)
+  byte[] image = if thumbnail == "" then "".toBytes() else fs.readFileBytes(thumbnail).unwrapOr("".toBytes())
+  string source = (vectorVersion ++ document.text ++ contentHash(image)).hashSHA256()
+  object stored = projectVectorDocs.findById(id) ?? {}
+  if stored.source == source (
+    stored.stamp = stamp
+    return if putDocument(projectVectorDocs, id, stored) then "saved" else "skipped"
+  )
+  Embedding embedding = embedDocument(document.text, image, if thumbnail == "" then "" else thumbnails.ContentType(thumbnail))
+  if embedding.outcome == "unavailable" or embedding.outcome == "failed" (
+    return embedding.outcome
+  )
+  boolean settled = embedding.outcome != "partial"
+  number[] vector = embedding.vector
+  if embedding.outcome == "refused" (
+    vector = storedNumbers((stored.vector ?? []).assertElse(array, []))
+  )
+  object doc = {source: if settled then source else "", stamp: if settled then stamp else "", thin: document.thin, vector: vector, updated: timestamp}
+  if !putDocument(projectVectorDocs, id, doc) (
+    return "skipped"
+  )
+  return if settled then "saved" else "partial"
+)
+
+def removeUnlistedVectors(ProjectVectors index, string[boolean] listed) number (
+  number removed = 0
+  for id of index.stamps (
+    if !listed.contains(id) (
+      void projectVectorDocs.deleteOne({_id: id})
+      removed += 1
+    )
+  )
+  return removed
+)
+
+def refreshListedVectors(ProjectVectors index, object[] entries) number (
+  number saved = 0
+  number tried = 0
+  number failures = 0
+  for i entries.len (
+    object entry = entries[i]
+    string id = entry.id.toStr()
+    string stamp = vectorStamp(entry)
+    if tried < vectorPassLimit and (index.stamps[id] ?? "") != stamp and timestamp >= (vectorRetryAt[id] ?? 0) (
+      tried += 1
+      string outcome = refreshProjectVector(entry, stamp)
+      if outcome == "unavailable" (
+        return saved
+      )
+      if outcome == "saved" or outcome == "partial" (
+        saved += 1
+      )
+      if outcome == "saved" (
+        vectorRetryAt.delete(id)
+      ) else (
+        vectorRetryAt[id] = timestamp + vectorRetryMs
+      )
+      failures = if outcome == "failed" or outcome == "partial" then failures + 1 else 0
+      if failures >= maxFailuresInARow (
+        return saved
+      )
+    )
+  )
+  return saved
+)
+
+def refreshProjectVectors() boolean (
+  ProjectVectors index = readProjectVectors()
+  object[] entries = projectsVisibleToEveryone(sharedIndexEntries())
+  string[boolean] listed = {}
+  for i entries.len (
+    listed[entries[i].id.toStr()] = true
+  )
+  number changed = removeUnlistedVectors(index, listed)
+  if embeddingsConfigured() (
+    changed += refreshListedVectors(index, entries)
+  )
+  if changed > 0 (
+    forgetProjectVectors()
+  )
+  return true
+)
+
+def tryRefreshProjectVectors() boolean (
+  result pass = try(refreshProjectVectors())
+  if pass.isErr() (
+    log "WARNING: could not refresh project vectors: " ++ pass.unwrapErr().toStr()
+    forgetProjectVectors()
+    return false
+  )
+  return true
+)
+
+def projectVectorLoop() (
+  while true (
+    wait vectorPassSeconds
+    void tryRefreshProjectVectors()
+  )
+)

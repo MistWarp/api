@@ -1,0 +1,208 @@
+import "./engagement.osl"
+import "./featured.osl"
+import "./play_signals.osl"
+import "./related.osl"
+
+export {}
+
+number popularCount = 10
+number smallProjectViews = 150
+number ownerPlaces = 2
+number promisingBase = 0.25
+number promisingFresh = 0.5
+
+class SuggestionRequest (
+  string id = ""
+  string[] excluded = []
+  string[] coPlayed = []
+  SimilarProject[] similar = []
+  number limit = 6
+  number day = 0
+)
+
+class Suggestions (
+  object[] picked = []
+  string[boolean] seen = {}
+  string[boolean] popular = {}
+  string[number] owners = {}
+  number popularTaken = 0
+  number limit = 6
+
+  def fits(object entry) boolean (
+    string id = entry.id.toStr()
+    if self.picked.len >= self.limit or self.seen.contains(id) or (self.owners[entryOwnerKey(entry)] ?? 0) >= ownerPlaces (
+      return false
+    )
+    return !self.popular.contains(id) or self.popularTaken == 0
+  )
+
+  def add(object entry) (
+    string id = entry.id.toStr()
+    string owner = entryOwnerKey(entry)
+    self.seen[id] = true
+    self.owners[owner] = (self.owners[owner] ?? 0) + 1
+    if self.popular.contains(id) (
+      self.popularTaken += 1
+    )
+    self.picked.append(entry)
+  )
+
+  def take(object entry) boolean (
+    if !self.fits(entry) (
+      return false
+    )
+    self.add(entry)
+    return true
+  )
+)
+
+def similarPlaces(number limit) number (
+  return if limit < 3 then 1 else limit - (limit / 3).toInt()
+)
+
+def takeSimilar(Suggestions chosen, SuggestionRequest request, ProjectVectors vectors, string[object] byId) (
+  number places = similarPlaces(request.limit)
+  for i request.similar.len (
+    string id = request.similar[i].id
+    if chosen.picked.len < places and byId.contains(id) (
+      boolean copy = false
+      for j chosen.picked.len (
+        copy = copy or areNearCopies(vectors, chosen.picked[j].id.toStr(), id)
+      )
+      if !copy (
+        void chosen.take(byId[id].assert(object))
+      )
+    )
+  )
+)
+
+def takeFirstOf(Suggestions chosen, string[] ids, string[object] byId) (
+  for i ids.len (
+    if byId.contains(ids[i]) and chosen.take(byId[ids[i]].assert(object)) (
+      return
+    )
+  )
+)
+
+def takeSameOwner(Suggestions chosen, object[] entries, string owner) (
+  if owner == "" or (chosen.owners[owner] ?? 0) > 0 (
+    return
+  )
+  for i entries.len (
+    if entryOwnerKey(entries[i]) == owner and chosen.take(entries[i]) (
+      return
+    )
+  )
+)
+
+def takeSharedTags(Suggestions chosen, object[] entries, string[] tags, number places) (
+  for i entries.len (
+    if chosen.picked.len < places and sharesTag(entries[i], tags) (
+      void chosen.take(entries[i])
+    )
+  )
+)
+
+def isPromising(object entry, ProjectVectors vectors) boolean (
+  boolean liked = (entry.brokenHeartCount ?? 0).toNum() <= (entry.loveCount ?? 0).toNum() + 1
+  return liked and hasThumbnail(entry) and (entry.views ?? 0).toNum() <= smallProjectViews and !isThinProject(vectors, entry.id.toStr())
+)
+
+def promisingChoices(object[] entries, SuggestionRequest request, ProjectVectors vectors, Engagement engagement, PlaySignals signals) FeaturedChoice[] (
+  FeaturedChoice[] tickets = []
+  string[number] weights = {}
+  for i entries.len (
+    object entry = entries[i]
+    if isPromising(entry, vectors) (
+      string id = entry.id.toStr()
+      boolean fresh = engagement.now - (entry.sharedAt ?? 0).toNum() <= freshWindowMs
+      number weight = promisingBase + engagementRank(entry, engagement, signals) + (if fresh then promisingFresh else 0)
+      tickets.append(FeaturedChoice(id, entryOwnerKey(entry), weightedDraw(["promising", request.day.toStr(), request.id, id].join(":"), weight), i))
+      weights[id] = weight
+    )
+  )
+  tickets = tickets.sort(compareFeaturedChoices)
+  FeaturedChoice[] choices = []
+  string[boolean] entered = {}
+  for i tickets.len (
+    FeaturedChoice ticket = tickets[i]
+    if !entered.contains(ticket.owner) (
+      entered[ticket.owner] = true
+      choices.append(FeaturedChoice(ticket.id, ticket.owner, weightedDraw(["creator", request.day.toStr(), request.id, ticket.owner].join(":"), weights[ticket.id] ?? promisingBase), ticket.index))
+    )
+  )
+  return choices.sort(compareFeaturedChoices)
+)
+
+def takePromising(Suggestions chosen, FeaturedChoice[] choices, object[] entries, number places) (
+  for i choices.len (
+    if chosen.picked.len < places and !chosen.owners.contains(choices[i].owner) (
+      void chosen.take(entries[choices[i].index])
+    )
+  )
+)
+
+def takePopular(Suggestions chosen, object[] entries, SuggestionRequest request) (
+  FeaturedChoice[] choices = []
+  for i entries.len (
+    string id = entries[i].id.toStr()
+    if chosen.popular.contains(id) (
+      choices.append(FeaturedChoice(id, "", weightedDraw(["popular", request.day.toStr(), request.id, id].join(":"), 1), i))
+    )
+  )
+  choices = choices.sort(compareFeaturedChoices)
+  for i choices.len (
+    if chosen.popularTaken == 0 (
+      void chosen.take(entries[choices[i].index])
+    )
+  )
+)
+
+def newSuggestions(object[] ranked, SuggestionRequest request) Suggestions (
+  Suggestions chosen = Suggestions()
+  chosen.limit = request.limit
+  chosen.seen[request.id] = true
+  for i request.excluded.len (
+    chosen.seen[request.excluded[i].strip()] = true
+  )
+  for i ranked.len (
+    if i <= popularCount (
+      chosen.popular[ranked[i].id.toStr()] = true
+    )
+  )
+  return chosen
+)
+
+def suggestedProjects(object[] ranked, SuggestionRequest request, ProjectVectors vectors, Engagement engagement, PlaySignals signals) object[] (
+  Suggestions chosen = newSuggestions(ranked, request)
+  string[object] byId = {}
+  string owner = ""
+  string[] tags = []
+  for i ranked.len (
+    string id = ranked[i].id.toStr()
+    byId[id] = ranked[i]
+    if id == request.id (
+      owner = entryOwnerKey(ranked[i])
+      tags = sharedTagList(ranked[i])
+    )
+  )
+  takeSimilar(chosen, request, vectors, byId)
+  takeFirstOf(chosen, request.coPlayed, byId)
+  takeSameOwner(chosen, ranked, owner)
+  takeSharedTags(chosen, ranked, tags, (request.limit / 2).toInt())
+  FeaturedChoice[] promising = promisingChoices(ranked, request, vectors, engagement, signals)
+  if request.limit >= 6 (
+    takePromising(chosen, promising, ranked, request.limit - 1)
+    takePopular(chosen, ranked, request)
+  )
+  takePromising(chosen, promising, ranked, request.limit)
+  for i ranked.len (
+    void chosen.take(ranked[i])
+  )
+  for i ranked.len (
+    if chosen.picked.len < chosen.limit and !chosen.seen.contains(ranked[i].id.toStr()) (
+      chosen.add(ranked[i])
+    )
+  )
+  return chosen.picked
+)

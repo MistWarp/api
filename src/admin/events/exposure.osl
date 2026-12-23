@@ -1,0 +1,106 @@
+import "./exposure_policy.osl"
+
+export {
+  handleAdminDiscovery,
+  handleRecordExposure,
+  saveExposure
+}
+
+number exposureKeepDays = 90
+ExposureTally pendingExposure = ExposureTally()
+
+def takePendingExposure() ExposureTally (
+  sync.lock("pending-exposure")
+  defer sync.unlock("pending-exposure")
+  ExposureTally taken = pendingExposure
+  pendingExposure = ExposureTally()
+  return taken
+)
+
+def returnPendingExposure(ExposureTally taken) (
+  sync.lock("pending-exposure")
+  defer sync.unlock("pending-exposure")
+  pendingExposure.merge(taken)
+)
+
+def writeExposure(ExposureTally taken) boolean (
+  number day = funnelDayKey(timestamp).toNum()
+  string id = "exposure:" ++ day.toStr()
+  object doc = projectExposureDocs.findById(id) ?? {}
+  object counts = mergedExposure((doc.counts ?? {}).assertElse(object, {}), taken)
+  array expired = projectExposureDocs.where("day", "<", day - exposureKeepDays).all()
+  for i expired.len (
+    void projectExposureDocs.deleteOne({_id: expired[i].assert(object)["_id"]})
+  )
+  return putDocument(projectExposureDocs, id, {day: day, counts: counts})
+)
+
+def saveExposure() boolean (
+  sync.lock("project-exposure")
+  defer sync.unlock("project-exposure")
+  ExposureTally taken = takePendingExposure()
+  if taken.counts.getKeys().len == 0 (
+    return true
+  )
+  result written = try(writeExposure(taken))
+  if written.isErr() or !written.unwrap().assert(boolean) (
+    log "WARNING: could not save which projects were seen; trying again later"
+    returnPendingExposure(taken)
+    return false
+  )
+  return true
+)
+
+def listedProjects() object[] (
+  return projectsVisibleToEveryone(sharedIndexEntries())
+)
+
+def handleRecordExposure(*serve.Context c) (
+  if !isFunnelOrigin(siteErrorOrigin((c.header("Origin") ?? ""), (c.header("Referer") ?? ""))) (
+    c.json(202, {ok: true, ignored: true})
+    return
+  )
+  object body = requestJSON(c)
+  string surface = exposureSurface((body.surface ?? "").toStr())
+  if surface == "" (
+    c.badRequest("unknown surface")
+    return
+  )
+  string[boolean] listed = {}
+  object[] entries = listedProjects()
+  for i entries.len (
+    listed[entries[i].id.toStr()] = true
+  )
+  string[] shown = listedProjectIds((body.shown ?? []).assertElse(array, []), listed)
+  string[] opened = listedProjectIds([(body.opened ?? "").toStr()], listed)
+  sync.lock("pending-exposure")
+  defer sync.unlock("pending-exposure")
+  for i shown.len (
+    pendingExposure.add(surface, shown[i], "shown", 1)
+  )
+  for i opened.len (
+    pendingExposure.add(surface, opened[i], "opened", 1)
+  )
+  c.json(202, {ok: true})
+)
+
+def handleAdminDiscovery(*serve.Context c) (
+  void saveExposure()
+  number days = clampNumber(c.queryInt("days", 14), 1, exposureKeepDays)
+  number since = funnelDayKey(timestamp).toNum() - days
+  object summary = exposureSummary(projectExposureDocs.where("day", ">", since).all())
+  object seen = summary.projects.assert(object)
+  object[] entries = listedProjects()
+  array projects = []
+  number neverShown = 0
+  for i entries.len (
+    string id = entries[i].id.toStr()
+    object row = (seen[id] ?? emptyExposure()).assert(object)
+    if row.shown.toNum() == 0 (
+      neverShown += 1
+    )
+    projects.append({id: id, title: entries[i].title, owner: entries[i].owner, sharedAt: entries[i].sharedAt, shown: row.shown, opened: row.opened})
+  )
+  projects.sortBy("shown", "descending")
+  c.json(200, {ok: true, days: days, listed: entries.len, neverShown: neverShown, surfaces: summary.surfaces, projects: projects})
+)
