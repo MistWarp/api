@@ -135,6 +135,10 @@ def handleFakeOrg(*serve.Context c) (
 
 def handleFakeUserOrgs(*serve.Context c) (
   askedRotur.append("orgs of " ++ c.param("id"))
+  if orgStatus != 200 (
+    c.json(orgStatus, {error: "no"})
+    return
+  )
   c.json(200, {orgs: [{id: "org_studio", username: "Studio", display_name: "The Studio", perms: ["apps"]}, {id: "org_other", username: "other", perms: []}]})
 )
 
@@ -241,6 +245,16 @@ object orgs = roturUserOrgs("u_eve")
 testing.assert(orgs.ok and orgs.orgs.len == 2 and askedRotur == ["orgs of u_eve"], "a person's orgs come from Rotur")
 void roturUserOrgs("u_eve")
 testing.assert(askedRotur.len == 1, "and are cached")
+
+askedRotur = []
+orgStatus = 503
+testing.assert(!roturUserOrgs("u_restart").ok and !roturOrgSnapshot("restart").ok, "a restarting Rotur has no answer")
+orgStatus = 200
+testing.assert(!roturUserOrgs("u_restart").ok and !roturOrgSnapshot("restart").ok and askedRotur.len == 2, "the failure is remembered briefly")
+wait 2.5
+testing.assert(roturUserOrgs("u_restart").ok, "a retry a moment after Rotur is back works")
+void roturOrgSnapshot("restart")
+testing.assert(askedRotur.len == 4, "and both lookups ask Rotur again")
 testing.assert(orgPermsAllowPublishing(["apps"]) and !orgPermsAllowPublishing([]), "the org list says where someone can publish")
 
 testing.assert(ask("/check/content?kind=org&id=org_studio", "bea", "u_bea").ok == true, "a publisher manages content the org owns by id")
