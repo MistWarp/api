@@ -1,0 +1,80 @@
+export {
+  followerCountsFor
+}
+
+number followerCountTimeoutMs = 1500
+number followerCountLookups = 12
+*cache.Cache followerCountCache = cache.new({capacity: 10000, ttl: 600000})
+*cache.Cache followerCountUnavailableCache = cache.new({capacity: 10000, ttl: 10000})
+object followerCountBudget = {left: 0, resetAt: 0}
+
+def claimFollowerCountLookup() boolean (
+  sync.lock("follower-count-budget")
+  defer sync.unlock("follower-count-budget")
+  if timestamp >= followerCountBudget.resetAt.toNum() (
+    followerCountBudget.left = 120
+    followerCountBudget.resetAt = timestamp + 60000
+  )
+  if followerCountBudget.left.toNum() <= 0 (
+    return false
+  )
+  followerCountBudget.left = followerCountBudget.left.toNum() - 1
+  return true
+)
+
+def pauseFollowerCountLookups() (
+  sync.lock("follower-count-budget")
+  defer sync.unlock("follower-count-budget")
+  followerCountBudget.left = 0
+  followerCountBudget.resetAt = timestamp + 60000
+)
+
+def lookUpFollowerCount(string key, *sync.WaitGroup jobs) (
+  defer jobs.done()
+  followerCountUnavailableCache.set(key, true)
+  object response = requests.get(roturBase ++ "/v2/users/" ++ url.escape(key) ++ "?include_posts=0", {timeoutMs: followerCountTimeoutMs, maxBytes: 262144}).unwrapOr({body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false})
+  if response.status == 429 (
+    pauseFollowerCountLookups()
+    return
+  )
+  if response.status == 404 (
+    followerCountCache.set(key, -1)
+    return
+  )
+  if response.status != 200 (
+    return
+  )
+  auto parsed = json.parse(response.body, {type: "object"})
+  if parsed.isErr() (
+    return
+  )
+  object profile = parsed.unwrap().assert(object)
+  if typeof(profile.followers) == "number" and profile.private != true (
+    followerCountCache.set(key, profile.followers.toNum())
+  ) else (
+    followerCountCache.set(key, -1)
+  )
+)
+
+def followerCountsFor(string[] usernames) object (
+  *sync.WaitGroup jobs = sync.waitGroup()
+  number lookups = 0
+  for i usernames.len (
+    string key = normalizeUsername(usernames[i])
+    if lookups < followerCountLookups and isSafePathPart(key) and !followerCountCache.has(key) and !followerCountUnavailableCache.has(key) and claimFollowerCountLookup() (
+      lookups += 1
+      jobs.add()
+      thread.new(lookUpFollowerCount, key, jobs)
+    )
+  )
+  jobs.wait()
+  object counts = {}
+  for i usernames.len (
+    string key = normalizeUsername(usernames[i])
+    number count = (followerCountCache.get(key) ?? -1).toNum()
+    if count >= 0 (
+      counts[key] = count
+    )
+  )
+  return counts
+)
