@@ -1,0 +1,34 @@
+export {
+  handleDeleteMyInventoryItem
+}
+
+def removeInventoryItem(string userId, string globalId) object (
+  string lockName = "game-inventory-" ++ gameDataUserKey(userId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object inventory = loadGameInventory(userId)
+  object items = inventory.items.assertElse(object, {})
+  if !items.contains(globalId) (
+    return {ok: true, removed: false}
+  )
+  items.delete(globalId)
+  inventory.items = items
+  inventory.revision = inventory.revision.toNum().toInt() + 1
+  inventory.updatedAt = timestamp
+  boolean saved = writeFile(gameInventoryPath(userId), inventory)
+  return {ok: saved, removed: saved}
+)
+
+def handleDeleteMyInventoryItem(*serve.Context c) (
+  string globalId = c.param("item")
+  if !splitGlobalGameItemId(globalId).ok (
+    c.badRequest("invalid item id")
+    return
+  )
+  object outcome = removeInventoryItem(contextString(c, "userId"), globalId)
+  if !outcome.ok (
+    c.internalError("failed to remove the item")
+    return
+  )
+  c.json(200, {ok: true, removed: outcome.removed})
+)

@@ -7,6 +7,7 @@ import "go:mistwarp.local/storagefs"
 import "../../core/utils.osl"
 import "../requests/refusal.osl"
 import "./fields.osl"
+import "./item_details.osl"
 
 object free = {customProjectBranding: false, vanityProjectUrls: false}
 object pro = {customProjectBranding: true, vanityProjectUrls: true}
@@ -105,6 +106,19 @@ testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A", image: "h
 testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "", image: ""}]}).message == "invalid portable item definition", "items need a name")
 testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A", image: ""}]}).message == "portable items need an image or costume", "item visual errors reach the caller")
 testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A"}]}).message == "portable items need an image or costume", "an item without a visual needs one")
+
+object sword = {id: "sword", name: "Sword", image: "https://i.example/s.png", description: " Sharp ", kind: "Weapon", stats: [{name: "Strength", value: 12}, {name: "element", value: "fire"}]}
+object armoury = {id: "p1"}
+testing.assert(!isRefused(applyGameItems(armoury, {gameItems: [sword]})), "items can have a kind and stats")
+testing.assert(armoury.gameItems[1].kind == "weapon" and armoury.gameItems[1].description == "Sharp" and armoury.gameItems[1].stats == [{name: "strength", value: 12}, {name: "element", value: "fire"}], "kinds and stat names are lowercased and stats keep their order")
+testing.assert(!isRefused(applyGameItems(armoury, {gameItems: [{id: "sword", name: "Blade", image: "https://i.example/s.png"}]})) and armoury.gameItems[1].name == "Blade" and armoury.gameItems[1].kind == "weapon" and armoury.gameItems[1].stats.len == 2, "a client that doesn't know about stats keeps them")
+testing.assert(!isRefused(applyGameItems(armoury, {gameItems: [{id: "sword", name: "Blade", image: "https://i.example/s.png", description: "", kind: "", stats: []}]})) and armoury.gameItems[1].kind == "" and armoury.gameItems[1].stats.len == 0, "stats can be cleared")
+testing.assert(itemDetails({stats: [{name: "a", value: 1}, {name: "A", value: 2}]}, {}).contains("error"), "stat names are unique")
+testing.assert(itemDetails({stats: [{name: "a", value: null}]}, {}).error == "portable item stats must be numbers or text" and itemDetails({stats: [{name: "a", value: true}]}, {}).contains("error"), "stats need a number or text")
+testing.assert(itemDetails({stats: [{name: "a", value: -1.5}, {name: "b", value: ""}]}, {}).stats == [{name: "a", value: -1.5}, {name: "b", value: ""}], "decimals, negatives and empty text are kept")
+testing.assert(itemDetails({stats: [{name: "a", value: {b: 1}}]}, {}).contains("error") and itemDetails({stats: [{name: "a", value: "x" * 101}]}, {}).contains("error"), "stat values are small")
+testing.assert(itemDetails({stats: "strong"}, {}).error == "portable item stats must be a list", "stats must be a list")
+testing.assert(itemDetails({kind: "bad/kind"}, {}).contains("error") and itemDetails({description: "d" * 301}, {}).contains("error"), "kinds and descriptions are checked")
 testing.assert(portableItemVisual({type: "image"}).error == "portable item images must use a short HTTPS URL", "an image visual without a URL is refused")
 
 object granted = {id: "p1", gameProducts: [{id: "pack", grantsItem: "sword"}], gameItems: [{id: "sword"}]}

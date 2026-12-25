@@ -1,0 +1,68 @@
+export {}
+
+number maxItemStats = 20
+
+def itemStats(array incoming) object (
+  if incoming.len > maxItemStats (
+    return {error: "portable items can have at most 20 stats"}
+  )
+  array stats = []
+  array names = []
+  for i incoming.len (
+    object stat = incoming[i].assertElse(object, {})
+    string name = (stat.name ?? "").toStr().toLower().strip()
+    if !regex.match("^[a-z0-9][a-z0-9 _-]{0,29}$", name) or names.contains(name) (
+      return {error: "portable item stat names must be unique and up to 30 letters, numbers or spaces"}
+    )
+    string encoded = json.stringify(stat.value)
+    boolean isText = encoded.startsWith("\"")
+    if !isText and !regex.match("^-?[0-9]", encoded) (
+      return {error: "portable item stats must be numbers or text"}
+    )
+    if isText and stat.value.toStr().len > 100 (
+      return {error: "portable item stat text must be 100 characters or less"}
+    )
+    names.append(name)
+    if isText (
+      stats.append({name: name, value: stat.value.toStr()})
+    ) else (
+      stats.append({name: name, value: stat.value.toNum()})
+    )
+  )
+  return {stats: stats}
+)
+
+def existingGameItem(object project, string itemId) object (
+  array items = (project.gameItems ?? []).assertElse(array, [])
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if (item.id ?? "").toStr() == itemId (
+      return item
+    )
+  )
+  return {}
+)
+
+def itemDetails(object incoming, object existing) object (
+  object source = {
+    description: if incoming.contains("description") then incoming.description else existing.description,
+    kind: if incoming.contains("kind") then incoming.kind else existing.kind,
+    stats: if incoming.contains("stats") then incoming.stats else existing.stats
+  }
+  string description = (source.description ?? "").toStr().strip()
+  if description.len > 300 (
+    return {error: "portable item descriptions must be 300 characters or less"}
+  )
+  string kind = (source.kind ?? "").toStr().toLower().strip()
+  if kind != "" and !regex.match("^[a-z0-9][a-z0-9 _-]{0,29}$", kind) (
+    return {error: "portable item kinds must be up to 30 letters, numbers or spaces"}
+  )
+  if source.stats != null and typeof(source.stats) != "array" (
+    return {error: "portable item stats must be a list"}
+  )
+  object cleaned = itemStats((source.stats ?? []).assertElse(array, []))
+  if cleaned.contains("error") (
+    return cleaned
+  )
+  return {description: description, kind: kind, stats: cleaned.stats}
+)
