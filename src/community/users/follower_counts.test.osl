@@ -1,0 +1,96 @@
+import "std:testing"
+import "std:sync"
+import "std:json"
+import "std:requests"
+import "std:serve"
+import "std:url"
+import "std:cache"
+import "std:thread"
+import "./follower_counts.osl"
+
+string roturBase = "http://127.0.0.1:18347"
+array asked = []
+
+def normalizeUsername(string name) string (
+  return name.trim().toLower()
+)
+
+def isSafePathPart(string value) boolean (
+  return value != "" and !value.contains("/")
+)
+
+def handleFakeProfile(*serve.Context c) (
+  string name = c.param("name")
+  sync.lock("asked")
+  asked.append(name)
+  sync.unlock("asked")
+  if name == "hidden" (
+    c.json(200, {username: name, private: true})
+    return
+  )
+  if name == "banned" (
+    c.json(200, {username: name, private: true, followers: 0})
+    return
+  )
+  if name == "missing" (
+    c.json(404, {error: "no"})
+    return
+  )
+  if name == "busy" (
+    c.json(429, {error: "slow down"})
+    return
+  )
+  if name == "broken" (
+    c.json(503, {error: "no"})
+    return
+  )
+  if name == "slow" (
+    wait 4
+  )
+  c.json(200, {username: name, followers: 129})
+)
+
+*serve.Router fakeRotur = serve.new()
+fakeRotur.GET("/v2/users/:name", handleFakeProfile)
+
+def runFakeRotur() (
+  fakeRotur.run(":18347")
+)
+thread.new(runFakeRotur)
+for i 50 (
+  if requests.get(roturBase ++ "/v2/users/ready").isOk() (
+    break
+  )
+  wait 0.1
+)
+
+asked = []
+object counts = followerCountsFor(["Mist", "hidden", "banned", "missing", "broken", "a/b"])
+testing.assert(counts.mist == 129, "a count comes from Rotur")
+testing.assert(counts.len == 1, "an unknown count is left out instead of shown as zero")
+testing.assert(asked.len == 5, "unsafe names are never looked up")
+void followerCountsFor(["mist", "hidden", "banned", "missing", "broken"])
+testing.assert(asked.len == 5, "answers and failures are remembered")
+testing.assert(followerCountCache.has("hidden") and followerCountCache.has("missing") and !followerCountCache.has("broken"), "only a real answer is kept for long")
+
+number started = timestamp
+testing.assert(!followerCountsFor(["slow"]).contains("slow"), "a slow Rotur gives no count")
+testing.assert(timestamp - started < 3500, "and does not hold up the search")
+
+asked = []
+string[] many = []
+for i 30 (
+  many.append("user" ++ i.toStr())
+)
+testing.assert(followerCountsFor(many).len == 12 and asked.len == 12, "one search only looks up a few people")
+testing.assert(followerCountsFor(many).len == 24, "and the next one continues")
+
+followerCountBudget.left = 2
+testing.assert(followerCountsFor(["b1", "b2", "b3"]).len == 2, "all searches share one budget")
+testing.assert(!followerCountsFor(["b4"]).contains("b4"), "nothing is asked once it is spent")
+followerCountBudget.resetAt = 0
+testing.assert(followerCountsFor(["b4"]).b4 == 129, "it comes back after a minute")
+
+void followerCountsFor(["busy"])
+asked = []
+testing.assert(followerCountsFor(["mist", "later"]).mist == 129 and asked.len == 0, "Rotur asking us to slow down stops new lookups, not known counts")
