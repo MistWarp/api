@@ -40,91 +40,11 @@ def handleGetNewsItem(*serve.Context c) (
 )
 
 def handleCreateNews(*serve.Context c) (
-  sync.lock(newsLock)
-  defer sync.unlock(newsLock)
-  handleCreateNewsLocked(c)
-)
-
-def handleCreateNewsLocked(*serve.Context c) (
-  object body = requestJSON(c)
-  string title = body.title.toStr().strip()
-  string content = body.body.toStr().strip()
-  if title == "" or title.len > 120 (
-    c.badRequest("invalid title")
-    return
-  )
-  if content == "" or content.len > 20000 (
-    c.badRequest("invalid body")
-    return
-  )
-  string category = "update"
-  if body.contains("category") (
-    category = body.category.toStr().toLower().strip()
-  )
-  if !isValidNewsCategory(category) (
-    c.badRequest("invalid post type")
-    return
-  )
-  object link = {}
-  if body.contains("linkUrl") and body.linkUrl.toStr().strip() != "" (
-    string linkUrl = body.linkUrl.toStr().strip()
-    string linkLabel = body.linkLabel.toStr().strip()
-    if (!linkUrl.startsWith("https://") and !linkUrl.startsWith("/")) or linkLabel == "" or linkLabel.len > 60 or linkUrl.len > 500 (
-      c.badRequest("invalid post link")
-      return
-    )
-    link = {label: linkLabel, url: linkUrl}
-  )
-  object poll = {}
-  if category == "poll" (
-    if !body.contains("options") or body.options == null (
-      c.badRequest("polls need at least two options")
-      return
-    )
-    array rawOptions = body.options.assert(array)
-    array options = []
-    for i rawOptions.len (
-      string optionText = rawOptions[i].toStr().strip()
-      if optionText != "" and optionText.len <= 120 and options.len < 6 (
-        options.append({id: "po" ++ randomString(8), text: optionText, voters: []})
-      )
-    )
-    if options.len < 2 (
-      c.badRequest("polls need at least two options")
-      return
-    )
-    poll = {options: options}
-  )
-  object item = {
-    id: "nw" ++ randomString(12),
-    title: title,
-    body: content,
-    format: "markdown",
-    category: category,
-    author: contextString(c, "username"),
-    authorId: contextString(c, "userId"),
-    created: timestamp,
-    views: 0,
-    viewHistory: {},
-    reactions: {}
-  }
-  if link.len > 0 (
-    item.link = link
-  )
-  if category == "poll" (
-    item.poll = poll
-  )
-  array items = loadNews()
-  array next = [item]
-  for i items.len (
-    next.append(items[i])
-  )
-  if !saveNews(next) (
-    c.internalError("could not save news post")
-    return
-  )
-  startNewsAnnouncement(item.author.toStr(), item.id.toStr(), item.title.toStr())
-  c.json(201, {ok: true, item: newsResponse(item, contextString(c, "username"), contextBool(c, "isAdmin"))})
+  c.json(410, {
+    ok: false,
+    code: "news_retired",
+    error: "News posts have been phased out. Post as @" ++ mistwarpClawAccount ++ " instead."
+  })
 )
 
 def handleUpdateNews(*serve.Context c) (

@@ -17,6 +17,7 @@ string dir = "/tmp/mistwarp-news-test-" ++ timestamp.toStr()
 void fs.mkdir(dir, {recursive: true})
 string newsFile = dir ++ "/news.json"
 string usersDir = dir ++ "/users"
+string mistwarpClawAccount = "MistWarp"
 *db.DB newsTestDb = db.open(dir ++ "/diagnostics.db")
 *db.Collection diagnosticDocs = newsTestDb.collection("diagnostics")
 boolean lockHeldOnWrite = true
@@ -111,10 +112,6 @@ def notifyLikeMilestones(string author, string kind, string id, number before, n
   void author
 )
 
-def startNewsAnnouncement(string author, string newsId, string title) (
-  void author
-)
-
 def addNotification(string target, string author, string kind, object data) (
   void target
 )
@@ -166,9 +163,6 @@ for i 12 (
     return post("/v1/news/nw1/vote", user, {option: "po1"})
   )))
 )
-calls.append(thread.new(def() -> (
-  return post("/v1/news", "mist", {title: "Second", body: "More news"})
-)))
 array statuses = thread.waitAll(calls)
 boolean allOk = true
 for i statuses.len (
@@ -176,10 +170,11 @@ for i statuses.len (
     allOk = false
   )
 )
-testing.assert(allOk, "every concurrent news request succeeds")
+testing.assert(allOk, "every concurrent archived news interaction succeeds")
+testing.assert(post("/v1/news", "mist", {title: "Second", body: "More news"}) == 410, "creating new news posts is retired")
 
 array saved = loadNews()
-testing.assert(saved.len == 2, "a post created during views, reactions and votes is kept")
+testing.assert(saved.len == 1, "retired creation does not add posts")
 object first = {}
 for i saved.len (
   if saved[i].assert(object).id.toStr() == "nw1" (

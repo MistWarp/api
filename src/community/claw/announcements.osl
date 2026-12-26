@@ -1,0 +1,238 @@
+export {
+  mistwarpPostsLoop,
+  startMistWarpPostAnnouncement
+}
+
+string mistwarpAnnouncementLock = "mistwarp-post-announce"
+string mistwarpWatcherStateId = "watcher:state"
+number mistwarpPostsPollSeconds = 60
+number mistwarpPostsFetchLimit = 10
+number mistwarpPreviewMaxChars = 180
+
+def mistwarpAnnouncementTargets(string[] userFiles) string[] (
+  string accountKey = normalizeUsername(mistwarpClawAccount)
+  string[] targets = []
+  for i userFiles.len (
+    string file = userFiles[i].toStr()
+    if file.endsWith(".json") (
+      string name = file.replace(".json", "")
+      if name != "" and !isStudentUsername(name) and normalizeUsername(name) != accountKey (
+        targets.append(name)
+      )
+    )
+  )
+  return targets
+)
+
+def mistwarpPostPreview(string raw) string (
+  string collapsed = regex.replace("\\s+", raw, " ").strip()
+  if collapsed.len <= mistwarpPreviewMaxChars (
+    return collapsed
+  )
+  return collapsed.trim(1, mistwarpPreviewMaxChars - 1).strip() ++ "…"
+)
+
+def mistwarpPostHasMedia(object post) boolean (
+  if post.contains("attachments") and typeof(post.attachments) == "array" (
+    if post.attachments.assert(array).len > 0 (
+      return true
+    )
+  )
+  return post.contains("attachment") and post.attachment != null and post.attachment.toStr().strip() != ""
+)
+
+def mistwarpPostIsPlainRepost(object post) boolean (
+  if !post.contains("is_repost") or post.is_repost != true (
+    return false
+  )
+  if (post.content ?? "").toStr().strip() != "" (
+    return false
+  )
+  if mistwarpPostHasMedia(post) (
+    return false
+  )
+  return !(post.contains("poll") and post.poll != null)
+)
+
+def isAnnounceableMistWarpPost(object post) boolean (
+  string id = (post.id ?? "").toStr().strip()
+  if id == "" (
+    return false
+  )
+  if post.contains("deleted") and post.deleted == true (
+    return false
+  )
+  if post.contains("unavailable") and post.unavailable == true (
+    return false
+  )
+  if post.contains("reply_to") and post.reply_to != null and post.reply_to.toStr().strip() != "" (
+    return false
+  )
+  if mistwarpPostIsPlainRepost(post) (
+    return false
+  )
+  return true
+)
+
+def mistwarpPostTimestampMs(object post) number (
+  if !post.contains("timestamp") or post.timestamp == null (
+    return 0
+  )
+  number value = post.timestamp.toNum()
+  if value <= 0 (
+    return 0
+  )
+  if value < 10000000000 (
+    return value * 1000
+  )
+  return value
+)
+
+def mistwarpPostDocId(string postId) string (
+  return "post:" ++ postId
+)
+
+def markMistWarpPostAnnouncedLocked(string postId) boolean (
+  string docId = mistwarpPostDocId(postId)
+  object existing = clawAnnouncementDocs.findById(docId).unwrap() ?? {}
+  if existing.len > 0 (
+    return false
+  )
+  return putDocument(clawAnnouncementDocs, docId, {
+    _id: docId,
+    postId: postId,
+    account: mistwarpClawAccount,
+    created: timestamp
+  })
+)
+
+def claimMistWarpPostAnnouncement(string postId) boolean (
+  if postId == "" (
+    return false
+  )
+  sync.lock(mistwarpAnnouncementLock)
+  defer sync.unlock(mistwarpAnnouncementLock)
+  return markMistWarpPostAnnouncedLocked(postId)
+)
+
+def notifyMistWarpPostReader(string target, string postId, string preview) boolean (
+  if isStudentUserId(userIdForUsername(target)) (
+    return false
+  )
+  object extra = {post_id: postId}
+  if preview != "" (
+    extra.preview = preview
+  )
+  addNotification(target, mistwarpClawAccount, "mistwarp_post", extra)
+  return true
+)
+
+def announceMistWarpPost(string postId, string preview) number (
+  string[] targets = mistwarpAnnouncementTargets(fs.readDir(usersDir).unwrapOr([]))
+  number delivered = 0
+  for i targets.len (
+    result sent = try(notifyMistWarpPostReader(targets[i].toStr(), postId, preview))
+    if sent.isErr() (
+      log "WARNING: could not announce " ++ mistwarpClawAccount ++ " post " ++ postId ++ " to " ++ targets[i].toStr() ++ ": " ++ sent.unwrapErr().toStr()
+    ) else if sent.unwrap().assertElse(boolean, false) (
+      delivered += 1
+    )
+  )
+  log mistwarpClawAccount ++ " post " ++ postId ++ " announced to " ++ delivered.toStr() ++ " accounts"
+  return delivered
+)
+
+def startMistWarpPostAnnouncement(string postId, string content) (
+  if !claimMistWarpPostAnnouncement(postId) (
+    return
+  )
+  thread.new(announceMistWarpPost, postId, mistwarpPostPreview(content))
+)
+
+def fetchMistWarpRecentPosts() object (
+  if mistwarpClawAccount == "" (
+    return {ok: false, items: []}
+  )
+  string endpoint = roturBase ++ "/v2/users/" ++ url.escape(mistwarpClawAccount) ++ "/posts?shape=v2&limit=" ++ mistwarpPostsFetchLimit.toStr()
+  object failed = {body: null, error: "request failed", headers: {}, raw: null, status: 0, success: false}
+  object response = requests.get(endpoint, {timeout: 10000}).unwrapOr(failed)
+  if response.status != 200 (
+    return {ok: false, items: []}
+  )
+  auto parsed = json.parse(response.body ?? "", {type: "object"})
+  if parsed.isErr() (
+    return {ok: false, items: []}
+  )
+  object data = parsed.unwrap().assert(object)
+  if !data.contains("items") or typeof(data.items) != "array" (
+    return {ok: false, items: []}
+  )
+  return {ok: true, items: data.items.assert(array)}
+)
+
+def collectNewMistWarpPosts(array rawItems) array (
+  array announceable = []
+  for i rawItems.len (
+    if typeof(rawItems[i]) == "object" (
+      object post = rawItems[i].assert(object)
+      if isAnnounceableMistWarpPost(post) (
+        announceable.append(post)
+      )
+    )
+  )
+  string accountKey = normalizeUsername(mistwarpClawAccount)
+  sync.lock(mistwarpAnnouncementLock)
+  defer sync.unlock(mistwarpAnnouncementLock)
+  object state = clawAnnouncementDocs.findById(mistwarpWatcherStateId).unwrap() ?? {}
+  if state.len == 0 or (state.account ?? "").toStr() != accountKey (
+    for i announceable.len (
+      object post = announceable[i].assert(object)
+      void markMistWarpPostAnnouncedLocked(post.id.toStr().strip())
+    )
+    void putDocument(clawAnnouncementDocs, mistwarpWatcherStateId, {
+      _id: mistwarpWatcherStateId,
+      account: accountKey,
+      seededAt: timestamp
+    })
+    return []
+  )
+  number seededAt = (state.seededAt ?? 0).toNum()
+  array pending = []
+  for i announceable.len (
+    number idx = announceable.len - i + 1
+    object post = announceable[idx].assert(object)
+    string postId = post.id.toStr().strip()
+    number postTs = mistwarpPostTimestampMs(post)
+    if postTs > 0 and postTs < seededAt (
+      void markMistWarpPostAnnouncedLocked(postId)
+      continue
+    )
+    if markMistWarpPostAnnouncedLocked(postId) (
+      pending.append({
+        id: postId,
+        preview: mistwarpPostPreview((post.content ?? "").toStr())
+      })
+    )
+  )
+  return pending
+)
+
+def syncMistWarpPostAnnouncements() number (
+  object fetched = fetchMistWarpRecentPosts()
+  if !fetched.ok (
+    return 0
+  )
+  array pending = collectNewMistWarpPosts(fetched.items.assertElse(array, []))
+  for i pending.len (
+    object entry = pending[i].assert(object)
+    void announceMistWarpPost(entry.id.toStr(), entry.preview.toStr())
+  )
+  return pending.len
+)
+
+def mistwarpPostsLoop() (
+  while true (
+    void syncMistWarpPostAnnouncements()
+    wait mistwarpPostsPollSeconds
+  )
+)
