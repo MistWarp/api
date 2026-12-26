@@ -1,0 +1,164 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:regex"
+import "std:requests"
+import "std:serve"
+import "std:sync"
+import "std:thread"
+import "std:url"
+
+string roturBase = "http://127.0.0.1:18358"
+string mistwarpClawAccount = "MistWarp"
+string usersDir = "/tmp/mistwarp-claw-announce-" ++ timestamp.toStr() ++ "/"
+*db.DB announceTestDb = db.open(":memory:")
+*db.Collection clawAnnouncementDocs = announceTestDb.collection("claw_announcements")
+array sent = []
+array roturItems = []
+boolean holdDelivery = false
+
+def putDocument(*db.Collection docs, string id, object doc) boolean (
+  doc["_id"] = id
+  return docs.save(doc).isOk()
+)
+
+def normalizeUsername(string name) string (
+  return name.toLower().strip()
+)
+
+def isStudentUsername(string name) boolean (
+  return name.contains("~")
+)
+
+def isStudentUserId(string userId) boolean (
+  return userId.startsWith("mwc_")
+)
+
+def userIdForUsername(string name) string (
+  if name == "stu_mapped" (
+    return "mwc_1"
+  )
+  return "u_" ++ name.toLower()
+)
+
+def addNotification(string target, string actor, string notifType, object extra) (
+  if target == "broken" (
+    throw "IOError: broken safety file"
+  )
+  if holdDelivery (
+    sync.lock("claw-announce-test-gate")
+    sync.unlock("claw-announce-test-gate")
+  )
+  sync.lock("claw-announce-test-sent")
+  sent.append({
+    target: target,
+    actor: actor,
+    type: notifType,
+    post_id: (extra.post_id ?? "").toStr(),
+    preview: (extra.preview ?? "").toStr()
+  })
+  sync.unlock("claw-announce-test-sent")
+)
+
+def sentCount() number (
+  sync.lock("claw-announce-test-sent")
+  number count = sent.len
+  sync.unlock("claw-announce-test-sent")
+  return count
+)
+
+import "./announcements.osl"
+
+def handleFakeUserPosts(*serve.Context c) (
+  c.json(200, {items: roturItems, pinned: []})
+)
+
+def handleReady(*serve.Context c) (
+  c.json(200, {ok: true})
+)
+
+*serve.Router fakeRotur = serve.new()
+fakeRotur.GET("/v2/users/MistWarp/posts", handleFakeUserPosts)
+fakeRotur.GET("/ready", handleReady)
+
+def runFakeRotur() (
+  fakeRotur.run(":18358")
+)
+thread.new(runFakeRotur)
+for i 50 (
+  if requests.get(roturBase ++ "/ready").isOk() (
+    break
+  )
+  wait 0.1
+)
+
+string[] targets = mistwarpAnnouncementTargets([
+  "ada.json",
+  "notes.txt",
+  "bea.json",
+  "mistwarp.json",
+  "sam~k7p2q.json",
+  "cal.json.tmp.abc"
+])
+testing.assert(targets.len == 2, "only regular MistWarp user profiles are targeted")
+testing.assert(targets[1] == "ada" and targets[2] == "bea", "MistWarp itself and classroom students are skipped")
+
+testing.assert(mistwarpPostPreview("  Hello\n\nworld  ") == "Hello world", "whitespace in previews is collapsed")
+string longBody = "a" * 220
+string trimmed = mistwarpPostPreview(longBody)
+testing.assert(trimmed.endsWith("…") and trimmed.len <= 182, "long post previews are truncated")
+
+testing.assert(isAnnounceableMistWarpPost({id: "p1", content: "Release!"}), "normal posts are announceable")
+testing.assert(!isAnnounceableMistWarpPost({id: "p2", content: "Hi", reply_to: "p1"}), "replies are skipped")
+testing.assert(!isAnnounceableMistWarpPost({id: "p3", content: "", is_repost: true}), "plain reposts are skipped")
+testing.assert(isAnnounceableMistWarpPost({id: "p4", content: "Look at this", is_repost: true}), "quote posts with commentary are announced")
+testing.assert(!isAnnounceableMistWarpPost({id: "p5", deleted: true, content: "Gone"}), "deleted posts are skipped")
+
+void fs.mkdir(usersDir, {recursive: true})
+void fs.writeFile(usersDir ++ "ada.json", "{}")
+void fs.writeFile(usersDir ++ "bea.json", "{}")
+void fs.writeFile(usersDir ++ "stu_mapped.json", "{}")
+void fs.writeFile(usersDir ++ "broken.json", "{}")
+
+roturItems = [
+  {id: "old_1", content: "Before rollout", timestamp: timestamp - 60000}
+]
+number seeded = syncMistWarpPostAnnouncements()
+testing.assert(seeded == 0 and sent.len == 0, "the first poll seeds existing posts without notifying anyone")
+
+roturItems = [
+  {id: "new_2", content: "Second update", timestamp: timestamp + 2000},
+  {id: "new_1", content: "First update\nwith lines", timestamp: timestamp + 1000},
+  {id: "reply_1", content: "Just a reply", reply_to: "new_1", timestamp: timestamp + 1500},
+  {id: "old_2", content: "Resurfaced old post", timestamp: timestamp - 120000},
+  {id: "old_1", content: "Before rollout", timestamp: timestamp - 60000}
+]
+number synced = syncMistWarpPostAnnouncements()
+testing.assert(synced == 2, "only newly created non-reply posts after seeding are announced")
+testing.assert(sent.len == 4, "each new post goes to every non-student account despite a failing account")
+testing.assert(sent[1].type == "mistwarp_post" and sent[1].actor == "MistWarp" and sent[1].post_id == "new_1" and sent[1].preview == "First update with lines", "older new post is delivered first with collapsed preview")
+testing.assert(sent[3].post_id == "new_2" and sent[3].preview == "Second update", "newer post is delivered next")
+
+sent = []
+testing.assert(syncMistWarpPostAnnouncements() == 0 and sent.len == 0, "re-polling does not announce already sent posts")
+
+holdDelivery = true
+sync.lock("claw-announce-test-gate")
+startMistWarpPostAnnouncement("direct_1", "Posted from MistWarp")
+testing.assert(sentCount() == 0, "direct announcements run in the background")
+sync.unlock("claw-announce-test-gate")
+for i 100 (
+  if sentCount() == 2 (
+    break
+  )
+  wait 0.05
+)
+testing.assert(sentCount() == 2, "direct posts deliver to every non-student account")
+
+sent = []
+startMistWarpPostAnnouncement("direct_1", "Posted from MistWarp")
+roturItems = [{id: "direct_1", content: "Posted from MistWarp", timestamp: timestamp + 5000}]
+testing.assert(syncMistWarpPostAnnouncements() == 0 and sentCount() == 0, "a post announced directly is not announced again by retries or polling")
+
+void fs.remove(usersDir)
