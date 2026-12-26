@@ -45,18 +45,23 @@ def deleteOrphanedAssets(object project) (
     return
   )
   object usedByOthers = collectAssetsUsedByOthers(project.id.toStr())
+  sync.lock("player-sounds")
+  defer sync.unlock("player-sounds")
+  object copies = try(loadPlayerSounds().copies.assert(object)).unwrapOr({})
+  array removable = removableAssets(myAssets, usedByOthers, copies)
   object assetsIndex = loadAssetsIndex()
   object knownAssets = assetsIndex.assets
   boolean indexChanged = false
-  for i myAssets.len (
-    string name = myAssets[i].toStr()
-    if !usedByOthers.contains(name) (
-      r2Remove(assetObjectKey(name))
-      if knownAssets.contains(name) (
-        knownAssets.delete(name)
-        indexChanged = true
-      )
+  for i removable.len (
+    string name = removable[i].toStr()
+    r2Remove(assetObjectKey(name))
+    if knownAssets.contains(name) (
+      knownAssets.delete(name)
+      indexChanged = true
     )
+  )
+  if copies.len > 0 (
+    forgetPlayerSounds(removable)
   )
   if indexChanged (
     saveAssetsIndex(assetsIndex)

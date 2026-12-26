@@ -1,0 +1,74 @@
+export {
+  playerSoundRefusal,
+  playerSoundsWaiting,
+  projectPlayerSounds,
+  removableAssets
+}
+
+number smallestCopiedSoundBytes = 102400
+
+def projectPlayerSounds(array assets, object copies, string[boolean] pendingKeys) object (
+  object sounds = {}
+  for i assets.len (
+    string name = assets[i].toStr()
+    if name.endsWith(".wav") (
+      string source = name.replace(".wav", "")
+      string copy = (copies[source] ?? "").toStr()
+      if copy != "" and !pendingKeys.contains("assets/" ++ copy ++ ".ogg") (
+        sounds[source] = copy
+      )
+    )
+  )
+  return sounds
+)
+
+def playerSoundsWaiting(object assetSizes, object copies) array (
+  array waiting = []
+  for name of assetSizes (
+    number bytes = assetSizes[name].toNum()
+    if name.endsWith(".wav") and bytes >= smallestCopiedSoundBytes and !copies.contains(name.replace(".wav", "")) (
+      waiting.append({source: name.replace(".wav", ""), bytes: bytes})
+    )
+  )
+  waiting.sortBy("bytes", "descending")
+  return waiting
+)
+
+def playerSoundRefusal(string source, object assetSizes, string content, number bytes) string (
+  if !regex.match("^[0-9a-f]{32}$", source) or !assetSizes.contains(source ++ ".wav") (
+    return "unknown sound"
+  )
+  if !content.startsWith("OggS") (
+    return "the copy is not an Ogg file"
+  )
+  if bytes >= assetSizes[source ++ ".wav"].toNum() (
+    return "the copy is not smaller than the sound"
+  )
+  return ""
+)
+
+def removableAssets(array assets, object usedByOthers, object copies) array (
+  object leaving = {}
+  for i assets.len (
+    string name = assets[i].toStr()
+    if !usedByOthers.contains(name) (
+      leaving[name] = true
+    )
+  )
+  object kept = {}
+  for source of copies (
+    string copyName = copies[source].toStr() ++ ".ogg"
+    if !leaving.contains(source ++ ".wav") (
+      kept[copyName] = true
+    ) else if !usedByOthers.contains(copyName) (
+      leaving[copyName] = true
+    )
+  )
+  array removable = []
+  for name of leaving (
+    if !kept.contains(name) (
+      removable.append(name)
+    )
+  )
+  return removable
+)
