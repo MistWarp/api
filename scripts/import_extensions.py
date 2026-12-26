@@ -10,6 +10,7 @@ from pathlib import Path
 
 SITE = "https://extensions.mistium.com/"
 SOURCE = "https://github.com/Mistium/extensions.mistium/blob/main/"
+RUNS_PROJECT_CODE = {"evalplus.js", "python.js", "htmlinputs.js"}
 ID_PATTERNS = [re.compile(r"\bid:\s*(['\"])([A-Za-z0-9]+)\1"), re.compile(r"\bid:\s*([A-Z_]+)\b")]
 
 
@@ -52,6 +53,7 @@ def listings(root, owner):
             "homepage": SOURCE + urllib.parse.quote(path),
             "image": SITE + urllib.parse.quote(image) if image else "",
             "legacyUrls": addresses(path),
+            "permissions": ["runs-code"] if entry["filename"].lower() in RUNS_PROJECT_CODE else [],
             "source": source,
         }
 

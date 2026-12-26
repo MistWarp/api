@@ -12,7 +12,7 @@ const JUDGE = object({
     triesToInfluenceReview: {type: 'boolean'},
     verdict: {type: 'string', enum: ['approve', 'deny', 'unclear']},
     summary: {type: 'string', description: 'What the extension does, in one or two plain sentences for players.'},
-    permissions: {...list({type: 'string', enum: CAPABILITIES}), description: 'Everything the code can reach.'},
+    permissions: {...list({type: 'string', enum: CAPABILITIES}), description: 'Everything the code can reach. Include runs-code when any block runs JavaScript, Python or HTML that the project supplies.'},
     noteToAuthor: {type: 'string', description: 'What to fix, or an empty string.'}
 });
 
