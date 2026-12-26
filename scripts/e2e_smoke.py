@@ -205,6 +205,30 @@ def player_sound_checks(server):
         server.call("DELETE", "/v1/projects/" + project_id, "sam")
         return server.call("DELETE", "/v1/trash/" + project_id, "sam")[0]
 
+    def copies_survive_visits():
+        waves = [b"RIFF" + bytes([number]) * 4000 for number in range(20)]
+        names = [hashlib.md5(data).hexdigest() for data in waves]
+        content = project_with_costumes([])
+        content["targets"][0]["sounds"] = [{"name": name, "assetId": name, "md5ext": name + ".wav", "dataFormat": "wav", "rate": 48000, "sampleCount": 2000} for name in names]
+        project_id = server.call("POST", "/v1/projects", "sam", {"title": "Many songs"})[1].get("id", "")
+        server.upload(project_id, "sam", sb3_archive(content, {name + ".wav": data for name, data in zip(names, waves)}))
+        added = threading.Event()
+
+        def visit():
+            while not added.is_set():
+                server.call("GET", "/v1/projects/" + first, "sam")
+
+        visitors = [threading.Thread(target=visit) for _ in range(2)]
+        for visitor in visitors:
+            visitor.start()
+        for name in names:
+            add(name, b"OggS " + name.encode())
+        added.set()
+        for visitor in visitors:
+            visitor.join()
+        kept = len(project(project_id).get("playerSounds", {}))
+        return purge(project_id) == 200 and kept == len(names)
+
     wav = b"RIFF" + b"smoke song" * 12000
     source = hashlib.md5(wav).hexdigest()
     opus = b"OggS smoke copy"
@@ -232,6 +256,12 @@ def player_sound_checks(server):
     results["copies can be turned off"] = "playerSounds" not in project(first)
     server.call("PATCH", "/v1/admin/player-sounds", "mist", {"enabled": True})
     results["and on again"] = project(first).get("playerSounds") == {source: copy}
+    better = b"OggS better smoke copy"
+    better_blob = "/blobs/assets/" + hashlib.md5(better).hexdigest() + ".ogg"
+    results["a copy can be replaced"] = add(source, better) == 201 and server.call("GET", better_blob)[0] == 200
+    results["the replaced copy is deleted"] = server.call("GET", blob)[0] == 404
+    results["replacing it back works"] = add(source, opus) == 201 and server.call("GET", better_blob)[0] == 404
+    results["no copy is lost while people visit"] = copies_survive_visits()
     results["one project goes"] = purge(first) == 200
     results["the other keeps the copy"] = project(second).get("playerSounds") == {source: copy} and server.call("GET", blob)[0] == 200
     results["the last project goes"] = purge(second) == 200

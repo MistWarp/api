@@ -12,6 +12,11 @@ def loadPlayerSounds() object (
   if playerSoundsCache.has("sounds") (
     return playerSoundsCache.get("sounds").assert(object)
   )
+  sync.lock("player-sounds-file")
+  defer sync.unlock("player-sounds-file")
+  if playerSoundsCache.has("sounds") (
+    return playerSoundsCache.get("sounds").assert(object)
+  )
   auto res = readFile(playerSoundsFile)
   if !res.ok and fs.exists(playerSoundsFile) (
     throw "could not read the player sounds"
@@ -26,8 +31,14 @@ def loadPlayerSounds() object (
 )
 
 def savePlayerSounds(object sounds) boolean (
-  playerSoundsCache.delete("sounds")
-  return writeFile(playerSoundsFile, sounds)
+  sync.lock("player-sounds-file")
+  defer sync.unlock("player-sounds-file")
+  if !writeFile(playerSoundsFile, sounds) (
+    playerSoundsCache.delete("sounds")
+    return false
+  )
+  playerSoundsCache.set("sounds", sounds)
+  return true
 )
 
 def forgetPlayerSounds(array removedAssets) (
