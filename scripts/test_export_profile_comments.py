@@ -16,13 +16,23 @@ class ExportTests(unittest.TestCase):
                 (data / "users" / (name + ".json")).write_text(json.dumps(dict(username=name, commentsOff=name == "a")))
             (data / "userids.json").write_text('{"users":{"1":"a","2":"b","3":"c"}}')
             (data / "shadowbans.json").write_text('{"users":{"c":{}}}')
+            for uid in ("1", "2", "3"):
+                (data / uid).mkdir()
+                (data / uid / "user.json").write_text("{}")
             root = dict(id="r", content="Hello", author="b", authorId="2", created=42, pinned=True)
-            rows = [dict(root, id="reply", parent="r"), root, dict(root, id="old", authorId="4"),
+            rows = [dict(root, id="reply", parent="r"), dict(root, authorId=""), dict(root, id="old", authorId="4"),
                     dict(root, id="hidden", author="c", authorId="3")]
             (data / "comments/profile-a.jsonl").write_text("\n".join(map(json.dumps, rows)))
             (data / "comments/profile-b.json").write_text(json.dumps(dict(comments=[root])))
             out = data / "out"
-            self.assertEqual(export(data, out)["comments"], 3)
+            report = export(data, out, data)
+            self.assertEqual(report["comments"], 3)
+            self.assertEqual(report["mismatched_id"], 1)
+            self.assertEqual(report["unavailable_author"], 1)
+            (data / "2" / "user.json").unlink()
+            missing = export(data, data / "deleted", data)
+            self.assertEqual(missing["unknown_author"], 3)
+            self.assertIn("profile-b.json", missing["skipped_files"])
             thread = json.loads((out / "31.json").read_text())
             self.assertFalse(thread["enabled"])
             self.assertTrue(thread["comments"]["1:mw-r"]["pinned"])
@@ -31,7 +41,7 @@ class ExportTests(unittest.TestCase):
             self.assertFalse(hidden["enabled"])
             self.assertFalse(hidden["comments"])
             with self.assertRaises(FileExistsError):
-                export(data, out)
+                export(data, out, data)
 
 
 if __name__ == "__main__":

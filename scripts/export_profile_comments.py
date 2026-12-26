@@ -10,7 +10,10 @@ def read(path):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def export(data, output):
+def export(data, output, userdata):
+    current = {entry.name for entry in userdata.iterdir() if (entry / "user.json").is_file()}
+    if not current:
+        raise ValueError("No Rotur user files found")
     identities = read(data / "userids.json")["users"]
     names = Counter(name.lower() for name in identities.values())
     banned = read(data / "bans.json").get("bans", {})
@@ -27,11 +30,12 @@ def export(data, output):
         profiles[name] = profile
         blocks[name] = {s.lower() for s in read(data / "safety" / path.name).get("blocked", [])}
     accounts = {name.lower(): uid for uid, name in identities.items()
-                if uid and ":" not in uid and names[name.lower()] == 1
+                if uid in current and ":" not in uid and names[name.lower()] == 1
                 and name.lower() in profiles and profiles[name.lower()].get("userId", uid) == uid}
     if output.exists():
         raise FileExistsError(output)
     counts = Counter()
+    skipped = []
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "profile_comments"
         stage.mkdir(mode=0o700)
@@ -42,7 +46,8 @@ def export(data, output):
                     if lines.exists() else read(Path(str(base) + ".json")).get("comments", []))
             off = profiles[name].get("commentsOff")
             if name in hidden or owner in hidden_ids:
-                counts["excluded_comments"] += len(rows)
+                counts["unavailable_owner"] += len(rows)
+                skipped.append(dict(file=lines.name if lines.exists() else base.name + ".json", reason="unavailable_owner", rows=len(rows)))
                 rows = []
                 off = True
             if not rows and off is None:
@@ -54,10 +59,22 @@ def export(data, output):
                 author = accounts.get(author_name)
                 parent = prefix + str(row["parent"]) if row.get("parent") else ""
                 text = row["content"].strip()
-                if (not author or author_name in hidden or author in hidden_ids or author != row.get("authorId") or author_name in blocks[name]
-                        or name in blocks[author_name] or not text or len(text) > 1000
-                        or (parent and (parent not in comments or comments[parent]["parent"]))):
-                    counts["excluded_comments"] += 1
+                reason = None
+                if not author:
+                    reason = "unknown_author"
+                elif row.get("authorId") and author != row["authorId"]:
+                    reason = "mismatched_id"
+                elif author_name in hidden or author in hidden_ids:
+                    reason = "unavailable_author"
+                elif name in blocks[author_name] or author_name in blocks[name]:
+                    reason = "blocked"
+                elif not text or len(text) > 1000:
+                    reason = "invalid_length"
+                elif parent and (parent not in comments or comments[parent]["parent"]):
+                    reason = "missing_parent"
+                if reason:
+                    counts[reason] += 1
+                    skipped.append(dict(file=lines.name if lines.exists() else base.name + ".json", id=row["id"], reason=reason))
                     continue
                 key = prefix + str(row["id"])
                 if key in comments:
@@ -76,15 +93,17 @@ def export(data, output):
                 json.dump(thread, f)
             counts["threads"] += 1
             counts["comments"] += len(comments)
-        counts["excluded_files"] = sum(path.stem[8:] not in accounts
-                                       for path in (data / "comments").glob("profile-*.json*"))
+        files = [path.name for path in (data / "comments").glob("profile-*.json*") if path.stem[8:] not in accounts]
+        if not accounts:
+            raise ValueError("No matching Rotur accounts found")
         stage.rename(output)
-    return counts
+    return dict(counts, skipped_files=files, skipped_rows=skipped)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Convert a stopped MistWarp data snapshot to a new Rotur profile_comments directory before first startup.")
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("userdata", type=Path, help="Current Rotur USERDATA_PATH on the stopped target")
     args = parser.parse_args()
-    print(json.dumps(export(args.data, args.output)))
+    print(json.dumps(export(args.data, args.output, args.userdata)))
