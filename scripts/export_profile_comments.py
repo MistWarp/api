@@ -22,12 +22,12 @@ def export(data, output):
     for path in (data / "users").glob("*.json"):
         profile = read(path)
         name = path.stem.lower()
-        if name != profile.get("username", "").lower() or name in hidden or "~" in name:
+        if name != profile.get("username", "").lower() or "~" in name:
             continue
         profiles[name] = profile
         blocks[name] = {s.lower() for s in read(data / "safety" / path.name).get("blocked", [])}
     accounts = {name.lower(): uid for uid, name in identities.items()
-                if uid and ":" not in uid and uid not in hidden_ids and names[name.lower()] == 1
+                if uid and ":" not in uid and names[name.lower()] == 1
                 and name.lower() in profiles and profiles[name.lower()].get("userId", uid) == uid}
     if output.exists():
         raise FileExistsError(output)
@@ -41,6 +41,10 @@ def export(data, output):
             rows = ([json.loads(line) for line in lines.read_text().splitlines() if line.strip()]
                     if lines.exists() else read(Path(str(base) + ".json")).get("comments", []))
             off = profiles[name].get("commentsOff")
+            if name in hidden or owner in hidden_ids:
+                counts["excluded_comments"] += len(rows)
+                rows = []
+                off = True
             if not rows and off is None:
                 continue
             comments = {}
@@ -50,7 +54,7 @@ def export(data, output):
                 author = accounts.get(author_name)
                 parent = prefix + str(row["parent"]) if row.get("parent") else ""
                 text = row["content"].strip()
-                if (not author or author != row.get("authorId") or author_name in blocks[name]
+                if (not author or author_name in hidden or author in hidden_ids or author != row.get("authorId") or author_name in blocks[name]
                         or name in blocks[author_name] or not text or len(text) > 1000
                         or (parent and (parent not in comments or comments[parent]["parent"]))):
                     counts["excluded_comments"] += 1

@@ -27,6 +27,9 @@ class ExportTests(unittest.TestCase):
             self.assertFalse(thread["enabled"])
             self.assertTrue(thread["comments"]["1:mw-r"]["pinned"])
             self.assertEqual(thread["comments"]["1:mw-reply"]["parent"], "1:mw-r")
+            hidden = json.loads((out / "33.json").read_text())
+            self.assertFalse(hidden["enabled"])
+            self.assertFalse(hidden["comments"])
             with self.assertRaises(FileExistsError):
                 export(data, out)
 
