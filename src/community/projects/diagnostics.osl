@@ -136,12 +136,7 @@ def recordProjectDiagnostic(string projectId, boolean authenticated, string user
   sync.lock(diagnosticLock)
   defer sync.unlock(diagnosticLock)
   void diagnosticDocs.insertOne(item)
-  array storedDiagnostics = diagnosticDocs.where("projectId", "==", projectId).sort("created", "desc").limit(550).all()
-  for i storedDiagnostics.len (
-    if i > 500 (
-      void diagnosticDocs.deleteOne({_id: storedDiagnostics[i]["_id"]})
-    )
-  )
+  void trimOldestDocuments(communityDb, "diagnostics", "projectId", projectId, 500, 50)
   return {ok: true}
 )
 
@@ -172,7 +167,7 @@ def handleGetDiagnostics(*serve.Context c) (
     c.forbidden("not your project")
     return
   )
-  array items = diagnosticDocs.where("projectId", "==", c.param("id")).sort("created", "desc").limit(500).all()
+  array items = docsByField(communityDb, "diagnostics", "projectId", c.param("id"), "created", 500)
   object counts = {load: 0, start: 0, crash: 0, exit: 0}
   for i items.len (
     object item = items[i].assert(object)

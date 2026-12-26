@@ -1,0 +1,35 @@
+import "std:testing"
+import "std:db"
+import "std:json"
+import "./lookups.osl"
+
+*db.DB testDb = db.open(":memory:")
+*db.Collection docs = testDb.collection("lookup_test")
+string[] lookupOwners = ["ann", "bo", "ann", "cy", "ann", "ann"]
+number[] lookupTimes = [3, 9, 7, 1, 7, 5]
+for i lookupOwners.len (
+  void docs.insertOne({_id: "d" ++ i.toStr(), owner: lookupOwners[i], created: lookupTimes[i]})
+)
+void docs.insertOne({_id: "number", owner: 7, created: 2})
+void docs.insertOne({_id: "none", created: 2})
+void testDb.exec("CREATE INDEX coll_lookup_test_owner ON coll_lookup_test (json_extract(_data, '$.\"owner\"'))")
+
+def lookupIds(array found) string (
+  string[] ids = []
+  for i found.len (
+    ids.append(found[i].assert(object)["_id"].toStr())
+  )
+  return ids.join(",")
+)
+
+testing.assert(lookupIds(docsByField(testDb, "lookup_test", "owner", "ann", "", -1)) == lookupIds(docs.where("owner", "==", "ann").all()), "a lookup returns what the collection filter returns")
+testing.assert(lookupIds(docsByField(testDb, "lookup_test", "owner", "ann", "created", -1)) == lookupIds(docs.where("owner", "==", "ann").sort("created", "desc").all()), "newest first keeps the collection's order for ties")
+testing.assert(lookupIds(docsByField(testDb, "lookup_test", "owner", "ann", "created", 2)) == "d3,d5", "a limit keeps the newest")
+testing.assert(docsByField(testDb, "lookup_test", "owner", "7", "", -1).len == 0, "text lookups never match numbers")
+testing.assert(lookupIds(docsWithIdContaining(testDb, "lookup_test", "um")) == "number", "ids are matched by substring")
+
+void trimOldestDocuments(testDb, "lookup_test", "owner", "ann", 2, 1)
+testing.assert(lookupIds(docsByField(testDb, "lookup_test", "owner", "ann", "created", -1)) == "d3,d5,d1", "trimming deletes at most the given number past the ones kept")
+void trimOldestDocuments(testDb, "lookup_test", "owner", "ann", 2, 50)
+testing.assert(lookupIds(docsByField(testDb, "lookup_test", "owner", "ann", "created", -1)) == "d3,d5", "trimming keeps the newest")
+testing.assert(docs.all().len == 6, "other owners are untouched")

@@ -14,6 +14,7 @@ export {
   clawPostDocs,
   cleanupExpiredCommunityRecords,
   commentIndexDocs,
+  communityDb,
   deleteDocumentsByField,
   deleteProjectCommunityRecords,
   developmentDocs,
@@ -109,19 +110,11 @@ def openCollection(*db.DB database, string name) *db.Collection (
 
 def putDocument(*db.Collection collection, string id, object value) boolean (
   value["_id"] = id
-  if collection.exists({_id: id}) (
-    return collection.replaceOne({_id: id}, value) == 1
-  )
-  return collection.insertOne(value).isOk()
+  return collection.save(value).isOk()
 )
 
 def deleteDocumentsByField(*db.Collection collection, string field, string value) number (
-  array documents = collection.where(field, "==", value).all()
-  for i documents.len (
-    object document = documents[i].assert(object)
-    void collection.deleteOne({_id: document["_id"]})
-  )
-  return documents.len
+  return collection.where(field, "==", value).delete()
 )
 
 def cleanupExpiredCommunityRecords() boolean (
@@ -188,9 +181,13 @@ def syncSearchProject(object project) boolean (
       )
     )
   )
+  string entryLock = "search-entry:" ++ project.id.toStr()
+  sync.lock(entryLock)
+  defer sync.unlock(entryLock)
+  object before = projectSearchDocs.findById(project.id.toStr()) ?? {}
   boolean saved = putDocument(projectSearchDocs, project.id.toStr(), entry)
-  if saved (
-    sharedProjectsCache.delete("projects")
+  if saved and (listedForEveryone(before) or listedForEveryone(entry)) (
+    forgetSharedProjects()
   )
   return saved
 )
@@ -209,7 +206,7 @@ def syncSearchProfile(object profile) boolean (
 
 def removeSearchProject(string id) boolean (
   void projectSearchDocs.deleteOne({_id: id})
-  sharedProjectsCache.delete("projects")
+  forgetSharedProjects()
   return true
 )
 
@@ -235,6 +232,7 @@ def initCommunityDatabase() boolean (
   void ensurePlaytimeProjectIndex(communityDb) catch (err) (
     log "WARNING: could not index playtime by project: " ++ err.toStr()
   )
+  void ensureLookupIndexes(communityDb)
   if projectSearchDocs.count({}) == 0 (
     array projectFiles = fs.readDir(projectsDir).unwrapOr([])
     for i projectFiles.len (
