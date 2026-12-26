@@ -69,6 +69,14 @@ def canSaveLiveProject(object project,*serve.Context c) boolean (
   return liveMemberCanSave(member, timestamp)
 )
 
+def liveRoomMaxMembers(object project, string userId) number (
+  boolean presenting = hasActivePresentation(project.id.toStr())
+  if presenting return 64
+  number ownerLimit = (mistwarpBenefitsForProject(project).maxCollabUsers ?? 5).toNum()
+  number userLimit = if userId == "" then 5 else (mistwarpBenefitsForUserId(userId).maxCollabUsers ?? 5).toNum()
+  return resolveLiveRoomMaxMembers(ownerLimit, userLimit, false)
+)
+
 def handleLiveCollaboration(*serve.Context c) (
   auto res = loadProject(c.param("id"))
   if !res.ok (
@@ -212,5 +220,6 @@ def handleLiveCollaboration(*serve.Context c) (
       presence.append({username: editor.username, branch: editor.branch})
     )
   )
-  c.json(200, {ok: true, editors: presence, session: response, myRole: role, hasTeam: project.collaborators.assertElse(array, []).len > 0})
+  number maxMembers = liveRoomMaxMembers(project, contextString(c, "userId"))
+  c.json(200, {ok: true, editors: presence, session: response, myRole: role, hasTeam: project.collaborators.assertElse(array, []).len > 0, maxMembers: maxMembers})
 )
