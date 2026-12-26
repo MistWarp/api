@@ -75,15 +75,17 @@ def mutateProjectBranchesLocked(*serve.Context c, string action) object (
     c.json(413, {ok: false, error: "MistWarp project history exceeds the 512 MB limit", code: "workspace_too_large"})
     return {}
   )
-  string workspaceKey = projectWorkspaceSnapshotKey(contentHash(workspaceBody))
-  if !stageR2Blob(workspaceKey, workspaceBody, "application/x-mistwarp-project", "") (
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  object stored = storeHistoryArchive(workspaceBody, assetHold, "")
+  if !stored.ok (
     c.internalError("could not store the updated branch history")
     return {}
   )
+  string workspaceKey = stored.key.toStr()
   array previousWorkspaceKeys = projectWorkspaceKeys(project)
-  project.workspaceKey = workspaceKey
-  project.workspaceLayers = [workspaceKey]
-  project.historyBytes = workspaceBody.len
+  array previousHistoryAssets = projectHistoryAssets(project)
+  recordProjectHistory(project, stored)
   project.gitHead = manifest.head
   project.gitBranch = manifest.branch
   if manifest.contains("commits") and manifest.commits != null (
@@ -101,6 +103,10 @@ def mutateProjectBranchesLocked(*serve.Context c, string action) object (
     if previousKey != workspaceKey (
       removeProjectStorageKeyIfOrphaned(previousKey, project.id.toStr(), true)
     )
+  )
+  array droppedAssets = historyOnlyAssets(previousHistoryAssets, projectStoredAssets(project))
+  if droppedAssets.len > 0 (
+    thread.new(deleteUnusedAssets, droppedAssets, [])
   )
   object response = {
     ok: true,

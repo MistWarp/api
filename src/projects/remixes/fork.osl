@@ -88,6 +88,13 @@ def forkStorageChanges(object parent, string forkId, number historyBytes) object
   return {projects: saving}
 )
 
+def forkHistoryBytes(object parent, number archiveBytes) number (
+  if historyAssetReferences and usesReferencedHistory(parent) (
+    return min(archiveBytes, (parent.historyBytes ?? 0).toNum())
+  )
+  return archiveBytes
+)
+
 def prepareFork(object source, ForkRequest request, UpdateLookups lookups) PreparedFork (
   object parent = source
   number projectLimit = request.benefits.maxProjects.toNum()
@@ -128,9 +135,10 @@ def prepareFork(object source, ForkRequest request, UpdateLookups lookups) Prepa
   byte[] forkBody = fs.readFileBytes(forkPath).unwrapOr("".as<byte[]>)
   void fs.remove(forkPath)
   PreparedFork prepared = PreparedFork{parent: parent, history: forkBody, manifest: forkHistory, hold: noStorageHold()}
-  number forkBytes = projectSizeBytes(parent) + forkBody.len
+  number historyBytes = forkHistoryBytes(parent, forkBody.len)
+  number forkBytes = projectSizeBytes(parent) + historyBytes + (parent.historyAssetBytes ?? 0).toNum()
   if usesRoturStorage(request.userId) (
-    object changes = forkStorageChanges(parent, request.id, forkBody.len)
+    object changes = forkStorageChanges(parent, request.id, historyBytes)
     prepared.holdKey = storageHoldKey(request.userId, changes, request.enforceLimits)
     prepared.hold = lookupStorageHold(lookups, request.userId, changes, request.enforceLimits)
     if prepared.hold.ok != true (
@@ -148,8 +156,14 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
   string parentId = parent.id.toStr()
   byte[] forkBody = prepared.history
   object forkHistory = prepared.manifest
-  string forkKey = projectWorkspaceSnapshotKey(contentHash(forkBody))
-  if !stageR2Blob(forkKey, forkBody, "application/x-mistwarp-project", "") (
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  holdAssets(assetHold, projectStoredAssets(parent))
+  if !fs.exists(projectsDir ++ parentId ++ ".json") (
+    return {ok: false, status: 404, code: "not_found", error: "project not found"}
+  )
+  object stored = storeHistoryArchive(forkBody, assetHold, "")
+  if !stored.ok (
     return {ok: false, status: 500, code: "store_failed", error: "could not store fork history"}
   )
 
@@ -161,8 +175,6 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
     description: "",
     instructions: "",
     repo: null,
-    workspaceKey: forkKey,
-    workspaceLayers: [forkKey],
     jsonKey: parent.jsonKey,
     viewKey: randomString(16),
     created: timestamp,
@@ -183,7 +195,6 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
     brokenhearts: [],
     assets: parent.assets,
     sizeBytes: projectSizeBytes(parent),
-    historyBytes: forkBody.len,
     gitHead: forkHistory.head,
     remixBaseCommit: forkHistory.head,
     gitBranch: forkHistory.branch,
@@ -191,6 +202,7 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
     gitGraph: forkHistory.graph,
     collaborators: []
   }
+  recordProjectHistory(project, stored)
   object parentEntry = (projectSearchDocs.findById(parentId).unwrap() ?? {})
   if parentEntry.len > 0 and parentEntry.contains("remixRoot") and parentEntry.remixRoot.toStr() != "" (
     project.remixRoot = parentEntry.remixRoot

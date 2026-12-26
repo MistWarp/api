@@ -1,7 +1,9 @@
 export {
+  measureHistoryAssets,
   projectHistoryBytes,
   projectSizeBytes,
-  projectStorageBytes
+  projectStorageBytes,
+  recordProjectHistory
 }
 
 def projectSizeBytes(object project) number (
@@ -12,12 +14,40 @@ def projectSizeBytes(object project) number (
 )
 
 def projectHistoryBytes(object project) number (
-  if project.contains("historyBytes") and project.historyBytes != null (
-    return project.historyBytes.toNum()
-  )
-  return 0
+  return (project.historyBytes ?? 0).toNum() + (project.historyAssetBytes ?? 0).toNum()
 )
 
 def projectStorageBytes(object project) number (
   return projectSizeBytes(project) + projectHistoryBytes(project)
+)
+
+def assetBytesOf(array names, object assetSizes) number (
+  number total = 0
+  for i names.len (
+    total += (assetSizes[names[i].toStr()] ?? 0).toNum()
+  )
+  return total
+)
+
+def measureHistoryAssets(object project, object assetSizes) (
+  if projectHistoryAssets(project).len == 0 (
+    project.delete("historyAssetBytes")
+    return
+  )
+  array assets = (project.assets ?? []).assertElse(array, [])
+  project.historyAssetBytes = assetBytesOf(historyOnlyAssets(projectHistoryAssets(project), assets), assetSizes)
+)
+
+def recordProjectHistory(object project, object stored) (
+  project.workspaceKey = stored.key
+  project.workspaceLayers = [stored.key]
+  project.historyBytes = stored.bytes
+  if stored.assets.assert(array).len > 0 (
+    project.historyAssets = stored.assets
+  ) else if usesReferencedHistory(project) (
+    project.historyAssets = []
+  ) else (
+    project.delete("historyAssets")
+  )
+  measureHistoryAssets(project, if projectHistoryAssets(project).len > 0 then loadAssetsIndex().assets.assert(object) else {})
 )

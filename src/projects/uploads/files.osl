@@ -43,7 +43,22 @@ def inspectProjectJson(string path) object (
   return inspected
 )
 
-def uploadProjectFiles(object project, string extractDir, object benefits, number storageAllowanceBytes, boolean enforceStorage) object (
+def projectAssetNames(array files, array referenced) array (
+  array names = []
+  for i files.len (
+    if isValidMd5Ext(files[i].toStr()) (
+      names.append(files[i])
+    )
+  )
+  for i referenced.len (
+    if isValidMd5Ext(referenced[i].toStr()) (
+      names.append(referenced[i])
+    )
+  )
+  return names
+)
+
+def uploadProjectFiles(object project, string extractDir, object benefits, number storageAllowanceBytes, boolean enforceStorage, string assetHold) object (
   array names = fs.readDir(extractDir).unwrapOr([])
   string jsonPath = extractDir ++ "/project.json"
   if !fs.exists(jsonPath) (
@@ -65,8 +80,8 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
     return {ok: false, error: "compressed project data exceeds the 20 MB limit", code: "project_too_large", status: 413}
   )
 
-  object assetsIndex = loadAssetsIndex()
-  object knownAssets = assetsIndex.assets
+  holdAssets(assetHold, projectAssetNames(names, inspected.md5ext.assert(array)))
+  object knownAssets = loadAssetsIndex().assets
   array projectAssets = []
   array pendingUploads = []
   object pendingNames = {}
@@ -144,7 +159,9 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
   if assetsTooLarge.len > 0 (
     return assetsTooLarge
   )
-  object storageFull = storageAllowanceFailure(assetBytes + fs.size(gzipPath).unwrapOr(0) + projectHistoryBytes(project), storageAllowanceBytes)
+  object saved = {assets: projectAssets, historyBytes: project.historyBytes ?? 0, historyAssets: projectHistoryAssets(project)}
+  measureHistoryAssets(saved, knownAssets)
+  object storageFull = storageAllowanceFailure(assetBytes + fs.size(gzipPath).unwrapOr(0) + projectHistoryBytes(saved), storageAllowanceBytes)
   if storageFull.len > 0 (
     return storageFull
   )
@@ -156,7 +173,7 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
     object incomingJson = {}
     incomingJson["incoming:" ++ project.id.toStr()] = fs.size(gzipPath).unwrapOr(0)
     incoming.json = incomingJson
-    incoming.assets = projectAssets
+    incoming.assets = projectStoredAssets(saved)
     object saving = {}
     saving[project.id.toStr()] = incoming
     hold = storageHold(ownerId, {projects: saving}, enforceStorage)
@@ -166,6 +183,7 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
   )
 
   number uploaded = 0
+  object added = {}
   for i pendingUploads.len (
     object upload = pendingUploads[i].assert(object)
     string path = upload.path.toStr()
@@ -175,14 +193,15 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
       storageHoldRelease(ownerId, hold)
       return {ok: false, error: "asset upload failed", status: 502}
     )
-    knownAssets[name] = content.as<byte[]>.len
+    added[name] = content.as<byte[]>.len
     uploaded += 1
   )
-  if uploaded > 0 (
-    saveAssetsIndex(assetsIndex)
+  if uploaded > 0 and !rememberAssets(added) (
+    storageHoldRelease(ownerId, hold)
+    return {ok: false, error: "asset index update failed", status: 502}
   )
 
-  return {ok: true, assets: projectAssets, uploaded: uploaded, skipped: projectAssets.len - uploaded, gzipPath: gzipPath, jsonBytes: projectJsonBytes, storedJsonBytes: fs.size(gzipPath).unwrapOr(0), assetBytes: assetBytes, hold: hold}
+  return {ok: true, assets: projectAssets, uploaded: uploaded, skipped: projectAssets.len - uploaded, gzipPath: gzipPath, jsonBytes: projectJsonBytes, storedJsonBytes: fs.size(gzipPath).unwrapOr(0), assetBytes: assetBytes, assetSizes: knownAssets, hold: hold}
 )
 
 def megabytes(number bytes) number (

@@ -1,0 +1,203 @@
+export {
+  copyWorkspaceKeyToPath,
+  storeHistoryArchive
+}
+
+number verifiedAssetBudget = 67108864
+
+def nativeResult(string encoded) object (
+  auto parsed = json.parse(encoded, {type: "object"})
+  return if parsed.isErr() then {ok: false} else parsed.unwrap().assert(object)
+)
+
+def fetchAssetsWorker(number worker, number workers, array names, string outputDir, *sync.WaitGroup jobs) (
+  defer jobs.done()
+  for i names.len (
+    if (i - 1) % workers == worker (
+      string name = names[i].toStr()
+      void try(copyStorageKeyToPath(assetObjectKey(name), outputDir ++ "/" ++ name))
+    )
+  )
+)
+
+def fetchAssets(array names, string outputDir) (
+  if names.len == 0 (
+    return
+  )
+  void fs.mkdir(outputDir, {recursive: true})
+  number workers = min(8, names.len)
+  *sync.WaitGroup jobs = sync.waitGroup()
+  for i workers (
+    jobs.add()
+    thread.new(fetchAssetsWorker, i - 1, workers, names, outputDir, jobs)
+  )
+  jobs.wait()
+)
+
+def assetsNotLocal(array names) array (
+  array remote = []
+  for i names.len (
+    if !fs.exists(localBlobPath(assetObjectKey(names[i].toStr()))) (
+      remote.append(names[i])
+    )
+  )
+  return remote
+)
+
+def rebuildHistoryArchive(string storedPath, string outputPath, string fetchDir) boolean (
+  object listed = nativeResult(gitinspection.ReferencedAssetsJSON(storedPath))
+  if listed.ok != true (
+    log "WARNING: a stored history has an unreadable asset list: " ++ (listed.error ?? "").toStr()
+    return false
+  )
+  array wanted = assetsNotLocal((listed.assets ?? []).assertElse(array, []))
+  object rebuilt = {ok: false}
+  for attempt 2 (
+    if rebuilt.ok != true and (attempt == 1 or wanted.len > 0) (
+      fetchAssets(wanted, fetchDir)
+      rebuilt = nativeResult(gitinspection.RebuildReferencedArchiveJSON(storedPath, outputPath, localBlobPath("assets") ++ "\n" ++ fetchDir))
+      wanted = (rebuilt.missing ?? []).assertElse(array, [])
+    )
+  )
+  if rebuilt.ok != true (
+    log "WARNING: could not rebuild a stored history: " ++ (rebuilt.error ?? "").toStr() ++ " (" ++ wanted.len.toStr() ++ " assets)"
+  )
+  return rebuilt.ok == true
+)
+
+def copyWorkspaceKeyToPath(string key, string outputPath) boolean (
+  if !isReferencedWorkspaceKey(key) (
+    return copyStorageKeyToPath(key, outputPath)
+  )
+  string cached = workspaceCachePath({workspaceLayers: [key]})
+  if fs.exists(cached) and copyFileReplacing(cached, outputPath) (
+    return true
+  )
+  string storedPath = outputPath ++ ".stored"
+  string fetchDir = outputPath ++ ".assets"
+  boolean rebuilt = copyStorageKeyToPath(key, storedPath) and rebuildHistoryArchive(storedPath, outputPath, fetchDir)
+  void fs.remove(storedPath)
+  void fs.remove(fetchDir)
+  return rebuilt
+)
+
+def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object (
+  object packed = {ok: false}
+  if historyAssetReferences (
+    string workPath = tmpDir ++ "pack-history." ++ randomString(12)
+    packed = try(packHistoryArchive(body, assetHold, uploadDir, workPath)).unwrapOr({ok: false})
+    void fs.remove(workPath ++ ".mwp")
+    void fs.remove(workPath ++ ".stored")
+    void fs.remove(workPath ++ ".assets")
+  )
+  byte[] storedBody = if packed.ok == true then packed.body.assert(byte[]) else body
+  string hash = contentHash(storedBody)
+  string key = if packed.ok == true then referencedWorkspaceKey(hash) else projectWorkspaceSnapshotKey(hash)
+  if !stageR2Blob(key, storedBody, "application/x-mistwarp-project", "") (
+    return {ok: false}
+  )
+  if packed.ok == true (
+    keepRebuiltHistory(key, body)
+  )
+  return {ok: true, key: key, bytes: storedBody.len, assets: if packed.ok == true then packed.assets else []}
+)
+
+def keepRebuiltHistory(string key, byte[] body) (
+  string cachedPath = workspaceCachePath({workspaceLayers: [key]})
+  if fs.exists(cachedPath) (
+    return
+  )
+  void fs.mkdir(tmpDir ++ "git-inspection/", {recursive: true})
+  string temporaryPath = cachedPath ++ ".tmp." ++ randomString(8)
+  if !fs.writeFileBytes(temporaryPath, body, {durable: false}).isOk() or !fs.rename(temporaryPath, cachedPath).isOk() (
+    void fs.remove(temporaryPath)
+  )
+)
+
+def packHistoryArchive(byte[] body, string assetHold, string uploadDir, string workPath) object (
+  string fullPath = workPath ++ ".mwp"
+  string storedPath = workPath ++ ".stored"
+  if !fs.writeFileBytes(fullPath, body, {durable: false}).isOk() (
+    return {ok: false}
+  )
+  object listed = nativeResult(gitinspection.HistoryAssetCandidatesJSON(fullPath))
+  array candidates = (listed.candidates ?? []).assertElse(array, [])
+  array names = []
+  for i candidates.len (
+    names ++= candidates[i].assert(object).assets.assert(array)
+  )
+  if names.len == 0 (
+    return {ok: false}
+  )
+  holdAssets(assetHold, names)
+  object accepted = storedAssetsFor(candidates, uploadDir, workPath ++ ".assets")
+  if accepted.len == 0 (
+    return {ok: false}
+  )
+  object written = nativeResult(gitinspection.WriteReferencedArchiveJSON(fullPath, storedPath, json.stringify(accepted)))
+  if written.ok != true or (written.files ?? 0).toNum() == 0 (
+    return {ok: false}
+  )
+  byte[] stored = fs.readFileBytes(storedPath).unwrapOr("".as<byte[]>)
+  return {ok: stored.len > 0, body: stored, assets: (written.assets ?? []).assertElse(array, [])}
+)
+
+def storedAssetsFor(array candidates, string uploadDir, string fetchDir) object (
+  object known = loadAssetsIndex().assets.assert(object)
+  object accepted = {}
+  object unverified = {}
+  array remote = []
+  number budget = verifiedAssetBudget
+  for i candidates.len (
+    object candidate = candidates[i].assert(object)
+    string oid = candidate.oid.toStr()
+    array names = candidate.assets.assert(array)
+    for j names.len (
+      string name = names[j].toStr()
+      if !accepted.contains(oid) (
+        if !known.contains(name) (
+          if uploadDir != "" and gitinspection.BlobOID(uploadDir ++ "/" ++ name) == oid (
+            accepted[oid] = name
+          )
+        ) else if known[name].toNum() == candidate.size.toNum() (
+          string storedOid = knownAssetOid(name)
+          if storedOid == oid (
+            accepted[oid] = name
+          ) else if storedOid == "" and candidate.size.toNum() <= budget (
+            budget -= candidate.size.toNum()
+            unverified[name] = oid
+            remote.append(name)
+          )
+        )
+      )
+    )
+  )
+  fetchAssets(remote, fetchDir)
+  for i remote.len (
+    string name = remote[i].toStr()
+    string storedOid = gitinspection.BlobOID(fetchDir ++ "/" ++ name)
+    if storedOid != "" (
+      rememberAssetOid(name, storedOid)
+      if storedOid == unverified[name].toStr() (
+        accepted[storedOid] = name
+      )
+    )
+  )
+  return accepted
+)
+
+def knownAssetOid(string name) string (
+  object stored = (assetBlobDocs.findById(name).unwrap() ?? {})
+  if stored.contains("oid") (
+    return stored.oid.toStr()
+  )
+  string localOid = gitinspection.BlobOID(localBlobPath(assetObjectKey(name)))
+  if localOid != "" (
+    rememberAssetOid(name, localOid)
+  )
+  return localOid
+)
+
+def rememberAssetOid(string name, string oid) (
+  void try(putDocument(assetBlobDocs, name, {oid: oid}))
+)

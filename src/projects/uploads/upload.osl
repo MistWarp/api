@@ -89,6 +89,8 @@ def handleUploadProjectLocked(*serve.Context c) (
   if refused(c, restoreCommitRefusal(request)) return
 
   UploadArchive archive = UploadArchive()
+  archive.assetHold = newAssetHold()
+  defer releaseAssetHold(archive.assetHold)
   if refused(c, receiveProjectArchive(c, project, request, archive)) return
   object benefits = mistwarpBenefitsForUserId(contextString(c, "userId"))
   string uploader = normalizeUsername(contextString(c, "username"))
@@ -107,8 +109,9 @@ def handleUploadProjectLocked(*serve.Context c) (
 
   UploadRollback rollback = UploadRollback()
   rollback.previousWorkspaceKeys = projectWorkspaceKeys(project)
+  rollback.previousHistoryAssets = projectHistoryAssets(project)
   if refused(c, archive.discardOn(storeUploadedHistory(project, request, history, archive))) return
-  object uploadResult = uploadProjectFiles(project, archive.extractDir, benefits, storageAllowanceBytes, !contextBool(c, "isAdmin"))
+  object uploadResult = uploadProjectFiles(project, archive.extractDir, benefits, storageAllowanceBytes, !contextBool(c, "isAdmin"), archive.assetHold)
   rollback.ownerId = projectOwnerId(project)
   rollback.hold = (uploadResult.hold ?? {}).assertElse(object, {})
   if !uploadResult.ok (

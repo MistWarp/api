@@ -481,7 +481,7 @@ func writeValidatedArchive(path string, files map[string]*zip.File, m map[string
 		}
 	}()
 	for n, f := range files {
-		if n == "mwp.json" || n == ".git/shallow" || n == ".git/HEAD" {
+		if n == "mwp.json" || n == ".git/shallow" || n == ".git/HEAD" || n == assetReferencesEntry {
 			continue
 		}
 		s, e := f.OpenRaw()

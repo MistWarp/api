@@ -147,14 +147,12 @@ def storeUploadedHistory(object project, UploadRequest request, UploadHistory hi
   if !isSafeHistoryArchive(incomingWorkspaceBody, archive, false) (
     return unsafeProjectHistoryRefusal()
   )
-  string workspaceKey = projectWorkspaceSnapshotKey(contentHash(incomingWorkspaceBody))
-  if !stageR2Blob(workspaceKey, incomingWorkspaceBody, "application/x-mistwarp-project", "") (
+  object stored = storeHistoryArchive(incomingWorkspaceBody, archive.assetHold, archive.extractDir)
+  if !stored.ok (
     return refuse(500, "failed to store MistWarp project history")
   )
-  project.workspaceKey = workspaceKey
-  project.workspaceLayers = [workspaceKey]
-  project.projectOnlyCommitKey = if history.info.projectOnlyCommit == true then workspaceKey else ""
-  project.historyBytes = incomingWorkspaceSize
+  recordProjectHistory(project, stored)
+  project.projectOnlyCommitKey = if history.info.projectOnlyCommit == true then stored.key else ""
   project.gitHead = history.info.head
   project.gitBranch = history.info.branch
   project.gitCommits = history.info.commits
