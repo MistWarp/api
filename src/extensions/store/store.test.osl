@@ -1,0 +1,235 @@
+import "std:testing"
+import "std:json"
+import "std:fs"
+import "std:regex"
+import "std:sync"
+import "std:requests"
+import "std:serve"
+import "std:thread"
+import "std:cache"
+import "std:db"
+import "std:crypto"
+import "go:mistwarp.local/storagefs"
+import "../../http/request_body.osl"
+import "../../core/utils.osl"
+import "../reviews/publish.osl"
+import "../reviews/queue.osl"
+import "./browse.osl"
+import "./import.osl"
+import "./listing.osl"
+import "./manage.osl"
+import "./model.osl"
+import "./responses.osl"
+import "./submit.osl"
+
+string extensionStoreURL = "https://api.mistwarp.org/v1/extensions/"
+string testBase = "http://127.0.0.1:18371"
+string extensionStoreDir = "/tmp/mistwarp-extension-store-" ++ timestamp.toStr() ++ "/"
+string extensionReviewerKey = "reviewer-key"
+void fs.mkdir(extensionStoreDir, {recursive: true})
+*db.DB storeDb = db.open(":memory:")
+*db.Collection extensionDocs = storeDb.collection("extensions")
+*db.Collection extensionVersionDocs = storeDb.collection("extension_versions")
+*db.Collection extensionVoteDocs = storeDb.collection("extension_votes")
+array notified = []
+array unshared = []
+object projectRecords = {}
+
+def putDocument(*db.Collection docs, string id, object doc) boolean (
+  doc["_id"] = id
+  return docs.save(doc).isOk()
+)
+
+def isBannedUser(string username) boolean (
+  return username == "banned"
+)
+
+def userShadowBanned(string username) boolean (
+  return false
+)
+
+def addNotification(string target, string actor, string kind, object payload) (
+  notified.append({target: target, kind: kind, payload: payload})
+)
+
+def unshareProjectsUsingUrl(string extensionUrl) object (
+  unshared.append(extensionUrl)
+  return {ok: true, affected: 1}
+)
+
+def readExtensionRecord(string hash) object (
+  return (projectRecords[hash] ?? {}).assertElse(object, {})
+)
+
+def userIdForUsername(string username) string (
+  return if username == "nobody" then "" else "u_" ++ username
+)
+
+def isGalleryExtensionUrl(string extensionUrl) boolean (
+  return extensionUrl.startsWith("https://extensions.mistium.com/")
+)
+
+def contextAs(*serve.Context c) (
+  string user = (c.header("X-Test-User") ?? "")
+  c.set("authenticated", user != "")
+  c.set("username", user)
+  c.set("userId", if user == "" then "" else "u_" ++ user)
+  c.set("isAdmin", user == "mist")
+  c.next()
+)
+
+def handleReady(*serve.Context c) (
+  c.json(200, {ok: true})
+)
+
+*serve.Router store = serve.new()
+store.bodyLimit(6291456)
+store.use(contextAs)
+store.GET("/ready", handleReady)
+store.GET("/extensions", handleListExtensions)
+store.GET("/extensions/:id", handleGetExtension)
+store.GET("/extensions/:id/:version/:file", handleExtensionSource)
+store.POST("/extensions", handleSubmitExtension)
+store.POST("/extensions/:id/versions", handleSubmitVersion)
+store.POST("/extensions/:id/vote", handleVoteExtension)
+store.POST("/extensions/:id/hide", handleHideExtension)
+store.POST("/extensions/:id/show", handleShowExtension)
+store.GET("/me/extensions", handleMyExtensions)
+store.POST("/extension-reviews", requireExtensionReviewer, handleClaimExtensionReview)
+store.POST("/extension-reviews/:id", requireExtensionReviewer, handleDecideExtensionReview)
+store.POST("/admin/store/extensions", handleImportExtension)
+store.POST("/admin/store/extensions/:id/remove", handleRemoveExtension)
+store.POST("/admin/store/extensions/:id/restore", handleRestoreExtension)
+
+def runStore() (
+  store.run(":18371")
+)
+thread.new(runStore)
+for i 50 (
+  if requests.get(testBase ++ "/ready").isOk() (
+    break
+  )
+  wait 0.1
+)
+
+def call(string method, string path, string user, object body) object (
+  object headers = {"X-Test-User": user, "Content-Type": "application/json"}
+  if path.startsWith("/extension-reviews") and user == "reviewer" (
+    headers["X-Extension-Reviewer-Key"] = "reviewer-key"
+  )
+  object response = if method == "GET" then requests.get(testBase ++ path, {headers: headers}).unwrap() else requests.post(testBase ++ path, {headers: headers, body: json.stringify(body)}).unwrap()
+  auto parsed = json.parse(response.body, {type: "object"})
+  object data = if parsed.isOk() then parsed.unwrap().assert(object) else {text: response.body}
+  data.httpStatus = response.status
+  return data
+)
+
+string code = "Scratch.extensions.register(new Clock())"
+
+def listingNamed(string name, string blockId, string version) object (
+  return {name: name, description: "Tells the time in blocks", blockId: blockId, version: version, notes: "First", tags: ["Time", "time", "bad tag!"], homepage: "https://git.rotur.dev/ada/clock", source: code ++ "//" ++ version}
+)
+
+def reviewNext(string outcome, string source) object (
+  object review = call("POST", "/extension-reviews", "reviewer", {}).review
+  object answer = call("POST", "/extension-reviews/" ++ review.id.toStr(), "reviewer", {claim: review.claim, outcome: outcome, source: source, reason: "It sends data away.", summary: "A clock.", permissions: ["network"]})
+  answer.review = review
+  return answer
+)
+
+testing.assert(isNewerVersion("1.10", "1.9") and isNewerVersion("2", "1.9.9") and isNewerVersion("1.0.1", "1") and !isNewerVersion("1.0", "1") and !isNewerVersion("1.2", "1.10"), "versions compare number by number")
+testing.assert(isStoreExtensionUrl("https://api.mistwarp.org/v1/extensions/clock/1.0/clock.js"), "a published address counts as the store")
+testing.assert(!isStoreExtensionUrl("https://api.mistwarp.org/v1/extensions/clock/1.0/other.js") and !isStoreExtensionUrl("https://api.mistwarp.org/v1/extensions/clock") and !isStoreExtensionUrl("https://api.mistwarp.org/v1/projects/1/extensions/a/source") and !isStoreExtensionUrl("https://evil.example/https://api.mistwarp.org/v1/extensions/clock/1.0/clock.js"), "nothing else on the API does")
+
+testing.assert(call("POST", "/extensions", "ada", listingNamed("Clock", "pen", "1")).httpStatus == 400, "a built-in ID is refused")
+testing.assert(call("POST", "/extensions", "ada", listingNamed("Clock", "clock blocks", "1")).httpStatus == 400, "an ID has no spaces")
+testing.assert(call("POST", "/extensions", "ada", listingNamed("Clock", "clock", "one")).httpStatus == 400, "a version is a number")
+object huge = listingNamed("Clock", "clock", "1")
+huge.source = code ++ ("a" * 1048576)
+testing.assert(call("POST", "/extensions", "ada", huge).httpStatus == 400, "a file over 1 MB is refused")
+testing.assert(call("GET", "/me/extensions", "ada", {}).submissions.left == 5, "refused forms don't use up the daily limit")
+
+object sent = call("POST", "/extensions", "ada", listingNamed("Clock!", "clock", "1.0"))
+testing.assert(sent.httpStatus == 201 and sent.extension.id == "clock" and sent.extension.status == "pending" and sent.extension.url == "" and sent.extension.tags == ["time"] and sent.submissions.left == 4, "a new extension waits for review")
+testing.assert(call("GET", "/extensions", "", {}).total == 0 and call("GET", "/extensions/clock", "", {}).httpStatus == 404 and call("GET", "/extensions/clock", "ada", {}).own == true, "only its author sees it before that")
+testing.assert(call("GET", "/extensions/clock/1.0/clock.js", "ada", {}).httpStatus == 404, "nobody can load it before that")
+testing.assert(call("POST", "/extensions/clock/versions", "ada", listingNamed("Clock", "clock", "1.1")).code == "in_review", "one version is reviewed at a time")
+testing.assert(call("POST", "/extension-reviews", "ada", {}).httpStatus == 401, "only the reviewer takes reviews")
+
+object denied = reviewNext("denied", "")
+testing.assert(denied.httpStatus == 200 and denied.status == "denied" and denied.review.source == code ++ "//1.0" and denied.review.listing.id == "clock", "a review can deny a version")
+testing.assert(notified[1].target == "ada" and notified[1].payload.outcome == "denied" and call("GET", "/extensions/clock", "ada", {}).versions[1].reason == "It sends data away.", "the author is told why")
+testing.assert(call("POST", "/extension-reviews/" ++ denied.review.id.toStr(), "reviewer", {claim: denied.review.claim, outcome: "published", source: code}).httpStatus == 409, "a decision can't be changed afterwards")
+
+testing.assert(call("POST", "/extensions/clock/versions", "bob", listingNamed("Clock", "clock", "1.0")).httpStatus == 404, "other people can't update it")
+testing.assert(call("POST", "/extensions/clock/versions", "ada", listingNamed("Clock", "clock", "1.0")).httpStatus == 201, "a denied version number can be used again")
+object retried = reviewNext("retry", "")
+testing.assert(retried.status == "queued" and call("POST", "/extension-reviews", "reviewer", {}).review == null, "a review that failed waits before it runs again")
+object waiting = extensionVersionDocs.findOne({status: "queued"}).unwrap()
+waiting.retryAt = 0
+void putDocument(extensionVersionDocs, waiting["_id"].toStr(), waiting)
+object published = reviewNext("published", "cleaned()")
+testing.assert(published.status == "published" and published.review.attempts == 1, "it publishes once it passes")
+object loaded = call("GET", "/extensions/clock/1.0/clock.js", "", {})
+testing.assert(loaded.httpStatus == 200 and loaded.text == "cleaned()", "the reviewed file is what people load, not the one that was sent")
+testing.assert(call("GET", "/extensions/clock/1.0/other.js", "", {}).httpStatus == 404 and call("GET", "/extensions/clock/2.0/clock.js", "", {}).httpStatus == 404, "other addresses don't load anything")
+object listed = call("GET", "/extensions?q=TIME", "", {})
+testing.assert(listed.total == 1 and listed.extensions[1].url == "https://api.mistwarp.org/v1/extensions/clock/1.0/clock.js" and listed.extensions[1].permissions == ["network"], "it is listed and can be searched")
+testing.assert(call("GET", "/extensions?q=weather", "", {}).total == 0, "a search that doesn't match finds nothing")
+testing.assert(call("GET", "/extensions/clock", "", {}).versions.len == 1 and !call("GET", "/extensions/clock", "", {}).versions[1].assert(object).contains("reason"), "visitors only see published versions")
+
+testing.assert(call("POST", "/extensions", "bob", listingNamed("Clock", "clock", "1")).code == "id_taken", "a published ID belongs to its author")
+testing.assert(call("POST", "/extensions/clock/versions", "ada", listingNamed("Clock", "clock", "0.9")).httpStatus == 400, "versions only go up")
+
+testing.assert(call("POST", "/extensions/clock/vote", "ada", {vote: true}).httpStatus == 400, "authors can't vote for themselves")
+void call("POST", "/extensions/clock/vote", "bob", {vote: true})
+testing.assert(call("POST", "/extensions/clock/vote", "bob", {vote: true}).votes == 1 and call("GET", "/extensions/clock", "bob", {}).extension.voted == true, "a vote counts once")
+testing.assert(call("POST", "/extensions/clock/vote", "bob", {vote: false}).votes == 0, "a vote can be taken back")
+
+for i 3 (
+  testing.assert(call("POST", "/extensions", "ada", listingNamed("More " ++ i.toStr(), "more" ++ i.toStr(), "1")).httpStatus == 201, "more submissions fit in the day")
+)
+object limited = call("POST", "/extensions", "ada", listingNamed("One too many", "toomany", "1"))
+testing.assert(limited.httpStatus == 429 and limited.code == "daily_limit" and limited.resets.toNum() > timestamp, "the sixth submission of the day is refused")
+testing.assert(call("POST", "/extensions/clock/versions", "ada", listingNamed("Clock", "clock", "3")).code == "daily_limit", "updates count too")
+testing.assert(call("POST", "/extensions", "bob", listingNamed("Bob's", "bobs", "1")).httpStatus == 201, "the limit is per person")
+array sentByAda = extensionVersionDocs.where("authorId", "==", "u_ada").all()
+for i sentByAda.len (
+  object old = sentByAda[i].assert(object)
+  old.created = old.created.toNum() - 86400001
+  void putDocument(extensionVersionDocs, old["_id"].toStr(), old)
+)
+testing.assert(call("GET", "/me/extensions", "ada", {}).submissions.left == 5, "the limit clears after a day")
+
+testing.assert(call("POST", "/extensions/more-1/hide", "ada", {}).status == "withdrawn" and call("GET", "/me/extensions", "ada", {}).extensions.len == 3, "an unpublished extension can be withdrawn")
+testing.assert(call("POST", "/extensions/clock/hide", "bob", {}).httpStatus == 404, "only the author can hide it")
+testing.assert(call("POST", "/extensions/clock/hide", "ada", {}).status == "unlisted" and call("GET", "/extensions?q=clock", "", {}).total == 0 and call("GET", "/extensions/clock/1.0/clock.js", "", {}).httpStatus == 200, "hiding it keeps projects working")
+testing.assert(call("POST", "/extensions/clock/show", "ada", {}).status == "published", "it can be shown again")
+
+string clockUrl = "https://api.mistwarp.org/v1/extensions/clock/1.0/clock.js"
+testing.assert(!storeExtensionRemoved(clockUrl), "a published extension isn't blocked")
+testing.assert(call("POST", "/admin/store/extensions/clock/remove", "mist", {}).httpStatus == 400, "a removal needs a reason")
+testing.assert(call("POST", "/admin/store/extensions/clock/remove", "mist", {reason: "Stolen"}).affected == 1 and unshared == [clockUrl], "removing it unshares projects that use it")
+testing.assert(storeExtensionRemoved(clockUrl) and call("GET", "/extensions/clock/1.0/clock.js", "", {}).httpStatus == 410 and call("GET", "/extensions/clock", "", {}).httpStatus == 404, "a removed extension stops loading")
+testing.assert(call("POST", "/extensions/clock/show", "ada", {}).httpStatus == 403 and call("POST", "/extensions/clock/versions", "ada", listingNamed("Clock", "clock", "3")).httpStatus == 403, "its author can't bring it back")
+testing.assert(call("POST", "/admin/store/extensions/clock/restore", "mist", {}).status == "published", "an admin can")
+
+object mine = listingNamed("Mist's Utils", "mistsutils", "6.0")
+mine.owner = "mist"
+mine.image = "https://extensions.mistium.com/images/Mist's Utils.png"
+mine.legacyUrls = ["https://extensions.mistium.com/featured/Mist's Utils.js", "https://extensions.mistium.com/featured/Mist's%20Utils.js"]
+projectRecords[mine.legacyUrls[1].toStr().hashSHA256()] = {projects: ["p1"]}
+projectRecords[mine.legacyUrls[2].toStr().hashSHA256()] = {projects: ["p1", "p2"]}
+object imported = call("POST", "/admin/store/extensions", "mist", mine)
+testing.assert(imported.httpStatus == 201 and imported.extension.id == "mist-s-utils" and imported.extension.author == "mist" and imported.extension.version == "6.0" and imported.extension.projects == 2, "an import is published at once and keeps its project count")
+mine.description = "A newer description"
+object again = call("POST", "/admin/store/extensions", "mist", mine)
+testing.assert(again.httpStatus == 200 and again.imported == false and again.extension.description == "A newer description" and call("GET", "/extensions/mist-s-utils", "", {}).versions.len == 1, "importing the same file again only updates the listing")
+mine.source = "Scratch.extensions.register(2)"
+testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "a changed file needs a higher version")
+mine.version = "6.1"
+testing.assert(call("POST", "/admin/store/extensions", "mist", mine).extension.version == "6.1", "a higher version becomes the newest")
+mine.owner = "nobody"
+testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "an import needs a real owner")
+
+void fs.remove(extensionStoreDir)

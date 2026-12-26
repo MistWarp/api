@@ -1,0 +1,91 @@
+export {
+  handleImportExtension
+}
+
+def galleryAddresses(object body) array (
+  array urls = []
+  array given = (body.legacyUrls ?? []).assertElse(array, [])
+  for i given.len (
+    if isGalleryExtensionUrl(given[i].toStr()) and !urls.contains(given[i].toStr()) (
+      urls.append(given[i].toStr())
+    )
+  )
+  return urls
+)
+
+def importTarget(string legacyUrl, object listing, string owner, string ownerId) object (
+  object existing = extensionDocs.findOne({legacyUrl: legacyUrl}).unwrap() ?? {}
+  if existing.len > 0 (
+    return existing
+  )
+  return {
+    _id: extensionSlug(listing.name.toStr()),
+    name: listing.name,
+    description: listing.description,
+    blockId: listing.blockId,
+    tags: listing.tags,
+    homepage: listing.homepage,
+    author: owner,
+    authorId: ownerId,
+    legacyUrl: legacyUrl,
+    status: "published",
+    version: "",
+    votes: 0,
+    created: timestamp,
+    updated: timestamp
+  }
+)
+
+def refreshImported(*serve.Context c, object extension, object listing) (
+  array kept = ["name", "description", "tags", "homepage"]
+  for i kept.len (
+    extension[kept[i].toStr()] = listing[kept[i].toStr()]
+  )
+  if !putDocument(extensionDocs, extension["_id"].toStr(), extension) (
+    c.internalError("could not save the extension")
+    return
+  )
+  c.json(200, {ok: true, imported: false, extension: extensionResponse(extension, "")})
+)
+
+def handleImportExtension(*serve.Context c) (
+  object body = requestJSON(c)
+  string owner = (body.owner ?? "").toStr().strip()
+  array legacyUrls = galleryAddresses(body)
+  string image = (body.image ?? "").toStr()
+  string ownerId = userIdForUsername(owner)
+  if ownerId == "" or legacyUrls.len == 0 or (image != "" and !image.startsWith("https://")) (
+    c.badRequest("a known owner, a gallery address and an https image are required")
+    return
+  )
+  object read = readListing(body, true)
+  if !read.ok (
+    c.badRequest(read.error.toStr())
+    return
+  )
+  object listing = read.listing
+  sync.lock("extension-slugs")
+  defer sync.unlock("extension-slugs")
+  object extension = importTarget(legacyUrls[1].toStr(), listing, owner, ownerId)
+  string extensionId = extension["_id"].toStr()
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  extension.image = image
+  extension.legacyUrls = legacyUrls
+  string source = listing.source.toStr()
+  array published = publishedVersions(extensionId)
+  if published.len > 0 and published[1].assert(object).hash.toStr() == source.hashSHA256() (
+    refreshImported(c, extension, listing)
+    return
+  )
+  if !isNewerVersion(listing.version.toStr(), extension.version.toStr()) (
+    c.badRequest("the file changed, so its version has to be higher than " ++ extension.version.toStr())
+    return
+  )
+  object entry = storeVersion(extension, listing, {imported: true})
+  if entry.len == 0 or !publishVersion(extension, entry, source) (
+    c.internalError("could not save the extension")
+    return
+  )
+  c.json(201, {ok: true, imported: true, extension: extensionResponse(extension, "")})
+)

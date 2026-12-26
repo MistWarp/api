@@ -1,0 +1,69 @@
+export {
+  denyVersion,
+  publishReviewedVersion,
+  publishVersion
+}
+
+def notifyAuthor(object entry, string outcome) (
+  addNotification(entry.author.toStr(), "MistWarp", "extension_review", {extensionId: entry.extensionId, extensionName: entry.name, version: entry.version, outcome: outcome, reason: entry.reason ?? ""})
+)
+
+def denyVersion(object entry, string reason) boolean (
+  entry.status = "denied"
+  entry.reason = if reason.strip() == "" then "It didn't pass review." else reason.trim(1, 2000)
+  entry.decided = timestamp
+  if !putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) (
+    return false
+  )
+  notifyAuthor(entry, "denied")
+  return true
+)
+
+def publishVersion(object extension, object entry, string source) boolean (
+  string hash = saveStoreSource(source)
+  if hash == "" (
+    return false
+  )
+  entry.status = "published"
+  entry.hash = hash
+  entry.bytes = source.as<byte[]>.len
+  entry.reason = ""
+  entry.decided = timestamp
+  if !putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) (
+    return false
+  )
+  array copied = ["name", "description", "tags", "homepage", "summary", "permissions", "version"]
+  for i copied.len (
+    string key = copied[i].toStr()
+    if entry.contains(key) (
+      extension[key] = entry[key]
+    )
+  )
+  extension.updated = timestamp
+  if extension.status.toStr() == "pending" (
+    extension.status = "published"
+  )
+  return putDocument(extensionDocs, extension["_id"].toStr(), extension)
+)
+
+def publishReviewedVersion(object entry, string source) string (
+  string extensionId = entry.extensionId.toStr()
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = extensionById(extensionId)
+  string status = (extension.status ?? "").toStr()
+  if extension.len == 0 or status == "removed" or status == "withdrawn" (
+    entry.status = "withdrawn"
+    entry.decided = timestamp
+    return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then "withdrawn" else ""
+  )
+  if extensionBlockIdTaken(extension.blockId.toStr(), extension.authorId.toStr()) (
+    string taken = "Another extension already uses the ID " ++ extension.blockId.toStr() ++ "."
+    return if denyVersion(entry, taken) then "denied" else ""
+  )
+  if !publishVersion(extension, entry, source) (
+    return ""
+  )
+  notifyAuthor(entry, "published")
+  return "published"
+)

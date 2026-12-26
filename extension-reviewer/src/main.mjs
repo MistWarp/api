@@ -1,0 +1,28 @@
+import {setTimeout as sleep} from 'node:timers/promises';
+import createWorker from './worker.mjs';
+
+const {
+    MISTWARP_API = 'https://api.mistwarp.org/v1', EXTENSION_REVIEWER_KEY, ANTHROPIC_API_KEY, REVIEW_BUDGET_USD = '25'
+} = process.env;
+if (!EXTENSION_REVIEWER_KEY || !ANTHROPIC_API_KEY) {
+    console.error('Set EXTENSION_REVIEWER_KEY and ANTHROPIC_API_KEY.');
+    process.exit(1);
+}
+
+const worker = createWorker({api: MISTWARP_API, key: EXTENSION_REVIEWER_KEY, budgetUsd: Number(REVIEW_BUDGET_USD)});
+let running = true;
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+    running = false;
+});
+
+while (running) {
+    let state;
+    try {
+        state = await worker.takeOne();
+    } catch (error) {
+        console.error(error.message);
+        state = 'failed';
+    }
+    const wait = {'nothing to do': 20000, 'over budget': 600000, 'failed': 60000}[state] || 0;
+    for (let waited = 0; running && waited < wait; waited += 1000) await sleep(1000);
+}

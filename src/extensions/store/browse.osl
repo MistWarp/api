@@ -1,0 +1,123 @@
+export {
+  handleExtensionSource,
+  handleGetExtension,
+  handleListExtensions,
+  handleMyExtensions
+}
+
+def matchesSearch(object extension, string query) boolean (
+  if query == "" (
+    return true
+  )
+  string text = (extension.name.toStr() ++ " " ++ extension.description.toStr() ++ " " ++ extension.author.toStr() ++ " " ++ extension.blockId.toStr() ++ " " ++ extension.tags.assert(array).join(" ")).toLower()
+  array words = query.split(" ")
+  for i words.len (
+    if words[i].toStr() != "" and !text.contains(words[i].toStr()) (
+      return false
+    )
+  )
+  return true
+)
+
+def handleListExtensions(*serve.Context c) (
+  string query = (c.query("q") ?? "").toLower().strip()
+  string author = normalizeUsername((c.query("author") ?? ""))
+  string tag = normalizeTag((c.query("tag") ?? ""))
+  string order = (c.query("sort") ?? "")
+  number limit = clampNumber(c.queryInt("limit", 24), 1, 100)
+  number offset = c.queryInt("offset", 0)
+  string viewerId = contextString(c, "userId")
+  array stored = extensionDocs.where("status", "==", "published").all()
+  array found = []
+  for i stored.len (
+    object extension = stored[i].assert(object)
+    boolean wanted = matchesSearch(extension, query) and (author == "" or normalizeUsername(extension.author.toStr()) == author) and (tag == "" or extension.tags.assert(array).contains(tag))
+    if wanted and !isBannedUser(extension.author.toStr()) and !userShadowBanned(extension.author.toStr()) (
+      if order == "projects" (
+        extension.projectCount = extensionProjectCount(extension)
+      )
+      found.append(extension)
+    )
+  )
+  found.sortBy("name", "ascending")
+  if order == "projects" (
+    found.sortBy("projectCount", "descending")
+  ) else if order == "updated" (
+    found.sortBy("updated", "descending")
+  ) else if order == "new" (
+    found.sortBy("created", "descending")
+  ) else if order != "name" (
+    found.sortBy("votes", "descending")
+  )
+  array page = paginate(found, clampNumber(offset, 0, found.len), limit)
+  array extensions = []
+  for i page.len (
+    extensions.append(extensionResponse(page[i].assert(object), viewerId))
+  )
+  c.json(200, {ok: true, total: found.len, extensions: extensions})
+)
+
+def handleGetExtension(*serve.Context c) (
+  object extension = extensionById(c.param("id"))
+  string viewerId = contextString(c, "userId")
+  boolean own = extension.len > 0 and viewerId != "" and (extension.authorId.toStr() == viewerId or contextBool(c, "isAdmin"))
+  string status = (extension.status ?? "").toStr()
+  if extension.len == 0 or ((status == "pending" or status == "withdrawn" or status == "removed") and !own) (
+    c.notFound("extension not found")
+    return
+  )
+  array stored = if own then versionsOf(c.param("id")) else publishedVersions(c.param("id"))
+  array versions = []
+  for i stored.len (
+    versions.append(versionResponse(stored[i].assert(object), own))
+  )
+  c.json(200, {ok: true, extension: extensionResponse(extension, viewerId), versions: versions, own: own})
+)
+
+def handleMyExtensions(*serve.Context c) (
+  string viewerId = contextString(c, "userId")
+  array stored = extensionDocs.where("authorId", "==", viewerId).all()
+  stored.sortBy("updated", "descending")
+  array extensions = []
+  for i stored.len (
+    object extension = stored[i].assert(object)
+    if extension.status.toStr() != "withdrawn" (
+      object answer = extensionResponse(extension, viewerId)
+      array versions = versionsOf(extension["_id"].toStr())
+      if versions.len > 0 (
+        answer.newest = versionResponse(versions[1].assert(object), true)
+      )
+      extensions.append(answer)
+    )
+  )
+  c.json(200, {ok: true, extensions: extensions, submissions: submissionAllowance(c)})
+)
+
+def handleExtensionSource(*serve.Context c) (
+  string extensionId = c.param("id")
+  object extension = extensionById(extensionId)
+  if extension.len == 0 or c.param("file") != extensionId ++ ".js" (
+    c.notFound("extension not found")
+    return
+  )
+  if extension.status.toStr() == "removed" (
+    c.setHeader("Cache-Control", "no-store")
+    c.json(410, {ok: false, code: "extension_removed", error: "This extension was removed from MistWarp."})
+    return
+  )
+  array versions = publishedVersions(extensionId)
+  for i versions.len (
+    object entry = versions[i].assert(object)
+    if entry.version.toStr() == c.param("version") (
+      string path = storeSourcePath(entry.hash.toStr())
+      if fs.exists(path) (
+        c.setHeader("Content-Type", "application/javascript; charset=utf-8")
+        c.setHeader("Cache-Control", "public, max-age=3600")
+        c.setHeader("X-Content-Type-Options", "nosniff")
+        c.file(path)
+        return
+      )
+    )
+  )
+  c.notFound("extension not found")
+)

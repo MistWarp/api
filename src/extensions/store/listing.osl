@@ -1,0 +1,100 @@
+export {
+  isNewerVersion,
+  readListing
+}
+
+number maxStoreSourceBytes = 1048576
+array builtInBlockIds = ["argument", "boost", "colour", "control", "data", "event", "ev3", "gdxfor", "looks", "makeymakey", "math", "microbit", "motion", "music", "operator", "patching", "pen", "procedures", "sensing", "sound", "text2speech", "translate", "tw", "videosensing", "wedo2"]
+
+def listingText(object body, string key) string (
+  auto value = body[key] ?? ""
+  return if typeof(value) == "string" then value.strip() else ""
+)
+
+def isVersionNumber(string version) boolean (
+  return version.len <= 20 and regex.match("^(0|[1-9][0-9]{0,5})(\\.(0|[1-9][0-9]{0,5})){0,2}$", version)
+)
+
+def isNewerVersion(string candidate, string current) boolean (
+  if current == "" (
+    return true
+  )
+  array left = candidate.split(".")
+  array right = current.split(".")
+  for i 3 (
+    number a = if i <= left.len then left[i].toNum() else 0
+    number b = if i <= right.len then right[i].toNum() else 0
+    if a != b (
+      return a > b
+    )
+  )
+  return false
+)
+
+def isReservedBlockId(string blockId) boolean (
+  string lowered = blockId.toLower()
+  return builtInBlockIds.contains(lowered) or lowered.startsWith("rotur") or lowered.startsWith("mistwarp")
+)
+
+def listingTags(object body) array (
+  array tags = []
+  array raw = (body.tags ?? []).assertElse(array, [])
+  for i raw.len (
+    string tag = normalizeTag(raw[i].toStr())
+    if tag != "" and tags.len < 5 and !tags.contains(tag) (
+      tags.append(tag)
+    )
+  )
+  return tags
+)
+
+def listingError(object listing) string (
+  if listing.name.toStr().len < 2 or listing.name.toStr().len > 60 (
+    return "Give the extension a name of 2 to 60 characters."
+  )
+  if listing.description.toStr().len < 10 or listing.description.toStr().len > 500 (
+    return "Describe the extension in 10 to 500 characters."
+  )
+  if !regex.match("^[A-Za-z0-9]{2,60}$", listing.blockId.toStr()) (
+    return "The extension's ID can only use letters and numbers. It's the id your getInfo() returns."
+  )
+  if !isVersionNumber(listing.version.toStr()) (
+    return "Use a version number like 1, 1.2 or 1.2.3."
+  )
+  if listing.notes.toStr().len > 2000 (
+    return "Keep the release notes under 2,000 characters."
+  )
+  string homepage = listing.homepage.toStr()
+  if homepage != "" and (homepage.len > 300 or !regex.match("^https://[^\\s\"'<>]+$", homepage)) (
+    return "The source link has to be an https address."
+  )
+  string source = listing.source.toStr()
+  if source.strip() == "" (
+    return "Add the extension's JavaScript file."
+  )
+  if source.as<byte[]>.len > maxStoreSourceBytes (
+    return "The file is larger than 1 MB."
+  )
+  if !source.contains(".register") (
+    return "The file never calls Scratch.extensions.register, so it wouldn't add any blocks."
+  )
+  return ""
+)
+
+def readListing(object body, boolean allowReserved) object (
+  object listing = {
+    name: listingText(body, "name"),
+    description: listingText(body, "description"),
+    blockId: listingText(body, "blockId"),
+    version: listingText(body, "version"),
+    notes: listingText(body, "notes"),
+    homepage: listingText(body, "homepage"),
+    tags: listingTags(body),
+    source: if typeof(body.source ?? "") == "string" then body.source ?? "" else ""
+  }
+  string error_ = listingError(listing)
+  if error_ == "" and !allowReserved and isReservedBlockId(listing.blockId.toStr()) (
+    error_ = "MistWarp already uses the ID " ++ listing.blockId.toStr() ++ ". Pick another one."
+  )
+  return {ok: error_ == "", error: error_, listing: listing}
+)
