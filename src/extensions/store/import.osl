@@ -64,13 +64,15 @@ def importVersion(*serve.Context c, object extension, object listing) (
   string source = listing.source.toStr()
   array published = publishedVersions(extensionId)
   if published.len > 0 and published[1].assert(object).hash.toStr() == source.hashSHA256() (
-    listing.version = published[1].assert(object).version
-    answerImport(c, extension, listing, applyVersion(extension, listing), false)
+    object newest = published[1].assert(object)
+    newest.permissions = listing.permissions
+    listing.version = newest.version
+    answerImport(c, extension, listing, putDocument(extensionVersionDocs, newest["_id"].toStr(), newest) and applyVersion(extension, listing), false)
     return
   )
-  string newest = newestPublishedVersion(extensionId)
-  if !isNewerVersion(listing.version.toStr(), newest) (
-    c.badRequest("the file changed, so its version has to be higher than " ++ newest)
+  string newestVersion = newestPublishedVersion(extensionId)
+  if !isNewerVersion(listing.version.toStr(), newestVersion) (
+    c.badRequest("the file changed, so its version has to be higher than " ++ newestVersion)
     return
   )
   if versionInReview(extensionId) (
