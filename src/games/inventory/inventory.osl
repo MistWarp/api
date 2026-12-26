@@ -106,6 +106,17 @@ def gameInventoryUnfiltered(object allowedProject) boolean (
   return allowedProject.getKeys().len == 0
 )
 
+def inventoryItemVisual(object item) object (
+  object visual = (item.visual ?? {}).assertElse(object, {})
+  if (visual.type ?? "").toStr() == "costume" (
+    string assetId = visual.assetId.toStr()
+    string dataFormat = visual.dataFormat.toStr()
+    return {type: "costume", assetId: assetId, dataFormat: dataFormat, url: assetsBaseUrl() ++ "/" ++ assetId ++ "." ++ dataFormat}
+  )
+  string image = (if visual.getKeys().len == 0 then item.image ?? "" else visual.url ?? "").toStr()
+  return {type: "image", url: if image.startsWith("data:image/") then image else ""}
+)
+
 def gameInventoryItemResponse(string globalId, object owned) object (
   object resolved = resolveGlobalGameItem(globalId)
   if !resolved.ok (
@@ -113,13 +124,6 @@ def gameInventoryItemResponse(string globalId, object owned) object (
   )
   object project = resolved.project.assert(object)
   object item = resolved.item.assert(object)
-  object visual = item.visual.assertElse(object, {})
-  if visual.getKeys().len == 0 and item.image.toStr() != "" (
-    visual = {type: "image", url: item.image.toStr()}
-  )
-  if visual.type.toStr() == "costume" (
-    visual.url = assetsBaseUrl() ++ "/" ++ visual.assetId.toStr() ++ "." ++ visual.dataFormat.toStr()
-  )
   return {
     ok: true,
     value: {
@@ -129,7 +133,7 @@ def gameInventoryItemResponse(string globalId, object owned) object (
       originProjectTitle: project.title,
       originOwner: project.owner,
       name: item.name,
-      visual: visual,
+      visual: inventoryItemVisual(item),
       quantity: owned.quantity,
       acquiredAt: owned.acquiredAt,
       updatedAt: owned.updatedAt,

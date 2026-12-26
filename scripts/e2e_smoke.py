@@ -1338,12 +1338,12 @@ def update_flow(server, step, ids):
     patch("patch null tag", {"tags": [None, "Games"]})
     patch("patch tags", {"tags": ["Games", "games", "Puzzle", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]})
     items = [
-        {"id": "Sword", "name": "Sword", "visual": {"type": "image", "url": "https://example.com/s.png"}},
-        {"id": "gem", "name": "Gem", "image": "https://example.com/g.png"},
+        {"id": "Sword", "name": "Sword", "visual": {"type": "image", "url": "data:image/png;base64,AAAB"}},
+        {"id": "gem", "name": "Gem", "image": "data:image/png;base64,AAAC"},
         {"id": "hat", "name": "Hat", "visual": {"type": "costume", "assetId": "abcdefgh12", "dataFormat": "PNG"}, "gameAwardable": False},
         {"id": "pixel", "name": "Pixel", "visual": {"type": "image", "url": "data:image/png;base64,AAAA"}},
     ]
-    product = {"id": "pack", "name": "Pack", "description": "Starter", "price": 10, "grantsItem": "sword", "icon": "https://example.com/i.png"}
+    product = {"id": "pack", "name": "Pack", "description": "Starter", "price": 10, "grantsItem": "sword", "icon": "data:image/png;base64,AAAD"}
     patch("patch product without icon", {"gameItems": items, "gameProducts": [{"id": "plain", "name": "Plain", "price": 1}]})
     patch("patch game items and products", {"gameItems": items, "gameProducts": [product]})
     patch("patch product bad id", {"gameProducts": [dict(product, id="Bad Id")]})
@@ -1351,6 +1351,7 @@ def update_flow(server, step, ids):
     patch("patch product bad name", {"gameProducts": [dict(product, name="")]})
     patch("patch product bad price", {"gameProducts": [dict(product, price=2000)]})
     patch("patch product bad icon", {"gameProducts": [dict(product, icon="ftp://example.com/i.png")]})
+    patch("patch product linked icon", {"gameProducts": [dict(product, icon="https://example.com/i.png")]})
     patch("patch product big icon", {"gameProducts": [dict(product, icon="data:image/png;base64," + "A" * 100001)]})
     patch("patch product bad grant", {"gameProducts": [dict(product, grantsItem="BAD!")]})
     patch("patch product undefined grant", {"gameProducts": [dict(product, grantsItem="ghost")]})
@@ -1358,6 +1359,7 @@ def update_flow(server, step, ids):
     patch("patch item bad id", {"gameItems": [dict(items[0], id="Bad Id")]})
     patch("patch item bad name", {"gameItems": [dict(items[0], name="")]})
     patch("patch item http image", {"gameItems": [dict(items[0], visual={"type": "image", "url": "http://example.com/s.png"})]})
+    patch("patch item linked image", {"gameItems": [dict(items[0], visual={"type": "image", "url": "https://example.com/s.png"})]})
     patch("patch item big data image", {"gameItems": [dict(items[0], visual={"type": "image", "url": "data:image/png;base64," + "A" * 100001})]})
     patch("patch item bad costume", {"gameItems": [dict(items[0], visual={"type": "costume", "assetId": "short", "dataFormat": "png"})]})
     patch("patch item without visual", {"gameItems": [{"id": "plain", "name": "Plain"}]})

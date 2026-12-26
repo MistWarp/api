@@ -220,7 +220,19 @@ def applyGameProducts(object project, object body) Refusal (
   return noRefusal()
 )
 
-def portableItemVisual(object visual) object (
+def hasItemWithImage(object project, string itemId, string image) boolean (
+  array items = (project.gameItems ?? []).assertElse(array, [])
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    object visual = (item.visual ?? {}).assertElse(object, {})
+    if (item.id ?? "").toStr() == itemId and ((visual.url ?? "").toStr() == image or (item.image ?? "").toStr() == image) (
+      return true
+    )
+  )
+  return false
+)
+
+def portableItemVisual(object project, string itemId, object visual) object (
   string visualType = (visual.type ?? "").toStr().toLower().strip()
   if visualType == "image" (
     string itemImage = (visual.url ?? "").toStr().strip()
@@ -230,8 +242,8 @@ def portableItemVisual(object visual) object (
       )
       return {visual: {type: "image", url: itemImage}}
     )
-    if !itemImage.startsWith("https://") or itemImage.len > 500 (
-      return {error: "portable item images must use a short HTTPS URL"}
+    if itemImage == "" or !hasItemWithImage(project, itemId, itemImage) (
+      return {error: "portable item images must be image data URLs"}
     )
     return {visual: {type: "image", url: itemImage}}
   )
@@ -271,7 +283,7 @@ def applyGameItems(object project, object body) Refusal (
     if itemName.len < 1 or itemName.len > 80 (
       return refuse(400, "invalid portable item definition")
     )
-    object cleaned = portableItemVisual(visual)
+    object cleaned = portableItemVisual(project, itemId, visual)
     if cleaned.contains("error") (
       return refuse(400, cleaned.error.toStr())
     )
