@@ -1,0 +1,52 @@
+export {
+  docsByField,
+  docsWithIdContaining,
+  ensureLookupIndexes,
+  trimOldestDocuments
+}
+
+string[] lookupIndexes = ["project_search.ownerKey", "project_search.ownerId", "project_search.remixParent", "project_search.remixRoot", "project_playtime.userId", "project_playtime.username", "diagnostics.projectId", "releases.projectId", "project_reviews.projectId"]
+
+def lookupPath(string field) string (
+  return "'$.\"" ++ field ++ "\"'"
+)
+
+def lookupWhere(string field) string (
+  return "json_type(_data, " ++ lookupPath(field) ++ ") = 'text' AND json_extract(_data, " ++ lookupPath(field) ++ ") = ?"
+)
+
+def newestOrder(string field) string (
+  return if field == "" then " ORDER BY rowid" else " ORDER BY json_extract(_data, " ++ lookupPath(field) ++ ") DESC, rowid"
+)
+
+def parsedDocuments(object[] rows) array (
+  array documents = []
+  for i rows.len (
+    documents.append(json.parse(rows[i]["_data"].toStr(), {type: "object"}).unwrap())
+  )
+  return documents
+)
+
+def ensureLookupIndexes(*db.DB database) boolean (
+  for i lookupIndexes.len (
+    string[] parts = lookupIndexes[i].split(".")
+    void database.exec("CREATE INDEX IF NOT EXISTS coll_" ++ parts[1] ++ "_" ++ parts[2] ++ " ON coll_" ++ parts[1] ++ " (json_extract(_data, " ++ lookupPath(parts[2]) ++ "))") catch (err) (
+      log "WARNING: could not index " ++ lookupIndexes[i] ++ ": " ++ err.toStr()
+    )
+  )
+  return true
+)
+
+def docsByField(*db.DB database, string table, string field, string value, string newestBy, number limit) array (
+  string query = "SELECT _data FROM coll_" ++ table ++ " WHERE " ++ lookupWhere(field) ++ newestOrder(newestBy) ++ " LIMIT " ++ limit.toInt().toStr()
+  return parsedDocuments(database.queryMap(query, value))
+)
+
+def docsWithIdContaining(*db.DB database, string table, string part) array (
+  return parsedDocuments(database.queryMap("SELECT _data FROM coll_" ++ table ++ " WHERE instr(_id, ?) > 0 ORDER BY rowid", part))
+)
+
+def trimOldestDocuments(*db.DB database, string table, string field, string value, number keep, number most) boolean (
+  string newest = "SELECT _id FROM coll_" ++ table ++ " WHERE " ++ lookupWhere(field) ++ newestOrder("created") ++ " LIMIT " ++ most.toInt().toStr() ++ " OFFSET " ++ keep.toInt().toStr()
+  return database.exec("DELETE FROM coll_" ++ table ++ " WHERE _id IN (" ++ newest ++ ")", value)
+)

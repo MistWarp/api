@@ -76,6 +76,17 @@ def handleGetUser(*serve.Context c) (
   })
 )
 
+def sharedProjectCount(string ownerKey) number (
+  array owned = docsByField(communityDb, "project_search", "ownerKey", ownerKey, "", -1)
+  number total = 0
+  for i owned.len (
+    if (owned[i].assert(object).shared ?? false) == true (
+      total += 1
+    )
+  )
+  return total
+)
+
 def handleSearchUsers(*serve.Context c) (
   string q = normalizeUsername((c.query("q") ?? ""))
   if q == "" (
@@ -83,8 +94,9 @@ def handleSearchUsers(*serve.Context c) (
     return
   )
   number limit = clampNumber(c.queryInt("limit", 8), 1, 50)
-  number total = profileSearchDocs.where("usernameKey", "contains", q).count()
-  array found = profileSearchDocs.where("usernameKey", "contains", q).limit(200).all()
+  array matching = profileSearchDocs.where("usernameKey", "contains", q).all()
+  number total = matching.len
+  array found = paginate(matching, 0, 200)
   array ranked = []
   for i found.len (
     object profile = found[i].assert(object)
@@ -107,7 +119,7 @@ def handleSearchUsers(*serve.Context c) (
   for i page.len (
     object row = page[i].assert(object)
     object profile = row.profile.assert(object)
-    number projectCount = projectSearchDocs.where("ownerKey", "==", profile.usernameKey).where("shared", "==", true).count()
+    number projectCount = sharedProjectCount(profile.usernameKey.toStr())
     matches.append({username: profile.username, followers: followerCounts[normalizeUsername(profile.username.toStr())], projects: projectCount})
   )
   c.json(200, {ok: true, users: matches, total: total})

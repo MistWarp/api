@@ -1,12 +1,28 @@
 export {
-  sharedIndexEntries,
-  sharedProjectsCache
+  forgetSharedProjects,
+  listedForEveryone,
+  sharedIndexEntries
 }
 
 // osl-disable-next-line OSL-UNTYPED-GLOBAL
 auto sharedProjectsCache = cache.new({capacity: 2, ttl: 60000})
 
+def listedForEveryone(object entry) boolean (
+  return (entry.shared ?? false) == true and (entry.visibility ?? "").toStr() == "public"
+)
+
+def forgetSharedProjects() (
+  sync.lock("shared-projects")
+  defer sync.unlock("shared-projects")
+  sharedProjectsCache.delete("projects")
+)
+
 def sharedIndexEntries() array (
+  if sharedProjectsCache.has("projects") (
+    return sharedProjectsCache.get("projects").assert(array)
+  )
+  sync.lock("shared-projects")
+  defer sync.unlock("shared-projects")
   if sharedProjectsCache.has("projects") (
     return sharedProjectsCache.get("projects").assert(array)
   )
