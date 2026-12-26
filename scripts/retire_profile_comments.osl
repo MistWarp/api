@@ -1,0 +1,28 @@
+import "std:process"
+import "std:db"
+import "std:fs"
+import "std:env"
+
+string verified = env.get("ROTUR_PROFILE_IMPORT_VERIFIED", "") catch (err) (
+  log err
+  process.exit(1)
+)
+if verified == "yes" (
+  array files = fs.readDir("data/comments").unwrap()
+  for i files.len (
+    string name = files[i].toStr()
+    if name.startsWith("profile-") and (name.endsWith(".jsonl") or name.endsWith(".json")) (
+      log "Move the originals to the private cutover archive first"
+      process.exit(1)
+    )
+  )
+  *db.DB database = db.open("data/community.db").unwrap()
+  *db.Collection records = database.collection("comment_index").unwrap()
+  array entries = records.all().unwrap()
+  for i entries.len (
+    object entry = entries[i].assert(object)
+    if entry.key.toStr().startsWith("profile-") (
+      void records.deleteOne({_id: entry["_id"]}).unwrap()
+    )
+  )
+)
