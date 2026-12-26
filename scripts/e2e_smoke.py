@@ -66,6 +66,7 @@ CHECK_STEPS.add("exposure checks")
 CHECK_STEPS.add("tagged create checks")
 CHECK_STEPS.add("AI disclosure checks")
 CHECK_STEPS.add("build kind checks")
+CHECK_STEPS.add("player sound checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -184,6 +185,88 @@ def ai_disclosure_checks(server):
     path = "/v1/projects/" + project_id
     server.call("DELETE", path, "sam")
     return project_id, results
+
+
+def player_sound_checks(server):
+    def project(project_id):
+        return server.call("GET", "/v1/projects/" + project_id, "sam")[1].get("project", {})
+
+    def add(source, copy, who="mist"):
+        return server.form("/v1/admin/player-sounds", who, {"source": source}, {"sound": copy})[0]
+
+    def make(title):
+        content = project_with_costumes([])
+        content["targets"][0]["sounds"] = [{"name": "song", "assetId": source, "md5ext": source + ".wav", "dataFormat": "wav", "rate": 48000, "sampleCount": 60000}]
+        project_id = server.call("POST", "/v1/projects", "sam", {"title": title})[1].get("id", "")
+        server.upload(project_id, "sam", sb3_archive(content, {source + ".wav": wav}))
+        return project_id
+
+    def purge(project_id):
+        server.call("DELETE", "/v1/projects/" + project_id, "sam")
+        return server.call("DELETE", "/v1/trash/" + project_id, "sam")[0]
+
+    def copies_survive_visits():
+        waves = [b"RIFF" + bytes([number]) * 4000 for number in range(20)]
+        names = [hashlib.md5(data).hexdigest() for data in waves]
+        content = project_with_costumes([])
+        content["targets"][0]["sounds"] = [{"name": name, "assetId": name, "md5ext": name + ".wav", "dataFormat": "wav", "rate": 48000, "sampleCount": 2000} for name in names]
+        project_id = server.call("POST", "/v1/projects", "sam", {"title": "Many songs"})[1].get("id", "")
+        server.upload(project_id, "sam", sb3_archive(content, {name + ".wav": data for name, data in zip(names, waves)}))
+        added = threading.Event()
+
+        def visit():
+            while not added.is_set():
+                server.call("GET", "/v1/projects/" + first, "sam")
+
+        visitors = [threading.Thread(target=visit) for _ in range(2)]
+        for visitor in visitors:
+            visitor.start()
+        for name in names:
+            add(name, b"OggS " + name.encode())
+        added.set()
+        for visitor in visitors:
+            visitor.join()
+        kept = len(project(project_id).get("playerSounds", {}))
+        return purge(project_id) == 200 and kept == len(names)
+
+    wav = b"RIFF" + b"smoke song" * 12000
+    source = hashlib.md5(wav).hexdigest()
+    opus = b"OggS smoke copy"
+    copy = hashlib.md5(opus).hexdigest()
+    blob = "/blobs/assets/" + copy + ".ogg"
+    first, second = make("Song"), make("Same song")
+    results = {
+        "no copy, no list": "playerSounds" not in project(first),
+        "the song waits for a copy": {"source": source, "bytes": len(wav)} in server.call("GET", "/v1/admin/player-sounds", "mist")[1].get("waiting", []),
+        "only admins see the list": server.call("GET", "/v1/admin/player-sounds", "sam")[0] == 403,
+        "only admins add copies": add(source, opus, "sam") == 403,
+        "only admins turn copies off": server.call("PATCH", "/v1/admin/player-sounds", "sam", {"enabled": False})[0] == 403,
+        "a copy of an unknown sound is refused": add("0" * 32, opus) == 400,
+        "a copy that is not Ogg is refused": add(source, b"RIFF nope") == 400,
+        "a copy is added": add(source, opus) == 201,
+        "adding it again is fine": add(source, opus) == 201,
+        "the project lists its copy": project(first).get("playerSounds") == {source: copy},
+        "every project with the song lists it": project(second).get("playerSounds") == {source: copy},
+        "the copy can be fetched": server.call("GET", blob)[1].get("sha256") == hashlib.sha256(opus).hexdigest(),
+        "the song itself is unchanged": server.call("GET", "/blobs/assets/" + source + ".wav")[1].get("sha256") == hashlib.sha256(wav).hexdigest(),
+        "nothing waits any more": server.call("GET", "/v1/admin/player-sounds", "mist")[1].get("waiting") == [],
+        "a bad switch is refused": server.call("PATCH", "/v1/admin/player-sounds", "mist", {"enabled": "no"})[0] == 400,
+    }
+    server.call("PATCH", "/v1/admin/player-sounds", "mist", {"enabled": False})
+    results["copies can be turned off"] = "playerSounds" not in project(first)
+    server.call("PATCH", "/v1/admin/player-sounds", "mist", {"enabled": True})
+    results["and on again"] = project(first).get("playerSounds") == {source: copy}
+    better = b"OggS better smoke copy"
+    better_blob = "/blobs/assets/" + hashlib.md5(better).hexdigest() + ".ogg"
+    results["a copy can be replaced"] = add(source, better) == 201 and server.call("GET", better_blob)[0] == 200
+    results["the replaced copy is deleted"] = server.call("GET", blob)[0] == 404
+    results["replacing it back works"] = add(source, opus) == 201 and server.call("GET", better_blob)[0] == 404
+    results["no copy is lost while people visit"] = copies_survive_visits()
+    results["one project goes"] = purge(first) == 200
+    results["the other keeps the copy"] = project(second).get("playerSounds") == {source: copy} and server.call("GET", blob)[0] == 200
+    results["the last project goes"] = purge(second) == 200
+    results["and takes the copy along"] = server.call("GET", blob)[0] == 404 and server.call("GET", "/v1/admin/player-sounds", "mist")[1].get("copies") == 0
+    return (first, second), results
 
 
 def build_kind_checks(server):
@@ -975,6 +1058,10 @@ def upload_flow(server, step, ids, steps):
     build_project, build_results = build_kind_checks(server)
     ids[build_project] = "<build>"
     steps.append({"step": "build kind checks", "status": 0, "body": build_results})
+    song_projects, song_results = player_sound_checks(server)
+    for index, song_project in enumerate(song_projects):
+        ids[song_project] = "<song %d>" % index
+    steps.append({"step": "player sound checks", "status": 0, "body": song_results})
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})

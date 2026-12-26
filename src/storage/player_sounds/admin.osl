@@ -1,0 +1,71 @@
+export {
+  handleAddPlayerSound,
+  handleListPlayerSounds,
+  handleSetPlayerSounds
+}
+
+def handleListPlayerSounds(*serve.Context c) (
+  object sounds = loadPlayerSounds()
+  object copies = sounds.copies.assert(object)
+  c.json(200, {
+    ok: true,
+    enabled: sounds.enabled,
+    copies: copies.len,
+    waiting: playerSoundsWaiting(loadAssetsIndex().assets.assertElse(object, {}), copies)
+  })
+)
+
+def handleSetPlayerSounds(*serve.Context c) (
+  object body = requestJSON(c)
+  if typeof(body.enabled) != "boolean" (
+    c.badRequest("enabled must be true or false")
+    return
+  )
+  sync.lock("player-sounds")
+  defer sync.unlock("player-sounds")
+  object sounds = loadPlayerSounds()
+  if !savePlayerSounds({enabled: body.enabled, copies: sounds.copies}) (
+    c.internalError("could not save the player sounds")
+    return
+  )
+  c.json(200, {ok: true, enabled: body.enabled})
+)
+
+def handleAddPlayerSound(*serve.Context c) (
+  auto fileResult = c.formFile("sound")
+  if fileResult.isErr() (
+    c.badRequest("missing sound file")
+    return
+  )
+  object file = fileResult.unwrap()
+  string source = (c.formValue("source") ?? "")
+  string content = file.data.toStr()
+  sync.lock("player-sounds")
+  defer sync.unlock("player-sounds")
+  string refusal = playerSoundRefusal(source, loadAssetsIndex().assets.assertElse(object, {}), content, file.size.toNum())
+  if refusal != "" (
+    c.badRequest(refusal)
+    return
+  )
+  string copy = content.hashMD5()
+  if !stageR2Blob(assetObjectKey(copy ++ ".ogg"), file.data, contentTypeForExt("ogg"), "") (
+    c.internalError("could not store the copy")
+    return
+  )
+  object sounds = loadPlayerSounds()
+  object existing = sounds.copies.assert(object)
+  object copies = {}
+  for key of existing (
+    copies[key] = existing[key]
+  )
+  string replaced = (copies[source] ?? "").toStr()
+  copies[source] = copy
+  if !savePlayerSounds({enabled: sounds.enabled, copies: copies}) (
+    c.internalError("could not save the player sounds")
+    return
+  )
+  if isUnusedCopy(replaced, copies, loadAssetsIndex().assets.assertElse(object, {})) (
+    r2Remove(assetObjectKey(replaced ++ ".ogg"))
+  )
+  c.json(201, {ok: true, source: source, copy: copy})
+)

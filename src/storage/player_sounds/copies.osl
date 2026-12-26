@@ -1,0 +1,71 @@
+export {
+  forgetPlayerSounds,
+  loadPlayerSounds,
+  playerSoundsFor,
+  savePlayerSounds
+}
+
+string playerSoundsFile = "data/player-sounds.json"
+*cache.Cache playerSoundsCache = cache.new({capacity: 1, ttl: 600000})
+
+def loadPlayerSounds() object (
+  if playerSoundsCache.has("sounds") (
+    return playerSoundsCache.get("sounds").assert(object)
+  )
+  sync.lock("player-sounds-file")
+  defer sync.unlock("player-sounds-file")
+  if playerSoundsCache.has("sounds") (
+    return playerSoundsCache.get("sounds").assert(object)
+  )
+  auto res = readFile(playerSoundsFile)
+  if !res.ok and fs.exists(playerSoundsFile) (
+    throw "could not read the player sounds"
+  )
+  object stored = if res.ok then res.data.assert(object) else {}
+  object sounds = {
+    enabled: (stored.enabled ?? true) != false,
+    copies: (stored.copies ?? {}).assertElse(object, {})
+  }
+  playerSoundsCache.set("sounds", sounds)
+  return sounds
+)
+
+def savePlayerSounds(object sounds) boolean (
+  sync.lock("player-sounds-file")
+  defer sync.unlock("player-sounds-file")
+  if !writeFile(playerSoundsFile, sounds) (
+    playerSoundsCache.delete("sounds")
+    return false
+  )
+  playerSoundsCache.set("sounds", sounds)
+  return true
+)
+
+def forgetPlayerSounds(array removedAssets) (
+  object sounds = loadPlayerSounds()
+  object removed = {}
+  for i removedAssets.len (
+    removed[removedAssets[i].toStr()] = true
+  )
+  object copies = sounds.copies.assert(object)
+  object remaining = {}
+  boolean changed = false
+  for source of copies (
+    if removed.contains(source ++ ".wav") (
+      changed = true
+    ) else (
+      remaining[source] = copies[source]
+    )
+  )
+  if changed (
+    void savePlayerSounds({enabled: sounds.enabled, copies: remaining})
+  )
+)
+
+def playerSoundsFor(object project) object (
+  object sounds = try(loadPlayerSounds()).unwrapOr({enabled: false, copies: {}})
+  if sounds.enabled != true or sounds.copies.len == 0 (
+    return {}
+  )
+  return projectPlayerSounds((project.assets ?? []).assertElse(array, []), sounds.copies.assert(object), pendingR2UploadKeys())
+)

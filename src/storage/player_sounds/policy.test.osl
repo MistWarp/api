@@ -1,0 +1,56 @@
+import "std:testing"
+import "std:regex"
+import "./policy.osl"
+
+string songId = "a" * 32
+string effectId = "b" * 32
+string songCopy = "c" * 32
+string effectCopy = "d" * 32
+string song = songId ++ ".wav"
+string effect = effectId ++ ".wav"
+string cat = "e" * 32 ++ ".svg"
+object copies = {}
+copies[songId] = songCopy
+copies[effectId] = effectCopy
+string[boolean] nothingPending = {}
+string[boolean] songPending = {}
+songPending["assets/" ++ songCopy ++ ".ogg"] = true
+
+object songOnly = {}
+songOnly[songId] = songCopy
+testing.equal(projectPlayerSounds([song, cat], copies, nothingPending), songOnly, "a project lists the copies of its own sounds")
+testing.equal(projectPlayerSounds([song], copies, songPending), {}, "a copy that has not reached R2 is not offered")
+testing.equal(projectPlayerSounds([songId ++ ".mp3"], copies, nothingPending), {}, "only WAV sounds have copies")
+
+object sizes = {}
+sizes[song] = 5000000
+sizes[effect] = 200000
+sizes["f" * 32 ++ ".wav"] = 102399
+sizes[cat] = 900000
+testing.equal(playerSoundsWaiting(sizes, songOnly), [{source: effectId, bytes: 200000}], "large WAV sounds without a copy are waiting")
+testing.equal(playerSoundsWaiting(sizes, {}).len, 2, "small sounds and costumes never wait")
+
+testing.equal(playerSoundRefusal(songId, sizes, "OggS data", 1000), "", "a smaller Ogg copy of a stored sound is accepted")
+testing.assert(playerSoundRefusal("0" * 32, sizes, "OggS data", 1000) != "", "a sound the server does not have is refused")
+testing.assert(playerSoundRefusal("../" ++ songId, sizes, "OggS data", 1000) != "", "an odd sound name is refused")
+testing.assert(playerSoundRefusal(songId, sizes, "RIFF data", 1000) != "", "a copy that is not Ogg is refused")
+testing.assert(playerSoundRefusal(songId, sizes, "OggS data", 5000000) != "", "a copy that saves nothing is refused")
+
+object none = {}
+object songUsed = {}
+songUsed[song] = true
+object copyUsed = {}
+copyUsed[songCopy ++ ".ogg"] = true
+array removed = removableAssets([song, cat], none, copies)
+testing.assert(removed.len == 3 and removed.contains(song) and removed.contains(cat) and removed.contains(songCopy ++ ".ogg"), "a sound takes its copy with it")
+testing.equal(removableAssets([song], songUsed, copies), [], "a sound another project uses stays, with its copy")
+testing.equal(removableAssets([song], copyUsed, copies), [song], "a copy another project uses as its own sound stays")
+testing.equal(removableAssets([songCopy ++ ".ogg"], none, copies), [], "a project's own Opus sound stays while it is the copy of a stored WAV")
+testing.equal(removableAssets([cat], none, copies), [cat], "copies of sounds that are not leaving are left alone")
+
+testing.assert(isUnusedCopy("0" * 32, copies, sizes), "a replaced copy nothing lists can go")
+testing.assert(!isUnusedCopy(songCopy, copies, sizes), "a copy still listed for a sound stays")
+object ownOgg = {}
+ownOgg["0" * 32 ++ ".ogg"] = 5000
+testing.assert(!isUnusedCopy("0" * 32, copies, ownOgg), "a replaced copy that is also a project's own sound stays")
+testing.assert(!isUnusedCopy("", copies, sizes), "a first copy replaces nothing")
