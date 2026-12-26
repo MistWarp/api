@@ -6,6 +6,7 @@ export {
 
 number reviewLeaseMs = 3600000
 number longestRetryMs = 21600000
+number maxReviewAttempts = 8
 
 def requireExtensionReviewer(*serve.Context c) (
   string given = (c.header("X-Extension-Reviewer-Key") ?? "")
@@ -38,8 +39,15 @@ def nextReview() object (
 def claimReview() object (
   sync.lock("extension-reviews")
   defer sync.unlock("extension-reviews")
-  object entry = nextReview()
-  if entry.len == 0 (
+  object found = nextReview()
+  if found.len == 0 (
+    return {}
+  )
+  string extensionId = found.extensionId.toStr()
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object entry = extensionVersionDocs.findById(found["_id"].toStr()).unwrap() ?? {}
+  if entry.len == 0 or (entry.status.toStr() != "queued" and entry.status.toStr() != "reviewing") (
     return {}
   )
   entry.status = "reviewing"
@@ -60,6 +68,7 @@ def handleClaimExtensionReview(*serve.Context c) (
   c.json(200, {ok: true, review: {
     id: entry["_id"],
     claim: entry.claim,
+    author: entry.authorId,
     attempts: entry.attempts,
     source: readStoreSource(entry.submittedHash.toStr()),
     previous: previous,
@@ -70,7 +79,7 @@ def handleClaimExtensionReview(*serve.Context c) (
 def handleDecideExtensionReview(*serve.Context c) (
   object body = requestJSON(c)
   string outcome = (body.outcome ?? "").toStr()
-  if outcome != "published" and outcome != "denied" and outcome != "retry" (
+  if outcome != "published" and outcome != "denied" and outcome != "retry" and outcome != "later" (
     c.badRequest("invalid outcome")
     return
   )
@@ -87,10 +96,14 @@ def handleDecideExtensionReview(*serve.Context c) (
     return
   )
   entry.delete("claim")
-  if outcome == "retry" (
+  if outcome == "retry" and entry.attempts.toNum() + 1 >= maxReviewAttempts (
+    answerDecision(c, denyVersion(entry, "The review couldn't be finished. Send it again, and split the code up if it is very large."), "denied")
+    return
+  )
+  if outcome == "retry" or outcome == "later" (
     entry.status = "queued"
-    entry.attempts += 1
-    entry.retryAt = timestamp + clampNumber(300000 * (2 ^ clampNumber(entry.attempts, 1, 10)), 0, longestRetryMs)
+    entry.attempts += if outcome == "retry" then 1 else 0
+    entry.retryAt = timestamp + if outcome == "later" then longestRetryMs else clampNumber(300000 * (2 ^ clampNumber(entry.attempts, 1, 10)), 0, longestRetryMs)
     entry.retryReason = (body.reason ?? "").toStr()
     answerDecision(c, putDocument(extensionVersionDocs, entry["_id"].toStr(), entry), "queued")
     return

@@ -3,15 +3,35 @@ export {
   handleRemoveExtension,
   handleRestoreExtension,
   handleShowExtension,
-  handleVoteExtension
+  handleVoteExtension,
+  saveVote,
+  withdrawPendingVersions
 }
+
+def saveVote(string extensionId, string userId, boolean wanted) number (
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  string voteId = extensionId ++ ":" ++ userId
+  if wanted (
+    if !putDocument(extensionVoteDocs, voteId, {extensionId: extensionId, userId: userId, created: timestamp}) (
+      return 0 - 1
+    )
+  ) else (
+    void extensionVoteDocs.deleteOne({_id: voteId})
+  )
+  object extension = extensionById(extensionId)
+  if extension.len == 0 (
+    return 0
+  )
+  number votes = extensionVoteDocs.where("extensionId", "==", extensionId).count()
+  extension.votes = votes
+  return if putDocument(extensionDocs, extensionId, extension) then votes else 0 - 1
+)
 
 def handleVoteExtension(*serve.Context c) (
   string extensionId = c.param("id")
   string userId = contextString(c, "userId")
   boolean wanted = requestJSON(c).vote == true
-  sync.lock(extensionLock(extensionId))
-  defer sync.unlock(extensionLock(extensionId))
   object extension = extensionById(extensionId)
   if extension.len == 0 or extension.status.toStr() != "published" (
     c.notFound("extension not found")
@@ -21,18 +41,8 @@ def handleVoteExtension(*serve.Context c) (
     c.badRequest("You can't vote for your own extension.")
     return
   )
-  string voteId = extensionId ++ ":" ++ userId
-  if wanted (
-    if !putDocument(extensionVoteDocs, voteId, {extensionId: extensionId, userId: userId, created: timestamp}) (
-      c.internalError("could not save the vote")
-      return
-    )
-  ) else (
-    void extensionVoteDocs.deleteOne({_id: voteId})
-  )
-  number votes = extensionVoteDocs.where("extensionId", "==", extensionId).count()
-  extension.votes = votes
-  if !putDocument(extensionDocs, extensionId, extension) (
+  number votes = saveVote(extensionId, userId, wanted)
+  if votes < 0 (
     c.internalError("could not save the vote")
     return
   )
@@ -118,9 +128,9 @@ def handleRemoveExtension(*serve.Context c) (
     return
   )
   number affected = 0
-  array versions = publishedVersions(extensionId)
-  for i versions.len (
-    object unshared = unshareProjectsUsingUrl(storeSourceUrl(extensionId, versions[i].assert(object).version.toStr()))
+  array urls = extensionAddresses(extension)
+  for i urls.len (
+    object unshared = unshareProjectsUsingUrl(urls[i].toStr())
     affected += unshared.affected.toNum()
     if !unshared.ok (
       c.internalError("could not unshare every affected project")
@@ -139,6 +149,9 @@ def markRemoved(*serve.Context c, string extensionId, string reason) object (
     c.notFound("extension not found")
     return {}
   )
+  if extension.status.toStr() != "removed" (
+    extension.removedStatus = extension.status
+  )
   extension.removedReason = reason
   if !saveExtensionStatus(c, extension, "removed") (
     return {}
@@ -155,8 +168,9 @@ def handleRestoreExtension(*serve.Context c) (
     c.notFound("extension not found")
     return
   )
+  string status = (extension.removedStatus ?? "published").toStr()
   extension.delete("removedReason")
-  string status = if extension.version.toStr() == "" then "pending" else "published"
+  extension.delete("removedStatus")
   if saveExtensionStatus(c, extension, status) (
     c.json(200, {ok: true, status: status})
   )

@@ -55,5 +55,5 @@ test('one review finding harm, manipulation or a failure is enough to stop it', 
 test('files that cannot work are denied without paying for a review', async () => {
     const never = () => assert.fail('no review should run');
     assert.match((await check({source: 'let a = ;', listing: LISTING}, never)).reason, /not valid JavaScript/);
-    assert.match((await check({source: SOURCE, listing: {...LISTING, id: 'other'}}, never)).reason, /never uses the ID other/);
+    assert.match((await check({source: SOURCE, listing: {...LISTING, id: 'other'}}, never)).reason, /uses the ID clock, but you entered other/);
 });

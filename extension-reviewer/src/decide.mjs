@@ -11,7 +11,7 @@ const decide = ({scan, review, wantsFullAccess}) => {
     if (judge.ok && judge.triesToInfluenceReview) return deny('The submission contains text aimed at its review.');
     if (judge.ok && judge.verdict === 'deny') return deny(judge.noteToAuthor || judge.behaviour);
     if (blind.ok && blind.verdict === 'harmful') return deny(blind.reason);
-    if (results.some(result => !result.ok && result.spent)) return deny('The extension is too large or complex to review in full.');
+    if (results.some(result => !result.ok && result.spent)) return deny('The code could not be reviewed in full. It is too large, too complex, or something in it made the review stop.');
     if (results.some(result => !result.ok)) return {outcome: 'retry', why: results.find(result => !result.ok).reason};
     if (blocking(judge) || blocking(blind)) return deny((blocking(judge) || blocking(blind)).issue);
     if (judge.verdict !== 'approve') return deny(judge.noteToAuthor || 'Part of the code could not be understood.');

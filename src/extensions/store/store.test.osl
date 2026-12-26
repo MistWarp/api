@@ -14,6 +14,7 @@ import "../../http/request_body.osl"
 import "../../core/utils.osl"
 import "../reviews/publish.osl"
 import "../reviews/queue.osl"
+import "./accounts.osl"
 import "./browse.osl"
 import "./import.osl"
 import "./listing.osl"
@@ -229,6 +230,57 @@ mine.source = "Scratch.extensions.register(2)"
 testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "a changed file needs a higher version")
 mine.version = "6.1"
 testing.assert(call("POST", "/admin/store/extensions", "mist", mine).extension.version == "6.1", "a higher version becomes the newest")
+mine.version = "6.2"
+mine.source = "Scratch.extensions.register(3)"
+mine.legacyUrls = ["https://extensions.mistium.com/files/Mist's Utils.js"]
+testing.assert(call("POST", "/admin/store/extensions", "mist", mine).extension.id == "mist-s-utils" and extensionById("mist-s-utils").legacyUrls.len == 3, "a file that moved folders stays the same extension")
+
+object update = listingNamed("Mist's Utils", "mistsutils", "6.5")
+testing.assert(call("POST", "/extensions/mist-s-utils/versions", "mist", update).httpStatus == 201, "an imported extension can be updated on the site")
+mine.version = "7"
+mine.source = "Scratch.extensions.register(4)"
+testing.assert(call("POST", "/admin/store/extensions", "mist", mine).code == "in_review", "an import waits for a version in review")
+void putDocument(extensionVersionDocs, "xseven", {extensionId: "mist-s-utils", authorId: "u_mist", version: "7", status: "published", hash: "", created: timestamp})
+while call("POST", "/extension-reviews", "reviewer", {}).review != null (
+)
+array claimed = extensionVersionDocs.where("extensionId", "==", "mist-s-utils").all()
+for i claimed.len (
+  object entry = claimed[i].assert(object)
+  if entry.status.toStr() == "reviewing" (
+    testing.assert(call("POST", "/extension-reviews/" ++ entry["_id"].toStr(), "reviewer", {claim: entry.claim, outcome: "published", source: code}).status == "denied", "an older version never replaces a newer one")
+  )
+)
+testing.assert(extensionById("mist-s-utils").version == "6.2", "the listing doesn't go back")
+
+object theirs = listingNamed("Clock copy", "clock", "1")
+theirs.owner = "mist"
+theirs.legacyUrls = ["https://extensions.mistium.com/files/Clock.js"]
+testing.assert(call("POST", "/admin/store/extensions", "mist", theirs).code == "id_taken", "an import can't take somebody's ID")
+
+unshared = []
+void call("POST", "/extensions/mist-s-utils/hide", "mist", {})
+void call("POST", "/admin/store/extensions/mist-s-utils/remove", "mist", {reason: "Test"})
+testing.assert(unshared.contains("https://extensions.mistium.com/files/Mist's Utils.js") and storeExtensionRemoved("https://extensions.mistium.com/files/Mist's Utils.js") and !storeExtensionRemoved("https://extensions.mistium.com/files/Other.js"), "removing an import also blocks its old addresses")
+testing.assert(call("POST", "/admin/store/extensions/mist-s-utils/restore", "mist", {}).status == "unlisted", "restoring it keeps it hidden")
+
+object stuck = call("POST", "/extensions", "zoe", listingNamed("Stuck", "stuck", "1"))
+testing.assert(stuck.httpStatus == 201, "another extension can be sent")
+object last = {}
+for i 8 (
+  object queued = extensionVersionDocs.findOne({extensionId: "stuck"}).unwrap()
+  queued.retryAt = 0
+  void putDocument(extensionVersionDocs, queued["_id"].toStr(), queued)
+  last = reviewNext(if i == 1 then "later" else "retry", "")
+)
+testing.assert(last.status == "queued" and extensionById("stuck").status == "pending", "waiting for the budget doesn't count as an attempt")
+object queuedLast = extensionVersionDocs.findOne({extensionId: "stuck"}).unwrap()
+queuedLast.retryAt = 0
+void putDocument(extensionVersionDocs, queuedLast["_id"].toStr(), queuedLast)
+testing.assert(reviewNext("retry", "").status == "denied", "a review that never finishes ends")
+
+void call("POST", "/extensions/clock/vote", "bob", {vote: true})
+purgeUserExtensions("u_bob")
+testing.assert(extensionById("clock").votes == 0 and extensionById("bob-s").author == "Deleted User" and extensionById("bob-s").status == "withdrawn", "deleting an account takes its votes and name away")
 mine.owner = "nobody"
 testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "an import needs a real owner")
 

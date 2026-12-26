@@ -1,7 +1,7 @@
 export {
+  applyVersion,
   denyVersion,
-  publishReviewedVersion,
-  publishVersion
+  publishReviewedVersion
 }
 
 def notifyAuthor(object entry, string outcome) (
@@ -19,6 +19,21 @@ def denyVersion(object entry, string reason) boolean (
   return true
 )
 
+def applyVersion(object extension, object entry) boolean (
+  array copied = ["name", "description", "tags", "homepage", "summary", "permissions", "version"]
+  for i copied.len (
+    string key = copied[i].toStr()
+    if entry.contains(key) (
+      extension[key] = entry[key]
+    )
+  )
+  extension.updated = entry.decided ?? extension.updated
+  if extension.status.toStr() == "pending" (
+    extension.status = "published"
+  )
+  return putDocument(extensionDocs, extension["_id"].toStr(), extension)
+)
+
 def publishVersion(object extension, object entry, string source) boolean (
   string hash = saveStoreSource(source)
   if hash == "" (
@@ -29,21 +44,7 @@ def publishVersion(object extension, object entry, string source) boolean (
   entry.bytes = source.as<byte[]>.len
   entry.reason = ""
   entry.decided = timestamp
-  if !putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) (
-    return false
-  )
-  array copied = ["name", "description", "tags", "homepage", "summary", "permissions", "version"]
-  for i copied.len (
-    string key = copied[i].toStr()
-    if entry.contains(key) (
-      extension[key] = entry[key]
-    )
-  )
-  extension.updated = timestamp
-  if extension.status.toStr() == "pending" (
-    extension.status = "published"
-  )
-  return putDocument(extensionDocs, extension["_id"].toStr(), extension)
+  return putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) and applyVersion(extension, entry)
 )
 
 def publishReviewedVersion(object entry, string source) string (
@@ -57,7 +58,11 @@ def publishReviewedVersion(object entry, string source) string (
     entry.decided = timestamp
     return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then "withdrawn" else ""
   )
-  if extensionBlockIdTaken(extension.blockId.toStr(), extension.authorId.toStr()) (
+  string newest = newestPublishedVersion(extensionId)
+  if !isNewerVersion(entry.version.toStr(), newest) (
+    return if denyVersion(entry, "Version " ++ newest ++ " was published while this one was waiting.") then "denied" else ""
+  )
+  if newest == "" and extensionBlockIdTaken(extension.blockId.toStr(), extension.authorId.toStr()) (
     string taken = "Another extension already uses the ID " ++ extension.blockId.toStr() ++ "."
     return if denyVersion(entry, taken) then "denied" else ""
   )

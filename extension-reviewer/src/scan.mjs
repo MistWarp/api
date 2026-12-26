@@ -18,6 +18,8 @@ const MEMBER_CAPABILITIES = {
     postMessage: 'messaging'
 };
 
+const CAPABILITIES = [...new Set([...Object.values(GLOBAL_CAPABILITIES), ...Object.values(MEMBER_CAPABILITIES), 'hidden-global-access'])];
+
 const scan = source => {
     const bytes = Buffer.byteLength(source);
     if (bytes > MAX_BYTES) return {ok: false, reason: 'The file is larger than 1 MB.'};
@@ -26,6 +28,7 @@ const scan = source => {
     try {
         ast = parse(source, {sourceType: 'unambiguous', allowReturnOutsideFunction: true});
     } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
         return {ok: false, reason: `The file is not valid JavaScript: ${error.message}`};
     }
     const capabilities = {};
@@ -43,6 +46,13 @@ const scan = source => {
             const key = parent && (parent.type === 'ObjectProperty' || parent.type.endsWith('Method')) && parent.key === node && !parent.computed;
             if (!property && !key) note(GLOBAL_CAPABILITIES[node.name], node);
             else if (property && ['window', 'globalThis', 'self', 'Scratch'].includes(parent.object.name)) note(GLOBAL_CAPABILITIES[node.name], node);
+        }
+        if (node.type === 'ObjectPattern') {
+            for (const {key} of node.properties) {
+                const name = key && (key.name ?? key.value);
+                if (Object.hasOwn(GLOBAL_CAPABILITIES, name)) note(GLOBAL_CAPABILITIES[name], node);
+                if (Object.hasOwn(MEMBER_CAPABILITIES, name)) note(MEMBER_CAPABILITIES[name], node);
+            }
         }
         if (node.type.includes('MemberExpression')) {
             const name = node.computed ? node.property.value : node.property.name;
@@ -66,4 +76,5 @@ const scan = source => {
     };
 };
 
+export {CAPABILITIES};
 export default scan;

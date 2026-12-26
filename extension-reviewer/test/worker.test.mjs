@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
+import {mkdtempSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {test} from 'node:test';
+import createLedger from '../src/ledger.mjs';
 import createWorker from '../src/worker.mjs';
 
-const REVIEW = {id: 'x1', claim: 'c1', source: 'code', previous: '', listing: {id: 'clock', name: 'Clock', version: '1'}};
+const REVIEW = {id: 'x1', author: 'u_1', claim: 'c1', source: 'code', previous: '', listing: {id: 'clock', name: 'Clock', version: '1'}};
 
 const setup = ({queue = [REVIEW], reviewOne, budgetUsd = 25, claimStatus = 200} = {}) => {
     const sent = [];
     const lines = [];
     const clock = {time: 1000};
     const worker = createWorker({
-        api: 'https://api.example/v1', key: 'secret', budgetUsd, reviewOne, now: () => clock.time, log: line => lines.push(line),
+        api: 'https://api.example/v1', key: 'secret', budgetUsd, reviewOne, ledger: createLedger({now: () => clock.time}), log: line => lines.push(line),
         fetchJson: async (url, {headers, body}) => {
             sent.push({url, key: headers['X-Extension-Reviewer-Key'], body: JSON.parse(body)});
             const claiming = url.endsWith('/extension-reviews');
@@ -47,4 +51,20 @@ test('reviews stop at the daily budget and start again a day later', async () =>
 
 test('an answer that is not a queue is an error', async () => {
     await assert.rejects(setup({claimStatus: 401}).worker.takeOne(), /401/);
+});
+
+test('one author cannot use up the budget of everyone else', async () => {
+    const other = {...REVIEW, id: 'x2', author: 'u_2'};
+    const {worker, sent} = setup({queue: [REVIEW, REVIEW, other], reviewOne: async () => ({outcome: 'denied', reason: 'No', costUsd: 9})});
+    assert.equal(await worker.takeOne(), 'denied');
+    assert.equal(await worker.takeOne(), 'later');
+    assert.equal(sent[3].body.outcome, 'later');
+    assert.equal(await worker.takeOne(), 'denied');
+});
+
+test('spending survives a restart', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'ledger-')), 'spending.json');
+    createLedger({path}).add('u_1', 3);
+    assert.equal(createLedger({path}).spent(), 3);
+    assert.equal(createLedger({path}).spent('u_2'), 0);
 });

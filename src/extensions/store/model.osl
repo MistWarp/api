@@ -1,12 +1,15 @@
 export {
+  extensionAddresses,
   extensionById,
   extensionBlockIdTaken,
   extensionLock,
   isStoreExtensionUrl,
+  newestPublishedVersion,
   publishedVersions,
   readStoreSource,
   saveStoreSource,
   storeExtensionRemoved,
+  versionInReview,
   versionsOf
 }
 
@@ -35,7 +38,19 @@ def isStoreExtensionUrl(string extensionUrl) boolean (
 
 def storeExtensionRemoved(string extensionUrl) boolean (
   string extensionId = storeUrlExtensionId(extensionUrl)
-  return extensionId != "" and (extensionById(extensionId).status ?? "").toStr() == "removed"
+  if extensionId != "" (
+    return (extensionById(extensionId).status ?? "").toStr() == "removed"
+  )
+  if !isGalleryExtensionUrl(extensionUrl) (
+    return false
+  )
+  array removed = extensionDocs.where("status", "==", "removed").all()
+  for i removed.len (
+    if (removed[i].assert(object).legacyUrls ?? []).assertElse(array, []).contains(extensionUrl) (
+      return true
+    )
+  )
+  return false
 )
 
 def extensionLock(string extensionId) string (
@@ -52,6 +67,31 @@ def versionsOf(string extensionId) array (
   return versions
 )
 
+def extensionAddresses(object extension) array (
+  string extensionId = extension["_id"].toStr()
+  array urls = []
+  array legacy = (extension.legacyUrls ?? []).assertElse(array, [])
+  for i legacy.len (
+    urls.append(legacy[i])
+  )
+  array versions = publishedVersions(extensionId)
+  for i versions.len (
+    urls.append(storeSourceUrl(extensionId, versions[i].assert(object).version.toStr()))
+  )
+  return urls
+)
+
+def versionInReview(string extensionId) boolean (
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    string status = versions[i].assert(object).status.toStr()
+    if status == "queued" or status == "reviewing" (
+      return true
+    )
+  )
+  return false
+)
+
 def publishedVersions(string extensionId) array (
   array published = []
   array versions = versionsOf(extensionId)
@@ -62,6 +102,18 @@ def publishedVersions(string extensionId) array (
     )
   )
   return published
+)
+
+def newestPublishedVersion(string extensionId) string (
+  string newest = ""
+  array versions = publishedVersions(extensionId)
+  for i versions.len (
+    string version = versions[i].assert(object).version.toStr()
+    if isNewerVersion(version, newest) (
+      newest = version
+    )
+  )
+  return newest
 )
 
 def extensionBlockIdTaken(string blockId, string ownerId) boolean (

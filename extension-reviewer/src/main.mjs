@@ -1,15 +1,22 @@
 import {setTimeout as sleep} from 'node:timers/promises';
+import createLedger from './ledger.mjs';
 import createWorker from './worker.mjs';
 
 const {
-    MISTWARP_API = 'https://api.mistwarp.org/v1', EXTENSION_REVIEWER_KEY, ANTHROPIC_API_KEY, REVIEW_BUDGET_USD = '25'
+    MISTWARP_API = 'https://api.mistwarp.org/v1', EXTENSION_REVIEWER_KEY, ANTHROPIC_API_KEY, REVIEW_BUDGET_USD = '25',
+    REVIEW_AUTHOR_BUDGET_USD = '8', REVIEW_LEDGER = 'spending.json'
 } = process.env;
 if (!EXTENSION_REVIEWER_KEY || !ANTHROPIC_API_KEY) {
     console.error('Set EXTENSION_REVIEWER_KEY and ANTHROPIC_API_KEY.');
     process.exit(1);
 }
 
-const worker = createWorker({api: MISTWARP_API, key: EXTENSION_REVIEWER_KEY, budgetUsd: Number(REVIEW_BUDGET_USD)});
+delete process.env.EXTENSION_REVIEWER_KEY;
+
+const worker = createWorker({
+    api: MISTWARP_API, key: EXTENSION_REVIEWER_KEY, budgetUsd: Number(REVIEW_BUDGET_USD),
+    authorBudgetUsd: Number(REVIEW_AUTHOR_BUDGET_USD), ledger: createLedger({path: REVIEW_LEDGER})
+});
 let running = true;
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
     running = false;

@@ -1,9 +1,22 @@
 import {createSdkMcpServer, query, tool} from '@anthropic-ai/claude-agent-sdk';
 import {randomBytes} from 'node:crypto';
+import {mkdtempSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {z} from 'zod';
 
 const MODEL = 'claude-opus-5-6';
 const SPENT = ['error_max_budget_usd', 'error_max_turns', 'error_max_structured_output_retries'];
+
+const REFUSED = /too long|usage policy|exceeds? (?:the )?(?:context|limit)/i;
+const KEPT_ENV = ['PATH', 'HOME', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'];
+
+const emptyFolder = mkdtempSync(join(tmpdir(), 'extension-review-'));
+const environment = () => ({
+    ...Object.fromEntries(KEPT_ENV.filter(name => process.env[name]).map(name => [name, process.env[name]])),
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1'
+});
 
 const text = value => ({content: [{type: 'text', text: value}]});
 
@@ -60,7 +73,8 @@ const ask = async ({system, prompt, schema, effort, code = null, fence = null, b
                 maxTurns: 15,
                 maxBudgetUsd: budget,
                 outputFormat: {type: 'json_schema', schema},
-                env: {...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1'}
+                cwd: emptyFolder,
+                env: environment()
             }
         })) {
             if (message.type === 'system' && message.subtype === 'init') {
@@ -75,7 +89,11 @@ const ask = async ({system, prompt, schema, effort, code = null, fence = null, b
     if (!final) return {ok: false, spent: false, reason: 'No result', costUsd: 0};
     const stats = {costUsd: final.total_cost_usd, seconds: Math.round(final.duration_ms / 1000), turns: final.num_turns};
     if (final.subtype !== 'success' || !final.structured_output) {
-        return {ok: false, spent: SPENT.includes(final.subtype), reason: `${final.subtype} ${final.stop_reason || ''}`.trim(), ...stats};
+        const refused = final.stop_reason === 'refusal' || REFUSED.test(final.result || '');
+        return {
+            ok: false, spent: refused || SPENT.includes(final.subtype),
+            reason: `${final.subtype} ${final.stop_reason || ''}`.trim(), ...stats
+        };
     }
     return {ok: true, ...final.structured_output, ...stats};
 };
