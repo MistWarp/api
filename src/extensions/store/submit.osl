@@ -1,0 +1,190 @@
+export {
+  extensionSlug,
+  handleSubmitExtension,
+  handleSubmitVersion,
+  storeVersion,
+  submissionAllowance
+}
+
+number submissionsPerDay = 5
+number submissionWindowMs = 86400000
+
+def recentSubmissions(string userId) array (
+  array recent = []
+  array sent = extensionVersionDocs.where("authorId", "==", userId).all()
+  for i sent.len (
+    object entry = sent[i].assert(object)
+    if entry.created.toNum() > timestamp - submissionWindowMs and (entry.imported ?? false) != true (
+      recent.append(entry)
+    )
+  )
+  recent.sortBy("created", "ascending")
+  return recent
+)
+
+def submissionAllowance(*serve.Context c) object (
+  if contextBool(c, "isAdmin") (
+    return {limit: 0, left: submissionsPerDay, resets: 0}
+  )
+  array recent = recentSubmissions(contextString(c, "userId"))
+  number left = clampNumber(submissionsPerDay - recent.len, 0, submissionsPerDay)
+  number resets = 0
+  if left == 0 (
+    resets = recent[recent.len - submissionsPerDay + 1].assert(object).created.toNum() + submissionWindowMs
+  )
+  return {limit: submissionsPerDay, left: left, resets: resets}
+)
+
+def submissionAllowed(*serve.Context c) boolean (
+  object allowance = submissionAllowance(c)
+  if allowance.left.toNum() > 0 (
+    return true
+  )
+  c.json(429, {ok: false, code: "daily_limit", error: "You can send " ++ submissionsPerDay.toStr() ++ " extensions or updates a day.", resets: allowance.resets})
+  return false
+)
+
+def extensionSlug(string name) string (
+  string base = ""
+  for i name.toLower().len (
+    string letter = name.toLower()[i].toStr()
+    if regex.match("^[a-z0-9]$", letter) (
+      base ++= letter
+    ) else if base != "" and !base.endsWith("-") (
+      base ++= "-"
+    )
+  )
+  if base.endsWith("-") (
+    base = base.trim(1, base.len - 1)
+  )
+  if base == "" (
+    base = "extension"
+  )
+  if extensionById(base).len == 0 (
+    return base
+  )
+  return base ++ "-" ++ randomString(6).toLower()
+)
+
+def storeVersion(object extension, object listing, object extra) object (
+  string hash = saveStoreSource(listing.source.toStr())
+  if hash == "" (
+    return {}
+  )
+  object entry = {
+    _id: "x" ++ randomString(18),
+    extensionId: extension["_id"],
+    author: extension.author,
+    authorId: extension.authorId,
+    version: listing.version,
+    name: listing.name,
+    description: listing.description,
+    tags: listing.tags,
+    homepage: listing.homepage,
+    notes: listing.notes,
+    submittedHash: hash,
+    hash: "",
+    bytes: listing.source.toStr().as<byte[]>.len,
+    status: "queued",
+    attempts: 0,
+    retryAt: 0,
+    created: timestamp
+  }
+  array keys = extra.getKeys()
+  for i keys.len (
+    entry[keys[i].toStr()] = extra[keys[i].toStr()]
+  )
+  return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then entry else {}
+)
+
+def answerSubmitted(*serve.Context c, object extension, object entry) (
+  if entry.len == 0 (
+    c.internalError("could not save the extension")
+    return
+  )
+  c.json(201, {ok: true, extension: extensionResponse(extension, contextString(c, "userId")), version: versionResponse(entry, true), submissions: submissionAllowance(c)})
+)
+
+def handleSubmitExtension(*serve.Context c) (
+  string userId = contextString(c, "userId")
+  sync.lock("extension-submissions:" ++ userId)
+  defer sync.unlock("extension-submissions:" ++ userId)
+  object read = readListing(requestJSON(c), false)
+  if !read.ok (
+    c.badRequest(read.error.toStr())
+    return
+  )
+  object listing = read.listing
+  if extensionBlockIdTaken(listing.blockId.toStr(), userId) (
+    c.json(409, {ok: false, code: "id_taken", error: "Another extension already uses the ID " ++ listing.blockId.toStr() ++ "."})
+    return
+  )
+  if !submissionAllowed(c) (
+    return
+  )
+  sync.lock("extension-slugs")
+  defer sync.unlock("extension-slugs")
+  object extension = {
+    _id: extensionSlug(listing.name.toStr()),
+    name: listing.name,
+    description: listing.description,
+    blockId: listing.blockId,
+    tags: listing.tags,
+    homepage: listing.homepage,
+    author: contextString(c, "username"),
+    authorId: userId,
+    status: "pending",
+    version: "",
+    votes: 0,
+    created: timestamp,
+    updated: timestamp
+  }
+  if !putDocument(extensionDocs, extension["_id"].toStr(), extension) (
+    c.internalError("could not save the extension")
+    return
+  )
+  object entry = storeVersion(extension, listing, {})
+  if entry.len == 0 (
+    void extensionDocs.deleteOne({_id: extension["_id"]})
+  )
+  answerSubmitted(c, extension, entry)
+)
+
+def handleSubmitVersion(*serve.Context c) (
+  string userId = contextString(c, "userId")
+  string extensionId = c.param("id")
+  sync.lock("extension-submissions:" ++ userId)
+  defer sync.unlock("extension-submissions:" ++ userId)
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = extensionById(extensionId)
+  if extension.len == 0 or extension.authorId.toStr() != userId or extension.status.toStr() == "withdrawn" (
+    c.notFound("extension not found")
+    return
+  )
+  if extension.status.toStr() == "removed" (
+    c.json(403, {ok: false, code: "extension_removed", error: "This extension was removed from MistWarp."})
+    return
+  )
+  object body = requestJSON(c)
+  body.blockId = extension.blockId
+  object read = readListing(body, true)
+  if !read.ok (
+    c.badRequest(read.error.toStr())
+    return
+  )
+  object listing = read.listing
+  string newest = newestPublishedVersion(extensionId)
+  if !isNewerVersion(listing.version.toStr(), newest) (
+    c.badRequest("The new version has to be higher than " ++ newest ++ ".")
+    return
+  )
+  if versionInReview(extensionId) (
+    c.json(409, {ok: false, code: "in_review", error: "The last version you sent is still being reviewed."})
+    return
+  )
+  if !submissionAllowed(c) (
+    return
+  )
+  answerSubmitted(c, extension, storeVersion(extension, listing, {}))
+)

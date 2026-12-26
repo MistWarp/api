@@ -1,0 +1,66 @@
+export {
+  purgeUserExtensions,
+  renameExtensionAuthor
+}
+
+def renameAuthorIn(*db.Collection documents, string userId, string newName) (
+  array owned = documents.where("authorId", "==", userId).all()
+  for i owned.len (
+    string documentId = owned[i].assert(object)["_id"].toStr()
+    string extensionId = (owned[i].assert(object).extensionId ?? documentId).toStr()
+    sync.lock(extensionLock(extensionId))
+    object document = documents.findById(documentId).unwrap() ?? {}
+    if document.len > 0 and document.authorId.toStr() == userId (
+      document.author = newName
+      void putDocument(documents, documentId, document)
+    )
+    sync.unlock(extensionLock(extensionId))
+  )
+)
+
+def renameExtensionAuthor(string userId, string newName) (
+  if userId == "" (
+    return
+  )
+  renameAuthorIn(extensionDocs, userId, newName)
+  renameAuthorIn(extensionVersionDocs, userId, newName)
+)
+
+def purgeUserVotes(string userId) (
+  array votes = extensionVoteDocs.where("userId", "==", userId).all()
+  for i votes.len (
+    object vote = votes[i].assert(object)
+    saveVote(vote.extensionId.toStr(), userId, false)
+  )
+)
+
+def purgeUserExtensions(string userId) (
+  if userId == "" (
+    return
+  )
+  purgeUserVotes(userId)
+  array owned = extensionDocs.where("authorId", "==", userId).all()
+  for i owned.len (
+    string extensionId = owned[i].assert(object)["_id"].toStr()
+    sync.lock(extensionLock(extensionId))
+    object extension = extensionById(extensionId)
+    withdrawPendingVersions(extensionId)
+    array versions = versionsOf(extensionId)
+    for j versions.len (
+      object entry = versions[j].assert(object)
+      entry.author = "Deleted User"
+      entry.authorId = ""
+      void putDocument(extensionVersionDocs, entry["_id"].toStr(), entry)
+    )
+    string hidden = if extension.version.toStr() == "" then "withdrawn" else "unlisted"
+    if extension.status.toStr() == "removed" (
+      extension.removedStatus = hidden
+    ) else (
+      extension.status = hidden
+    )
+    extension.author = "Deleted User"
+    extension.authorId = ""
+    void putDocument(extensionDocs, extensionId, extension)
+    sync.unlock(extensionLock(extensionId))
+  )
+)

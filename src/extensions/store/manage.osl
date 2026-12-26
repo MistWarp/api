@@ -1,0 +1,177 @@
+export {
+  handleHideExtension,
+  handleRemoveExtension,
+  handleRestoreExtension,
+  handleShowExtension,
+  handleVoteExtension,
+  saveVote,
+  withdrawPendingVersions
+}
+
+def saveVote(string extensionId, string userId, boolean wanted) number (
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  string voteId = extensionId ++ ":" ++ userId
+  if wanted (
+    if !putDocument(extensionVoteDocs, voteId, {extensionId: extensionId, userId: userId, created: timestamp}) (
+      return 0 - 1
+    )
+  ) else (
+    void extensionVoteDocs.deleteOne({_id: voteId})
+  )
+  object extension = extensionById(extensionId)
+  if extension.len == 0 (
+    return 0
+  )
+  number votes = extensionVoteDocs.where("extensionId", "==", extensionId).count()
+  extension.votes = votes
+  return if putDocument(extensionDocs, extensionId, extension) then votes else 0 - 1
+)
+
+def handleVoteExtension(*serve.Context c) (
+  string extensionId = c.param("id")
+  string userId = contextString(c, "userId")
+  boolean wanted = requestJSON(c).vote == true
+  object extension = extensionById(extensionId)
+  if extension.len == 0 or extension.status.toStr() != "published" (
+    c.notFound("extension not found")
+    return
+  )
+  if extension.authorId.toStr() == userId (
+    c.badRequest("You can't vote for your own extension.")
+    return
+  )
+  number votes = saveVote(extensionId, userId, wanted)
+  if votes < 0 (
+    c.internalError("could not save the vote")
+    return
+  )
+  c.json(200, {ok: true, votes: votes, voted: wanted})
+)
+
+def ownExtension(*serve.Context c) object (
+  object extension = extensionById(c.param("id"))
+  if extension.len == 0 or extension.authorId.toStr() != contextString(c, "userId") (
+    c.notFound("extension not found")
+    return {}
+  )
+  if extension.status.toStr() == "removed" (
+    c.json(403, {ok: false, code: "extension_removed", error: "This extension was removed from MistWarp."})
+    return {}
+  )
+  return extension
+)
+
+def saveExtensionStatus(*serve.Context c, object extension, string status) boolean (
+  extension.status = status
+  if !putDocument(extensionDocs, extension["_id"].toStr(), extension) (
+    c.internalError("could not save the extension")
+    return false
+  )
+  return true
+)
+
+def withdrawPendingVersions(string extensionId) (
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    object entry = versions[i].assert(object)
+    if entry.status.toStr() == "queued" or entry.status.toStr() == "reviewing" (
+      entry.status = "withdrawn"
+      entry.decided = timestamp
+      void putDocument(extensionVersionDocs, entry["_id"].toStr(), entry)
+    )
+  )
+)
+
+def handleHideExtension(*serve.Context c) (
+  sync.lock(extensionLock(c.param("id")))
+  defer sync.unlock(extensionLock(c.param("id")))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  string status = if extension.version.toStr() == "" then "withdrawn" else "unlisted"
+  if !saveExtensionStatus(c, extension, status) (
+    return
+  )
+  if status == "withdrawn" (
+    withdrawPendingVersions(c.param("id"))
+  )
+  c.json(200, {ok: true, status: status})
+)
+
+def handleShowExtension(*serve.Context c) (
+  sync.lock(extensionLock(c.param("id")))
+  defer sync.unlock(extensionLock(c.param("id")))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  if extension.version.toStr() == "" (
+    c.badRequest("Nothing has been published yet.")
+    return
+  )
+  if saveExtensionStatus(c, extension, "published") (
+    c.json(200, {ok: true, status: "published"})
+  )
+)
+
+def handleRemoveExtension(*serve.Context c) (
+  string extensionId = c.param("id")
+  string reason = (requestJSON(c).reason ?? "").toStr().strip()
+  if reason == "" (
+    c.badRequest("a reason is required")
+    return
+  )
+  object extension = markRemoved(c, extensionId, reason)
+  if extension.len == 0 (
+    return
+  )
+  number affected = 0
+  array urls = extensionAddresses(extension)
+  for i urls.len (
+    object unshared = unshareProjectsUsingUrl(urls[i].toStr())
+    affected += unshared.affected.toNum()
+    if !unshared.ok (
+      c.internalError("could not unshare every affected project")
+      return
+    )
+  )
+  addNotification(extension.author.toStr(), "MistWarp", "moderation", {message: "Your extension \"" ++ extension.name.toStr() ++ "\" was removed from MistWarp: " ++ reason})
+  c.json(200, {ok: true, affected: affected})
+)
+
+def markRemoved(*serve.Context c, string extensionId, string reason) object (
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = extensionById(extensionId)
+  if extension.len == 0 (
+    c.notFound("extension not found")
+    return {}
+  )
+  if extension.status.toStr() != "removed" (
+    extension.removedStatus = extension.status
+  )
+  extension.removedReason = reason
+  if !saveExtensionStatus(c, extension, "removed") (
+    return {}
+  )
+  withdrawPendingVersions(extensionId)
+  return extension
+)
+
+def handleRestoreExtension(*serve.Context c) (
+  sync.lock(extensionLock(c.param("id")))
+  defer sync.unlock(extensionLock(c.param("id")))
+  object extension = extensionById(c.param("id"))
+  if extension.len == 0 or extension.status.toStr() != "removed" (
+    c.notFound("extension not found")
+    return
+  )
+  string status = (extension.removedStatus ?? "published").toStr()
+  extension.delete("removedReason")
+  extension.delete("removedStatus")
+  if saveExtensionStatus(c, extension, status) (
+    c.json(200, {ok: true, status: status})
+  )
+)

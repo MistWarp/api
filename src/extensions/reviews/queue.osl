@@ -1,0 +1,136 @@
+export {
+  handleClaimExtensionReview,
+  handleDecideExtensionReview,
+  requireExtensionReviewer
+}
+
+number reviewLeaseMs = 3600000
+number longestRetryMs = 21600000
+number maxReviewAttempts = 8
+string unfinishedReview = "The review couldn't be finished. Send it again, and split the code up if it is very large."
+
+def requireExtensionReviewer(*serve.Context c) (
+  string given = (c.header("X-Extension-Reviewer-Key") ?? "")
+  if extensionReviewerKey == "" or given.hashSHA256() != extensionReviewerKey.hashSHA256() (
+    c.json(401, {ok: false, error: "not authenticated"})
+    c.abort()
+    return
+  )
+  c.next()
+)
+
+def nextReview() object (
+  array waiting = extensionVersionDocs.where("status", "==", "queued").all()
+  array reviewing = extensionVersionDocs.where("status", "==", "reviewing").all()
+  for i reviewing.len (
+    if reviewing[i].assert(object).claimedAt.toNum() < timestamp - reviewLeaseMs (
+      waiting.append(reviewing[i])
+    )
+  )
+  waiting.sortBy("created", "ascending")
+  for i waiting.len (
+    object entry = waiting[i].assert(object)
+    if entry.retryAt.toNum() <= timestamp (
+      return entry
+    )
+  )
+  return {}
+)
+
+def claimReview() object (
+  sync.lock("extension-reviews")
+  defer sync.unlock("extension-reviews")
+  object found = nextReview()
+  if found.len == 0 (
+    return {}
+  )
+  string extensionId = found.extensionId.toStr()
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object entry = extensionVersionDocs.findById(found["_id"].toStr()).unwrap() ?? {}
+  if entry.len == 0 or (entry.status.toStr() != "queued" and entry.status.toStr() != "reviewing") (
+    return {}
+  )
+  if entry.status.toStr() == "reviewing" (
+    entry.attempts += 1
+    if entry.attempts.toNum() >= maxReviewAttempts (
+      void denyVersion(entry, unfinishedReview)
+      return {}
+    )
+  )
+  entry.status = "reviewing"
+  entry.claimedAt = timestamp
+  entry.claim = randomString(24)
+  return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then entry else {}
+)
+
+def handleClaimExtensionReview(*serve.Context c) (
+  object entry = claimReview()
+  if entry.len == 0 (
+    c.json(200, {ok: true, review: null})
+    return
+  )
+  object extension = extensionById(entry.extensionId.toStr())
+  array published = publishedVersions(entry.extensionId.toStr())
+  string previous = if published.len > 0 then readStoreSource(published[1].assert(object).hash.toStr()) else ""
+  c.json(200, {ok: true, review: {
+    id: entry["_id"],
+    claim: entry.claim,
+    author: entry.authorId,
+    attempts: entry.attempts,
+    source: readStoreSource(entry.submittedHash.toStr()),
+    previous: previous,
+    listing: {id: extension.blockId, name: entry.name, description: entry.description, version: entry.version, notes: entry.notes, tags: entry.tags, homepage: entry.homepage}
+  }})
+)
+
+def handleDecideExtensionReview(*serve.Context c) (
+  object body = requestJSON(c)
+  string outcome = (body.outcome ?? "").toStr()
+  if outcome != "published" and outcome != "denied" and outcome != "retry" and outcome != "later" (
+    c.badRequest("invalid outcome")
+    return
+  )
+  string source = if typeof(body.source ?? "") == "string" then body.source ?? "" else ""
+  if outcome == "published" and source.strip() == "" (
+    c.badRequest("the reviewed source is required")
+    return
+  )
+  sync.lock("extension-reviews")
+  defer sync.unlock("extension-reviews")
+  object entry = extensionVersionDocs.findById(c.param("id")).unwrap() ?? {}
+  if entry.len == 0 or entry.status.toStr() != "reviewing" or (entry.claim ?? "").toStr() != (body.claim ?? "").toStr() (
+    c.json(409, {ok: false, error: "this review was claimed again or already decided"})
+    return
+  )
+  entry.delete("claim")
+  if outcome == "retry" and entry.attempts.toNum() + 1 >= maxReviewAttempts (
+    answerDecision(c, denyVersion(entry, unfinishedReview), "denied")
+    return
+  )
+  if outcome == "retry" or outcome == "later" (
+    entry.status = "queued"
+    entry.attempts += if outcome == "retry" then 1 else 0
+    entry.retryAt = timestamp + if outcome == "later" then longestRetryMs else clampNumber(300000 * (2 ^ clampNumber(entry.attempts, 1, 10)), 0, longestRetryMs)
+    entry.retryReason = (body.reason ?? "").toStr()
+    answerDecision(c, putDocument(extensionVersionDocs, entry["_id"].toStr(), entry), "queued")
+    return
+  )
+  entry.review = (body.review ?? {}).assertElse(object, {})
+  if outcome == "denied" (
+    answerDecision(c, denyVersion(entry, (body.reason ?? "").toStr()), "denied")
+    return
+  )
+  entry.summary = (body.summary ?? "").toStr()
+  entry.permissions = (body.permissions ?? []).assertElse(array, [])
+  string status = publishReviewedVersion(entry, source)
+  answerDecision(c, status != "", status)
+)
+
+def answerDecision(*serve.Context c, boolean saved, string status) (
+  if !saved (
+    c.internalError("could not save the decision")
+    return
+  )
+  c.json(200, {ok: true, status: status})
+)

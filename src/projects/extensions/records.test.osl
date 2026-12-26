@@ -24,6 +24,13 @@ number maxExtensionSourceBytes = 2097152
 number maxProjectExtensionBytes = 10485760
 void fs.mkdir(extensionsDir, {recursive: true})
 
+boolean storeRemoved = false
+def isStoreExtensionUrl(string extensionUrl) boolean (
+  return extensionUrl.startsWith("https://api.mistwarp.org/v1/extensions/")
+)
+def storeExtensionRemoved(string extensionUrl) boolean (
+  return storeRemoved and isStoreExtensionUrl(extensionUrl)
+)
 def readFile(string path) object (
   auto text = fs.readFile(path)
   if text.isErr() (
@@ -97,6 +104,14 @@ testing.assert(fs.exists(extensionSourcePath(hash)), "the source is kept")
 testing.assert(storeProjectExtensions("p1", [stored], [], {}) and readExtensionRecord(hash).projects == ["p2"], "a project that drops the extension leaves the record")
 object gallery = {url: "https://extensions.turbowarp.org/a.js", hash: "https://extensions.turbowarp.org/a.js".hashSHA256()}
 testing.assert(storeProjectExtensions("p3", [], [gallery], {}) and readExtensionRecord(gallery.hash.toStr()).projects == ["p3"] and readExtensionRecord(gallery.hash.toStr()).gallery == true, "gallery extensions are recorded too")
+
+string storeUrl = "https://api.mistwarp.org/v1/extensions/clock/1.0/clock.js"
+void fs.writeFile(tmpDir ++ "store.json", json.stringify({targets: [], extensionURLs: {clock: storeUrl}}))
+object fromStore = collectProjectExtensions(tmpDir ++ "store.json", "")
+testing.assert(fromStore.ok == true and fromStore.extensions[1].gallery == true, "store extensions are trusted without sending their source")
+testing.assert(extensionStatus(loadExtensionPolicy(), storeUrl.hashSHA256(), storeUrl) != "blocked", "a published store extension isn't blocked")
+storeRemoved = true
+testing.assert(collectProjectExtensions(tmpDir ++ "store.json", "").code == "blocked_extension" and extensionStatus(loadExtensionPolicy(), storeUrl.hashSHA256(), storeUrl) == "blocked", "a removed store extension blocks the projects that use it")
 
 string staleUrl = "https://example.com/stale.js"
 string staleHash = staleUrl.hashSHA256()

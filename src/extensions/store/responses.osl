@@ -1,0 +1,77 @@
+export {
+  extensionProjectCount,
+  extensionResponse,
+  versionResponse
+}
+
+*cache.Cache extensionProjectCounts = cache.new({capacity: 20000, ttl: 600000})
+
+def projectsUsingUrl(string extensionUrl) array (
+  object record = readExtensionRecord(extensionUrl.hashSHA256())
+  return (record.projects ?? []).assertElse(array, [])
+)
+
+def extensionProjectCount(object extension) number (
+  string extensionId = extension["_id"].toStr()
+  number known = extensionProjectCounts.get(extensionId).assertElse(number, 0 - 1)
+  if known >= 0 (
+    return known
+  )
+  object projects = {}
+  array urls = extensionAddresses(extension)
+  for i urls.len (
+    array using = projectsUsingUrl(urls[i].toStr())
+    for j using.len (
+      projects[using[j].toStr()] = true
+    )
+  )
+  number count = projects.getKeys().len
+  extensionProjectCounts.set(extensionId, count)
+  return count
+)
+
+def extensionResponse(object extension, string viewerId) object (
+  string extensionId = extension["_id"].toStr()
+  string version = extension.version.toStr()
+  return {
+    id: extensionId,
+    name: extension.name,
+    description: extension.description,
+    blockId: extension.blockId,
+    author: extension.author,
+    version: version,
+    url: if version == "" then "" else storeSourceUrl(extensionId, version),
+    tags: extension.tags,
+    homepage: extension.homepage ?? "",
+    image: extension.image ?? "",
+    summary: extension.summary ?? "",
+    permissions: extension.permissions ?? [],
+    status: extension.status,
+    votes: extension.votes,
+    voted: viewerId != "" and (extensionVoteDocs.findById(extensionId ++ ":" ++ viewerId).unwrap() ?? {}).len > 0,
+    projects: extensionProjectCount(extension),
+    created: extension.created,
+    updated: extension.updated
+  }
+)
+
+def versionResponse(object entry, boolean own) object (
+  boolean published = entry.status.toStr() == "published"
+  object answer = {
+    version: entry.version,
+    notes: entry.notes,
+    status: entry.status,
+    bytes: entry.bytes,
+    url: if published then storeSourceUrl(entry.extensionId.toStr(), entry.version.toStr()) else "",
+    hash: if published then entry.hash else "",
+    created: entry.created,
+    decided: entry.decided ?? 0
+  }
+  if entry.contains("permissions") (
+    answer.permissions = entry.permissions
+  )
+  if own (
+    answer.reason = entry.reason ?? ""
+  )
+  return answer
+)

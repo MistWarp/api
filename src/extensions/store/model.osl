@@ -1,0 +1,153 @@
+export {
+  extensionAddresses,
+  extensionById,
+  extensionBlockIdTaken,
+  extensionLock,
+  isStoreExtensionUrl,
+  newestPublishedVersion,
+  publishedVersions,
+  readStoreSource,
+  saveStoreSource,
+  storeExtensionRemoved,
+  versionInReview,
+  versionsOf
+}
+
+string storeUrlPattern = "^([a-z0-9-]{1,80})/([0-9]+(?:\\.[0-9]+){0,2})/([a-z0-9-]{1,80})\\.js$"
+
+def storeSourceUrl(string extensionId, string version) string (
+  return extensionStoreURL ++ extensionId ++ "/" ++ version ++ "/" ++ extensionId ++ ".js"
+)
+
+def storeUrlExtensionId(string extensionUrl) string (
+  if !extensionUrl.startsWith(extensionStoreURL) (
+    return ""
+  )
+  string rest = extensionUrl.replace(extensionStoreURL, "")
+  if !regex.match(storeUrlPattern, rest) (
+    return ""
+  )
+  array parts = rest.split("/")
+  string extensionId = parts[1].toStr()
+  return if parts[3].toStr() == extensionId ++ ".js" then extensionId else ""
+)
+
+def isStoreExtensionUrl(string extensionUrl) boolean (
+  return storeUrlExtensionId(extensionUrl) != ""
+)
+
+def storeExtensionRemoved(string extensionUrl) boolean (
+  string extensionId = storeUrlExtensionId(extensionUrl)
+  if extensionId != "" (
+    return (extensionById(extensionId).status ?? "").toStr() == "removed"
+  )
+  if !isGalleryExtensionUrl(extensionUrl) (
+    return false
+  )
+  array removed = extensionDocs.where("status", "==", "removed").all()
+  for i removed.len (
+    if (removed[i].assert(object).legacyUrls ?? []).assertElse(array, []).contains(extensionUrl) (
+      return true
+    )
+  )
+  return false
+)
+
+def extensionLock(string extensionId) string (
+  return "store-extension:" ++ extensionId
+)
+
+def extensionById(string extensionId) object (
+  return extensionDocs.findById(extensionId).unwrap() ?? {}
+)
+
+def versionsOf(string extensionId) array (
+  array versions = extensionVersionDocs.where("extensionId", "==", extensionId).all()
+  versions.sortBy("created", "descending")
+  return versions
+)
+
+def extensionAddresses(object extension) array (
+  string extensionId = extension["_id"].toStr()
+  array urls = []
+  array legacy = (extension.legacyUrls ?? []).assertElse(array, [])
+  for i legacy.len (
+    urls.append(legacy[i])
+  )
+  array versions = publishedVersions(extensionId)
+  for i versions.len (
+    urls.append(storeSourceUrl(extensionId, versions[i].assert(object).version.toStr()))
+  )
+  return urls
+)
+
+def versionInReview(string extensionId) boolean (
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    string status = versions[i].assert(object).status.toStr()
+    if status == "queued" or status == "reviewing" (
+      return true
+    )
+  )
+  return false
+)
+
+def publishedVersions(string extensionId) array (
+  array published = []
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    object entry = versions[i].assert(object)
+    if entry.status.toStr() == "published" (
+      published.append(entry)
+    )
+  )
+  return published
+)
+
+def newestPublishedVersion(string extensionId) string (
+  string newest = ""
+  array versions = publishedVersions(extensionId)
+  for i versions.len (
+    string version = versions[i].assert(object).version.toStr()
+    if isNewerVersion(version, newest) (
+      newest = version
+    )
+  )
+  return newest
+)
+
+def extensionBlockIdTaken(string blockId, string ownerId) boolean (
+  array matches = extensionDocs.where("blockId", "==", blockId).all()
+  for i matches.len (
+    object extension = matches[i].assert(object)
+    if extension.authorId.toStr() != ownerId and extension.version.toStr() != "" (
+      return true
+    )
+  )
+  return false
+)
+
+def storeSourcePath(string hash) string (
+  return extensionStoreDir ++ hash ++ ".js"
+)
+
+def saveStoreSource(string source) string (
+  string hash = source.hashSHA256()
+  string path = storeSourcePath(hash)
+  if fs.exists(path) (
+    return hash
+  )
+  string partial = path ++ ".tmp." ++ randomString(8)
+  if !fs.writeFile(partial, source).isOk() or !fs.rename(partial, path).isOk() (
+    void fs.remove(partial, {force: true})
+    return ""
+  )
+  return hash
+)
+
+def readStoreSource(string hash) string (
+  if !regex.match("^[a-f0-9]{64}$", hash) (
+    return ""
+  )
+  return fs.readFile(storeSourcePath(hash)).unwrapOr("")
+)
