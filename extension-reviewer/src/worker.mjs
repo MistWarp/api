@@ -4,8 +4,10 @@ import createLedger from './ledger.mjs';
 
 const createWorker = ({
     api, key, budgetUsd, authorBudgetUsd = 8, ledger = createLedger(), fetchJson = fetch, reviewOne = check, log = console.log,
-    pause = sleep
+    pause = sleep, now = Date.now
 }) => {
+    let closedUntil = 0;
+
     const post = async (path, body) => {
         const response = await fetchJson(`${api}${path}`, {
             method: 'POST',
@@ -38,11 +40,13 @@ const createWorker = ({
 
     const takeOne = async () => {
         if (ledger.spent() >= budgetUsd) return 'over budget';
+        if (now() < closedUntil) return 'over budget';
         const claimed = await post('/extension-reviews', {});
         if (claimed.status !== 200) throw new Error(`MistWarp answered ${claimed.status} when asked for a review`);
         const {review} = claimed;
         if (!review) return 'nothing to do';
-        const {costUsd, ...decision} = await decide(review);
+        const {costUsd, closedUntil: until = 0, ...decision} = await decide(review);
+        closedUntil = until;
         if (costUsd) ledger.add(review.author, costUsd);
         const saved = await save(`/extension-reviews/${review.id}`, {claim: review.claim, ...decision});
         log(`${review.listing.name} ${review.listing.version}: ${decision.outcome}, $${costUsd.toFixed(3)}` +

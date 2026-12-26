@@ -3,11 +3,11 @@ import createLedger from './ledger.mjs';
 import createWorker from './worker.mjs';
 
 const {
-    MISTWARP_API = 'https://api.mistwarp.org/v1', EXTENSION_REVIEWER_KEY, ANTHROPIC_API_KEY, REVIEW_BUDGET_USD = '25',
-    REVIEW_AUTHOR_BUDGET_USD = '8', REVIEW_LEDGER = 'spending.json'
+    MISTWARP_API = 'https://api.mistwarp.org/v1', EXTENSION_REVIEWER_KEY, ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN,
+    REVIEW_BUDGET_USD = '25', REVIEW_AUTHOR_BUDGET_USD = '8', REVIEW_LEDGER = 'spending.json'
 } = process.env;
-if (!EXTENSION_REVIEWER_KEY || !ANTHROPIC_API_KEY) {
-    console.error('Set EXTENSION_REVIEWER_KEY and ANTHROPIC_API_KEY.');
+if (!EXTENSION_REVIEWER_KEY || !(ANTHROPIC_API_KEY || CLAUDE_CODE_OAUTH_TOKEN)) {
+    console.error('Set EXTENSION_REVIEWER_KEY, and either CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.');
     process.exit(1);
 }
 

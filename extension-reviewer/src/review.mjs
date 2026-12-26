@@ -115,7 +115,7 @@ const screenAll = async ({listing, writing}) => {
     }));
     const costUsd = parts.reduce((sum, part) => sum + (part.costUsd || 0), 0);
     const caught = parts.find(part => part.ok && part.addressesReview);
-    return {...(caught || parts.find(part => !part.ok) || parts[0]), costUsd};
+    return {...(caught || parts.find(part => part.spent) || parts.find(part => part.closedUntil) || parts.find(part => !part.ok) || parts[0]), costUsd};
 };
 
 const review = async ({listing, cleaned, previous, scan}) => {

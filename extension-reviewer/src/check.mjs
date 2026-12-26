@@ -21,8 +21,10 @@ const check = async ({source, previous, listing}, review = reviewCode) => {
     const reviewed = await review({
         listing: {...listing, mode: 'full access'}, cleaned, scan, previous: prepared.previous
     });
-    const {outcome, why} = decide({scan, review: reviewed, wantsFullAccess: true});
+    const {outcome: decided, why} = decide({scan, review: reviewed, wantsFullAccess: true});
     const costUsd = Object.values(reviewed).reduce((sum, part) => sum + (part.costUsd || 0), 0);
+    const closedUntil = Math.max(...Object.values(reviewed).map(part => (part.ok ? 0 : part.closedUntil || 0)));
+    const outcome = decided === 'retry' && closedUntil ? 'later' : decided;
     const permissions = [...new Set([...Object.keys(scan.capabilities), ...(reviewed.judge.permissions || [])])];
     const answer = {outcome, reason: outcome === 'published' ? '' : why, costUsd, review: {
         judge: reviewed.judge.verdict || reviewed.judge.reason,
@@ -31,6 +33,7 @@ const check = async ({source, previous, listing}, review = reviewCode) => {
         capabilities: Object.keys(scan.capabilities),
         costUsd
     }};
+    if (outcome === 'later') answer.closedUntil = closedUntil;
     if (outcome === 'published') Object.assign(answer, {source: withNotices(cleaned), summary: reviewed.judge.summary, permissions});
     return answer;
 };
