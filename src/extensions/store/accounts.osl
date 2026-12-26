@@ -1,6 +1,30 @@
 export {
-  purgeUserExtensions
+  purgeUserExtensions,
+  renameExtensionAuthor
 }
+
+def renameAuthorIn(*db.Collection documents, string userId, string newName) (
+  array owned = documents.where("authorId", "==", userId).all()
+  for i owned.len (
+    string documentId = owned[i].assert(object)["_id"].toStr()
+    string extensionId = (owned[i].assert(object).extensionId ?? documentId).toStr()
+    sync.lock(extensionLock(extensionId))
+    object document = documents.findById(documentId).unwrap() ?? {}
+    if document.len > 0 and document.authorId.toStr() == userId (
+      document.author = newName
+      void putDocument(documents, documentId, document)
+    )
+    sync.unlock(extensionLock(extensionId))
+  )
+)
+
+def renameExtensionAuthor(string userId, string newName) (
+  if userId == "" (
+    return
+  )
+  renameAuthorIn(extensionDocs, userId, newName)
+  renameAuthorIn(extensionVersionDocs, userId, newName)
+)
 
 def purgeUserVotes(string userId) (
   array votes = extensionVoteDocs.where("userId", "==", userId).all()
@@ -28,8 +52,11 @@ def purgeUserExtensions(string userId) (
       entry.authorId = ""
       void putDocument(extensionVersionDocs, entry["_id"].toStr(), entry)
     )
-    if extension.status.toStr() != "removed" (
-      extension.status = if extension.version.toStr() == "" then "withdrawn" else "unlisted"
+    string hidden = if extension.version.toStr() == "" then "withdrawn" else "unlisted"
+    if extension.status.toStr() == "removed" (
+      extension.removedStatus = hidden
+    ) else (
+      extension.status = hidden
     )
     extension.author = "Deleted User"
     extension.authorId = ""

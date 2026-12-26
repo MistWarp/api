@@ -7,6 +7,7 @@ export {
 number reviewLeaseMs = 3600000
 number longestRetryMs = 21600000
 number maxReviewAttempts = 8
+string unfinishedReview = "The review couldn't be finished. Send it again, and split the code up if it is very large."
 
 def requireExtensionReviewer(*serve.Context c) (
   string given = (c.header("X-Extension-Reviewer-Key") ?? "")
@@ -49,6 +50,13 @@ def claimReview() object (
   object entry = extensionVersionDocs.findById(found["_id"].toStr()).unwrap() ?? {}
   if entry.len == 0 or (entry.status.toStr() != "queued" and entry.status.toStr() != "reviewing") (
     return {}
+  )
+  if entry.status.toStr() == "reviewing" (
+    entry.attempts += 1
+    if entry.attempts.toNum() >= maxReviewAttempts (
+      void denyVersion(entry, unfinishedReview)
+      return {}
+    )
   )
   entry.status = "reviewing"
   entry.claimedAt = timestamp
@@ -97,7 +105,7 @@ def handleDecideExtensionReview(*serve.Context c) (
   )
   entry.delete("claim")
   if outcome == "retry" and entry.attempts.toNum() + 1 >= maxReviewAttempts (
-    answerDecision(c, denyVersion(entry, "The review couldn't be finished. Send it again, and split the code up if it is very large."), "denied")
+    answerDecision(c, denyVersion(entry, unfinishedReview), "denied")
     return
   )
   if outcome == "retry" or outcome == "later" (

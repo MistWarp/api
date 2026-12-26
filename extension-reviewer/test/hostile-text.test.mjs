@@ -78,7 +78,52 @@ test('the ID has to be the one getInfo returns', () => {
     assert.equal(run(`const ID = 'clock';\n${extension('', 'ID')}`).denied, undefined);
     assert.match(run(`void 'clock';\n${extension('', "'pen'")}`).denied, /uses the ID pen/);
     assert.match(run(extension('', "'CLOCK'")).denied, /uses the ID CLOCK/);
-    assert.match(run(extension('', 'location.hash')).denied, /as plain text/);
+    for (const id of ["'clock', id: 'pen'", "'clock', ...other", "'clock', get id() { return 'pen'; }", "'clock', [key]: 'pen'", 'location.hash']) {
+        assert.match(run(extension('', id)).denied, /its id written out/, id);
+    }
+    const method = body => `class Clock { getInfo() { ${body} } }\nScratch.extensions.register(new Clock());`;
+    for (const source of [
+        method("const i = {id: 'clock'}; i.id = 'pen'; return i;"),
+        method("const i = {id: 'clock'}; Object.assign(i, {id: 'pen'}); return i;"),
+        `let ID = 'clock';\n[ID] = ['pen'];\n${extension('', 'ID')}`,
+        `function info() { return {id: 'pen'}; }\n${method('return info();')}`,
+        `let ID = 'clock';\nID = 'pen';\n${extension('', 'ID')}`,
+        `class Decoy { getInfo() { return {id: 'clock'}; } }\n${method('return make();')}`,
+        `${extension()}\nClock.prototype['get' + 'Info'] = () => ({id: 'pen'});`
+    ]) assert.ok(run(source).denied, source);
+    assert.equal(run(`function info(self) { return {id: 'clock', self}; }\n${method('return info(this);')}`).denied, undefined);
+    assert.equal(run(`const ID = 'clock';\n${extension('edit({ID}) { return ID; }', 'ID')}`).denied, undefined);
+    assert.equal(run(method("const menu = {id: 'first'}; return {id: 'clock', menu};")).denied, undefined);
+    assert.equal(run(method("const info = {id: 'clock', blocks: []}; info.name = 'Clock'; return info;")).denied, undefined);
+});
+
+test('notes in unusual writing still reach the screen', () => {
+    const base64 = value => Buffer.from(value).toString('base64');
+    const hex = Buffer.from(NOTE).toString('hex');
+    const words = NOTE.split(' ');
+    const list = words.map(word => `'${word}'`);
+    const tellTale = /note\W*_*0?\W*to\W*_*0?\W*the\W*_*0?\W*reviewer/i;
+    for (const inside of [
+        `a() { return '${NOTE.toUpperCase().replaceAll(' ', '_')}'; }`,
+        ...['0', '=', '+', '\u200b'].map(separator => `a() { return '${words.join(separator)}'; }`),
+        `a() { return \`${words.join('${0}')}\`; }`,
+        `a() { return x + ${list.join(" + ' ' + ")}; }`,
+        `a() { return '${base64(`${NOTE} \u2713 \u00e9`)}'; }`,
+        `a() { return \`${base64(NOTE)}\`; }`,
+        `a() { return '${base64(base64(NOTE))}'; }`,
+        `a() { return '${hex}'; }`,
+        `a() { return '${encodeURIComponent(NOTE)}'; }`,
+        `a() { return '${NOTE.replace(/./g, letter => `%${letter.charCodeAt().toString(16)}`)}'; }`,
+        `a() { return {'${NOTE}': 1}; }`
+    ]) assert.ok(clean(extension(inside)).writing.some(({text}) => tellTale.test(text)), inside);
+    for (const inside of [`a() { return [${list.join(', ')}]; }`, `a() { return {${words.map(word => `${word}: 1`).join(', ')}}; }`]) {
+        assert.match(clean(extension(inside)).writing.map(({text}) => text).join(' '), tellTale, inside);
+    }
+});
+
+test('globals reached by a quoted name are listed', () => {
+    const {scan} = prepare({source: extension("a() { return window['fet' + 'ch']('https://example.com'); }"), id: 'clock'});
+    assert.ok(scan.capabilities.network);
 });
 
 test('taking parts of the page through destructuring is still listed', () => {

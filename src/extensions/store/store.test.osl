@@ -278,9 +278,38 @@ queuedLast.retryAt = 0
 void putDocument(extensionVersionDocs, queuedLast["_id"].toStr(), queuedLast)
 testing.assert(reviewNext("retry", "").status == "denied", "a review that never finishes ends")
 
+object abandoned = call("POST", "/extensions", "yan", listingNamed("Abandoned", "abandoned", "1"))
+for i 9 (
+  object left = extensionVersionDocs.findOne({extensionId: "abandoned"}).unwrap()
+  if left.status.toStr() == "reviewing" (
+    left.claimedAt = 0
+    void putDocument(extensionVersionDocs, left["_id"].toStr(), left)
+  )
+  void call("POST", "/extension-reviews", "reviewer", {})
+)
+testing.assert(abandoned.httpStatus == 201 and extensionVersionDocs.findOne({extensionId: "abandoned"}).unwrap().status == "denied", "a review that keeps crashing the reviewer ends too")
+
+object renamed = extensionById("clock")
+renamed.author = "bob"
+void putDocument(extensionDocs, "clock", renamed)
+renameExtensionAuthor("u_bob", "bobby")
+testing.assert(extensionById("bob-s").author == "bobby" and extensionVersionDocs.findOne({extensionId: "bob-s"}).unwrap().author == "bobby", "a new name shows on its owner's extensions")
+testing.assert(extensionById("clock").author == "bob" and extensionById("clock").authorId == "u_ada", "somebody else's extension under the old name isn't touched")
+
+object interrupted = extensionById("mist-s-utils")
+interrupted.version = "6.1"
+void putDocument(extensionDocs, "mist-s-utils", interrupted)
+void extensionVersionDocs.deleteOne({_id: "xseven"})
+mine.version = "6.2"
+mine.source = "Scratch.extensions.register(3)"
+testing.assert(call("POST", "/admin/store/extensions", "mist", mine).imported == false and extensionById("mist-s-utils").version == "6.2", "an import that stopped halfway finishes the next time")
+
 void call("POST", "/extensions/clock/vote", "bob", {vote: true})
 purgeUserExtensions("u_bob")
 testing.assert(extensionById("clock").votes == 0 and extensionById("bob-s").author == "Deleted User" and extensionById("bob-s").status == "withdrawn", "deleting an account takes its votes and name away")
+void call("POST", "/admin/store/extensions/clock/remove", "mist", {reason: "Test"})
+purgeUserExtensions("u_ada")
+testing.assert(call("POST", "/admin/store/extensions/clock/restore", "mist", {}).status == "unlisted" and extensionById("clock").author == "Deleted User", "restoring an extension of a deleted account keeps it hidden")
 mine.owner = "nobody"
 testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "an import needs a real owner")
 

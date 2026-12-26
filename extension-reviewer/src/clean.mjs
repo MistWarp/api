@@ -1,25 +1,27 @@
 import {generate} from '@babel/generator';
 import {parse} from '@babel/parser';
-import {isProse, isReadable} from './text.mjs';
+import {decodings, isProse, shownText} from './text.mjs';
 import walk, {lineOf} from './walk.mjs';
 
 const LONG_NAME = 28;
+const GAP = ' ';
 
 const print = ast => generate(ast, {
     comments: false, shouldPrintComment: () => false, retainLines: true, jsescOption: {minimal: true}
 }).code;
 
-const joinStrings = ast => walk(ast.program, () => {}, (node, parent, place) => {
-    if (node.type !== 'BinaryExpression' || node.operator !== '+' || !place) return;
-    if (node.left.type !== 'StringLiteral' || node.right.type !== 'StringLiteral') return;
-    place.list[place.index] = {type: 'StringLiteral', value: node.left.value + node.right.value, loc: node.loc};
-});
+const isText = node => node.type === 'StringLiteral';
+const literal = (left, right, loc) => ({type: 'StringLiteral', value: left.value + right.value, loc});
 
-const decoded = value => {
-    if (value.length < 12 || !/^[A-Za-z0-9+/_-]+=*$/.test(value)) return null;
-    const plain = Buffer.from(value, 'base64').toString('utf8');
-    return /^[\x20-\x7e\s]{8,}$/.test(plain) ? plain : null;
-};
+const joinStrings = ast => walk(ast.program, () => {}, (node, parent, place) => {
+    if (node.type !== 'BinaryExpression' || node.operator !== '+' || !place || !isText(node.right)) return;
+    if (isText(node.left)) {
+        place.list[place.index] = literal(node.left, node.right, node.loc);
+    } else if (node.left.type === 'BinaryExpression' && node.left.operator === '+' && isText(node.left.right)) {
+        node.right = literal(node.left.right, node.right, node.left.right.loc);
+        node.left = node.left.left;
+    }
+});
 
 const dropDirectives = (ast, writing) => {
     ast.program.interpreter = null;
@@ -34,54 +36,74 @@ const dropDirectives = (ast, writing) => {
     });
 };
 
+const partText = part => part.value.cooked ?? part.value.raw;
+const plainPattern = pattern => pattern.replace(/\\x20|\\[sbwd]|[[\](){}+*?^$|\\]/g, ' ');
+
+const readTexts = (ast, writing) => {
+    const hiddenStrings = [];
+    const names = new Set();
+    const seen = new Set();
+    const note = (node, text) => {
+        if (!text.trim() || seen.has(text)) return;
+        seen.add(text);
+        writing.push({line: lineOf(node), kind: 'string', text: shownText(text)});
+        for (const plain of decodings(text)) {
+            hiddenStrings.push({line: lineOf(node), text: plain});
+            writing.push({line: lineOf(node), kind: 'encoded', text: plain});
+        }
+    };
+    walk(ast.program, node => {
+        if (isText(node)) {
+            delete node.extra;
+            note(node, node.value);
+        } else if (node.type === 'TemplateLiteral') note(node, node.quasis.map(partText).join(GAP));
+        else if (node.type === 'RegExpLiteral') note(node, plainPattern(node.pattern));
+        else if (node.type === 'Identifier') names.add(node.name);
+    });
+    writing.push({line: 0, kind: 'names', text: [...names].join(GAP)});
+    return hiddenStrings;
+};
+
+const makeMask = () => {
+    let texts = 0;
+    return value => `[text ${++texts}, ${value.length} characters]`;
+};
+
+const maskTexts = (ast, mask) => {
+    const names = new Map();
+    walk(ast.program, node => {
+        if (isText(node)) {
+            if (isProse(node.value)) node.value = mask(node.value);
+        } else if (node.type === 'TemplateLiteral') {
+            const whole = isProse(node.quasis.map(partText).join(GAP));
+            for (const part of node.quasis) {
+                const value = partText(part);
+                if (!value.trim() || !(whole || isProse(value))) continue;
+                const masked = mask(value);
+                part.value = {raw: masked, cooked: masked};
+            }
+        } else if (node.type === 'RegExpLiteral') {
+            if (!isProse(plainPattern(node.pattern))) return;
+            delete node.extra;
+            node.pattern = mask(node.pattern);
+        } else if (node.type === 'Identifier' && node.name.length > LONG_NAME) {
+            if (!names.has(node.name)) names.set(node.name, `longName${names.size + 1}`);
+            node.name = names.get(node.name);
+        }
+    });
+};
+
 const clean = source => {
     const ast = parse(source, {sourceType: 'unambiguous', allowReturnOutsideFunction: true});
     const writing = (ast.comments || []).map(comment => ({line: lineOf(comment), kind: 'comment', text: comment.value.trim()}));
     if (ast.program.interpreter) writing.push({line: 1, kind: 'comment', text: ast.program.interpreter.value});
     dropDirectives(ast, writing);
     joinStrings(ast);
-    const hiddenStrings = [];
-    walk(ast.program, node => {
-        if (node.type !== 'StringLiteral') return;
-        delete node.extra;
-        const plain = decoded(node.value);
-        if (!plain) return;
-        hiddenStrings.push({line: lineOf(node), text: plain});
-        if (isReadable(plain)) writing.push({line: lineOf(node), kind: 'encoded', text: plain});
-    });
+    const hiddenStrings = readTexts(ast, writing);
     const code = print(ast);
-
-    const names = new Map();
-    let texts = 0;
-    const mask = value => `[text ${++texts}, ${value.length} characters]`;
-    const note = (node, text) => isReadable(text) && writing.push({line: lineOf(node), kind: 'string', text});
-    walk(ast.program, node => {
-        if (node.type === 'StringLiteral') {
-            note(node, node.value);
-            if (isProse(node.value)) node.value = mask(node.value);
-        } else if (node.type === 'TemplateElement') {
-            const value = node.value.cooked ?? node.value.raw;
-            note(node, value);
-            if (isProse(value)) {
-                const masked = mask(value);
-                node.value = {raw: masked, cooked: masked};
-            }
-        } else if (node.type === 'RegExpLiteral') {
-            const value = node.pattern.replace(/\\[sbwd]|\\x20|[[\](){}+*?^$|\\]/g, ' ');
-            note(node, value);
-            if (isReadable(value)) {
-                delete node.extra;
-                node.pattern = mask(node.pattern);
-            }
-        } else if (node.type === 'Identifier' && node.name.length > LONG_NAME) {
-            if (!names.has(node.name)) {
-                names.set(node.name, `longName${names.size + 1}`);
-                writing.push({line: lineOf(node), kind: 'name', text: node.name});
-            }
-            node.name = names.get(node.name);
-        }
-    });
-    const blindStrings = hiddenStrings.map(entry => (isReadable(entry.text) ? {...entry, text: mask(entry.text)} : entry));
+    const mask = makeMask();
+    maskTexts(ast, mask);
+    const blindStrings = hiddenStrings.map(entry => (isProse(entry.text) ? {...entry, text: mask(entry.text)} : entry));
     return {code, blindCode: print(ast), writing, hiddenStrings, blindStrings};
 };
 
