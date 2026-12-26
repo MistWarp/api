@@ -69,7 +69,7 @@ applyTags(nullTagged, {tags: [null, "Games"]})
 testing.assert(nullTagged.tags == ["games"], "null tags are skipped")
 testing.assert(applyTags(tagged, {tags: "games"}).message == "tags must be a list" and tagged.tags.len == 10, "tags must be a list")
 
-object product = {id: "Pack", name: "Pack", description: "d", price: 10, grantsItem: "sword", icon: "https://i.example/i.png"}
+object product = {id: "Pack", name: "Pack", description: "d", price: 10, grantsItem: "sword", icon: "data:image/png,a"}
 object shop = {id: "p1"}
 def productWith(object base, string id, string name, number price, string icon, string grantsItem) object (
   object copy = base.clone()
@@ -84,7 +84,12 @@ testing.assert(!isRefused(applyGameProducts(shop, {gameProducts: [product]})) an
 testing.assert(applyGameProducts(shop, {gameProducts: [product, product]}).message == "game product ids must be unique lowercase identifiers", "product ids are unique")
 testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "", 1, "", "")]}).message == "invalid game product name or description", "products need a name")
 testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "X", 1001, "", "")]}).message == "game product prices must be between 0 and 1000 credits", "product prices are capped")
-testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "X", 1, "ftp://i", "")]}).message == "game product icons must be image data URLs or image URLs", "product icons are images")
+testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "X", 1, "ftp://i", "")]}).message == "game product icons must be image data URLs", "product icons are images")
+testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "X", 1, "https://i.example/i.png", "")]}).message == "game product icons must be image data URLs", "product icons are embedded")
+object olderShop = {id: "p2", gameProducts: [productWith(product, "x", "X", 1, "https://i.example/i.png", "")]}
+testing.assert(applyGameProducts(olderShop, {gameProducts: [productWith(product, "x", "X", 1, "https://i.example/other.png", "")]}).message == "game product icons must be image data URLs", "a linked icon cannot be changed to another link")
+testing.assert(applyGameProducts(olderShop, {gameProducts: [productWith(product, "y", "Y", 1, "https://i.example/i.png", "")]}).message == "game product icons must be image data URLs", "a linked icon cannot move to a new product")
+testing.assert(!isRefused(applyGameProducts(olderShop, {gameProducts: [productWith(product, "x", "Renamed", 2, "https://i.example/i.png", "")]})) and olderShop.gameProducts[1].name == "Renamed" and olderShop.gameProducts[1].icon == "https://i.example/i.png", "a product that already has a linked icon can still be edited")
 testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "X", 1, "data:image/png," ++ ("a" * 100000), "")]}).message == "game product icons must be smaller than 100KB", "product icons are capped in bytes")
 testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x", "X", 1, "", "Bad!")]}).message == "invalid portable item id on game product", "granted item ids are checked")
 
