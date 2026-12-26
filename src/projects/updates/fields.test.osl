@@ -96,21 +96,27 @@ testing.assert(applyGameProducts(shop, {gameProducts: [productWith(product, "x",
 object plainProduct = {id: "plain", name: "Plain", price: 3}
 testing.assert(!isRefused(applyGameProducts(shop, {gameProducts: [plainProduct]})) and shop.gameProducts[1].icon == "" and shop.gameProducts[1].description == "" and shop.gameProducts[1].grantsItem == "", "a product without an icon, description or grant is accepted")
 testing.assert(!isRefused(applyGameProducts(shop, {gameProducts: [{id: "free", name: "Free", icon: null}]})) and shop.gameProducts[1].price == 0 and shop.gameProducts[1].icon == "", "null product fields are empty")
-testing.assert(portableItemVisual({type: "image", url: "https://i.example/a.png"}).visual.url == "https://i.example/a.png", "HTTPS images are kept")
-testing.assert(portableItemVisual({type: "image", url: "http://i.example/a.png"}).error == "portable item images must use a short HTTPS URL", "plain HTTP images are refused")
-testing.assert(portableItemVisual({type: "image", url: "data:image/png," ++ ("a" * 100000)}).error == "portable item images must be smaller than 100KB", "data images are capped")
-testing.assert(portableItemVisual({type: "Costume", assetId: "abcdefgh", dataFormat: "SVG"}).visual.dataFormat == "svg", "costumes are normalized")
-testing.assert(portableItemVisual({type: "costume", assetId: "short", dataFormat: "png"}).error == "invalid portable item costume asset", "costume ids are checked")
-testing.assert(portableItemVisual({}).error == "portable items need an image or costume", "items need a visual")
+object noItems = {id: "p1"}
+object linkedItems = {id: "p2", gameItems: [{id: "a", name: "A", visual: {type: "image", url: "https://i.example/a.png"}}, {id: "b", name: "B", image: "https://i.example/b.png"}]}
+testing.assert(portableItemVisual(noItems, "a", {type: "image", url: "data:image/png,a"}).visual.url == "data:image/png,a", "embedded images are kept")
+testing.assert(portableItemVisual(noItems, "a", {type: "image", url: "https://i.example/a.png"}).error == "portable item images must be image data URLs", "linked images are refused")
+testing.assert(portableItemVisual(linkedItems, "a", {type: "image", url: "https://i.example/a.png"}).visual.url == "https://i.example/a.png", "an item that already has a linked image keeps it")
+testing.assert(portableItemVisual(linkedItems, "b", {type: "image", url: "https://i.example/b.png"}).visual.url == "https://i.example/b.png", "an item in the older format keeps its linked image")
+testing.assert(portableItemVisual(linkedItems, "a", {type: "image", url: "https://i.example/other.png"}).error == "portable item images must be image data URLs", "a linked image cannot be changed to another link")
+testing.assert(portableItemVisual(linkedItems, "c", {type: "image", url: "https://i.example/a.png"}).error == "portable item images must be image data URLs", "a linked image cannot move to a new item")
+testing.assert(portableItemVisual(noItems, "a", {type: "image", url: "data:image/png," ++ ("a" * 100000)}).error == "portable item images must be smaller than 100KB", "data images are capped")
+testing.assert(portableItemVisual(noItems, "a", {type: "Costume", assetId: "abcdefgh", dataFormat: "SVG"}).visual.dataFormat == "svg", "costumes are normalized")
+testing.assert(portableItemVisual(noItems, "a", {type: "costume", assetId: "short", dataFormat: "png"}).error == "invalid portable item costume asset", "costume ids are checked")
+testing.assert(portableItemVisual(noItems, "a", {}).error == "portable items need an image or costume", "items need a visual")
 
 object items = {id: "p1"}
-testing.assert(!isRefused(applyGameItems(items, {gameItems: [{id: "Sword", name: "Sword", image: "https://i.example/s.png"}, {id: "hat", name: "Hat", visual: {type: "costume", assetId: "abcdefgh", dataFormat: "png"}, gameAwardable: false}]})), "items are accepted")
+testing.assert(!isRefused(applyGameItems(items, {gameItems: [{id: "Sword", name: "Sword", image: "data:image/png,s"}, {id: "hat", name: "Hat", visual: {type: "costume", assetId: "abcdefgh", dataFormat: "png"}, gameAwardable: false}]})), "items are accepted")
 testing.assert(items.gameItems[1].id == "sword" and items.gameItems[1].visual.type == "image" and items.gameItems[1].gameAwardable == true and items.gameItems[2].gameAwardable == false, "item images fall back and awardability defaults on")
-testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A", image: "https://i"}, {id: "A", name: "A", image: "https://i"}]}).message == "portable item ids must be unique lowercase identifiers", "item ids are unique")
+testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A", image: "data:image/png,i"}, {id: "A", name: "A", image: "data:image/png,i"}]}).message == "portable item ids must be unique lowercase identifiers", "item ids are unique")
 testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "", image: ""}]}).message == "invalid portable item definition", "items need a name")
 testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A", image: ""}]}).message == "portable items need an image or costume", "item visual errors reach the caller")
 testing.assert(applyGameItems(items, {gameItems: [{id: "a", name: "A"}]}).message == "portable items need an image or costume", "an item without a visual needs one")
-testing.assert(portableItemVisual({type: "image"}).error == "portable item images must use a short HTTPS URL", "an image visual without a URL is refused")
+testing.assert(portableItemVisual(noItems, "a", {type: "image"}).error == "portable item images must be image data URLs", "an image visual without a URL is refused")
 
 object granted = {id: "p1", gameProducts: [{id: "pack", grantsItem: "sword"}], gameItems: [{id: "sword"}]}
 testing.assert(!isRefused(gameGrantRefusal(granted, {gameItems: []})), "products may grant defined items")
