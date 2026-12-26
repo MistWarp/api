@@ -123,7 +123,7 @@ def stageR2Blob(string key, BlobBody body, string contentType, string contentEnc
   boolean saved = true
   if !fs.exists(path) (
     void fs.mkdir(parentDirOf(path), {recursive: true})
-    saved = fs.writeFileBytes(path, body)
+    saved = fs.writeFileBytes(path, body).isOk()
   )
   if saved and !r2Local (
     saved = queueR2UploadLocked(key, contentType, contentEncoding)
@@ -175,7 +175,7 @@ def flushR2UploadQueue() (
     if !removed and (r2UploadReady(item, activity, now) or uploadAge >= 3600000) (
       boolean uploaded = (item.uploaded ?? false).assert(boolean) or (stored.contains(key) and !key.startsWith("projects/"))
       if !uploaded and uploadedItems < 64 and uploadedBytes < 268435456 and fs.exists(path) (
-        byte[] body = fs.readFileBytes(path).unwrapOr("".toBytes())
+        byte[] body = fs.readFileBytes(path).unwrapOr("".as<byte[]>)
         uploaded = r2PutEncoded(key, body, item.contentType.toStr(), item.contentEncoding.toStr())
         if uploaded (
           uploadedItems += 1
@@ -184,7 +184,7 @@ def flushR2UploadQueue() (
       )
       if uploaded (
         item.uploaded = true
-        removed = !fs.exists(path) or !r2UploadReady(item, activity, now) or fs.remove(path)
+        removed = !fs.exists(path) or !r2UploadReady(item, activity, now) or fs.remove(path).isOk()
       )
     )
     if !removed (
