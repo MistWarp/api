@@ -30,19 +30,14 @@ func UniqueTimestamp() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 10)
 }
 
-func ConcatenateFiles(outputPath string, inputPaths []any, expectedBytes float64) bool {
+func ConcatenateFiles(outputPath string, inputPaths []string, expectedBytes float64) bool {
 	output, err := os.Create(outputPath)
 	if err != nil {
 		return false
 	}
 	var written int64
 	ok := true
-	for _, value := range inputPaths {
-		path, isString := value.(string)
-		if !isString {
-			ok = false
-			break
-		}
+	for _, path := range inputPaths {
 		input, openErr := os.Open(path)
 		if openErr != nil {
 			ok = false

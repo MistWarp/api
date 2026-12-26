@@ -58,6 +58,7 @@ CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
+CHECK_STEPS.add("r2 checks")
 CHECK_STEPS.add("history replacement approval checks")
 CHECK_STEPS.add("small thumbnail checks")
 CHECK_STEPS.add("featured checks")
@@ -330,6 +331,39 @@ class FakeRotur(BaseHTTPRequestHandler):
         pass
 
 
+class FakeR2(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def answer(self, status, body=b"", content_type="application/xml"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def key(self):
+        return urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).split("/", 2)[-1]
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.objects[self.key()] = {"body": body, "type": self.headers.get("Content-Type"), "encoding": self.headers.get("Content-Encoding")}
+        self.answer(200)
+
+    def do_GET(self):
+        stored = self.server.objects.get(self.key())
+        if stored is None:
+            self.answer(404, b"<Error><Code>NoSuchKey</Code></Error>")
+            return
+        self.answer(200, stored["body"], stored["type"])
+
+    def do_DELETE(self):
+        self.server.objects.pop(self.key(), None)
+        self.answer(204)
+
+    def log_message(self, *args):
+        pass
+
+
 class Fault:
     def __init__(self, path):
         self.path = path
@@ -342,7 +376,7 @@ class Fault:
 
 
 class Server:
-    def __init__(self, binary, keep):
+    def __init__(self, binary, keep, r2=False):
         self.binary = os.path.abspath(binary)
         self.keep = keep
         self.dir = tempfile.mkdtemp(prefix="mw-smoke-")
@@ -355,6 +389,12 @@ class Server:
         with open(os.path.join(self.dir, ".env"), "w") as env:
             rotur = "http://127.0.0.1:%d" % self.rotur.server_address[1]
             env.write("PORT=%d\nAPP_URL=http://127.0.0.1:%d\nROTUR_BASE=%s\nROTUR_LOCAL_API_URL=%s\nROTUR_SERVICE_SECRET=smoke\nCOMMERCE_SERVICE_KEY=smoke\n" % (self.port, self.port, rotur, rotur))
+            self.r2 = None
+            if r2:
+                self.r2 = ThreadingHTTPServer(("127.0.0.1", 0), FakeR2)
+                self.r2.objects = {}
+                threading.Thread(target=self.r2.serve_forever, daemon=True).start()
+                env.write("R2_ENDPOINT=http://127.0.0.1:%d\nR2_BUCKET=smoke\nR2_ACCESS_KEY_ID=smoke\nR2_SECRET_ACCESS_KEY=smoke\n" % self.r2.server_address[1])
         with open(os.path.join(data, "agreement.json"), "w") as handle:
             json.dump({"version": 1, "text": "", "updatedAt": 1700000000000}, handle)
         with open(os.path.join(data, "agreement.md"), "w") as handle:
@@ -367,7 +407,10 @@ class Server:
         for token, (name, scope) in SCOPED_SESSIONS.items():
             with open(os.path.join(data, "sessions", "tok_%s.json" % token), "w") as handle:
                 json.dump({"username": name, "userId": USERS[name], "scope": scope, "parent": "tok_" + name, "createdAt": int(time.time() * 1000), "expiresAt": int(time.time() * 1000) + 86400000}, handle)
-        self.log = open(os.path.join(self.dir, "server.log"), "w")
+        self.start()
+
+    def start(self):
+        self.log = open(os.path.join(self.dir, "server.log"), "a")
         self.process = subprocess.Popen([self.binary], cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
         for _ in range(300):
             if self.process.poll() is not None:
@@ -381,13 +424,19 @@ class Server:
                 time.sleep(0.2)
         raise RuntimeError("server did not start, see " + self.log.name)
 
-    def stop(self):
+    def halt(self):
         self.process.terminate()
         try:
             self.process.wait(10)
         except subprocess.TimeoutExpired:
             self.process.kill()
         self.log.close()
+
+    def stop(self):
+        self.halt()
+        if self.r2:
+            self.r2.shutdown()
+            self.r2.server_close()
         self.rotur.shutdown()
         self.rotur.server_close()
         if not self.keep:
@@ -775,6 +824,48 @@ def editor_history_checks(server):
         "switch preserved both tips": switch_code == 200 and after_switch["gitBranch"] == "draft" and final.refs.get("main") == main_head["gitHead"] and final.refs.get("draft") == draft_head["gitHead"],
         "rewind refused": rewind_status == 409 and rewind.get("code") == "history_diverged" and kept_revision,
     }
+
+
+def r2_checks(binary, keep):
+    server = Server(binary, keep, r2=True)
+    stored = server.r2.objects
+    checks = {}
+    try:
+        server.call("POST", "/v1/agreement/accept", "sam", {})
+        body, thumbnail = b"<svg/>", b"\x89PNG backpack"
+        fields = {"type": "costume", "mime": "image/svg+xml", "name": "Cat", "thumbnailMime": "image/png"}
+        status, added, _ = server.form("/v1/me/backpack", "sam", fields, {"body": body, "thumbnail": thumbnail})
+        checks["backpack item saved"] = status in (200, 201)
+        checks["backpack bytes reach r2"] = sorted(item["body"] for item in stored.values()) == sorted([body, thumbnail])
+        listed = server.call("GET", "/v1/me/backpack", "sam")[1].get("items") or [{}]
+        status, _, _ = server.call("DELETE", "/v1/me/backpack/" + str(listed[0].get("id")), "sam")
+        checks["backpack delete clears r2"] = status == 200 and not stored
+        created = server.call("POST", "/v1/projects", "sam", {"title": "R2"})[1]
+        project_id = str(created.get("id", ""))
+        project = server.read_project(project_id)
+        server.halt()
+        key = "projects/%s/project.json" % project_id
+        project.update({"pendingJson": True, "jsonGzip": True, "jsonKey": key, "edited": 1700000000000})
+        project.update({name: 1700000000000 for name, value in project.items() if isinstance(value, (int, float)) and value > 1.6e12})
+        with open(os.path.join(server.dir, "data", "projects", project_id + ".json"), "w") as handle:
+            json.dump(project, handle)
+        os.makedirs(os.path.join(server.dir, "data", "staging"), exist_ok=True)
+        staged = gzip.compress(json.dumps(PROJECT_JSON).encode())
+        with open(os.path.join(server.dir, "data", "staging", project_id + ".json"), "wb") as handle:
+            handle.write(staged)
+        try:
+            server.start()
+            checks["starts with a staged project due"] = True
+        except RuntimeError:
+            checks["starts with a staged project due"] = False
+        checks["staged project reaches r2"] = [(item["body"], item["encoding"]) for item in stored.values()] == [(staged, "gzip")]
+        checks["staged project is no longer pending"] = not server.read_project(project_id).get("pendingJson")
+        if checks["starts with a staged project due"]:
+            status, parsed, _ = server.call("GET", "/v1/projects/%s/project.json" % project_id, "sam")
+            checks["staged project reads back"] = status == 200 and parsed == PROJECT_JSON
+    finally:
+        server.stop()
+    return checks
 
 
 def upload_flow(server, step, ids, steps):
@@ -1831,6 +1922,7 @@ def run(binary, sb3, keep):
         steps.append({"step": "blob inventory", "status": 0, "body": server.blob_inventory()})
     finally:
         server.stop()
+    steps.append({"step": "r2 checks", "status": 0, "body": r2_checks(binary, keep)})
     for record in steps:
         record["body"] = normalize(record["body"], ids)
     return steps

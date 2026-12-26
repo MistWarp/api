@@ -3,7 +3,7 @@ export {
 }
 
 def handleSetSpaceThumbnail(*serve.Context c) (
-  object space = (spaceDocs.findById(c.param("id")) ?? {})
+  object space = (spaceDocs.findById(c.param("id")).unwrap() ?? {})
   if space.len == 0 (
     c.notFound("space not found")
     return
@@ -43,14 +43,14 @@ def handleSetSpaceThumbnail(*serve.Context c) (
 def saveSpaceThumbnailLocked(string spaceId, string curator, byte[] data) object (
   sync.lock(spaceWriteLock(spaceId))
   defer sync.unlock(spaceWriteLock(spaceId))
-  object space = (spaceDocs.findById(spaceId) ?? {})
+  object space = (spaceDocs.findById(spaceId).unwrap() ?? {})
   if space.len == 0 (
     return {outcome: "missing"}
   )
   if !stillSpaceCurator(space, curator) (
     return {outcome: "curator"}
   )
-  if !fs.writeFileBytes(spaceThumbnailPath(spaceId), data) (
+  if !fs.writeFileBytes(spaceThumbnailPath(spaceId), data).isOk() (
     return {outcome: "failed"}
   )
   space.edited = timestamp

@@ -112,16 +112,16 @@ func TestConcatenateFilesChecksLength(t *testing.T) {
 	os.WriteFile(first, []byte("abc"), 0o644)
 	os.WriteFile(second, []byte("de"), 0o644)
 	output := filepath.Join(dir, "out")
-	if !ConcatenateFiles(output, []any{first, second}, 5) {
+	if !ConcatenateFiles(output, []string{first, second}, 5) {
 		t.Fatal("concatenation succeeds")
 	}
 	if data, _ := os.ReadFile(output); string(data) != "abcde" {
 		t.Fatalf("unexpected output %q", data)
 	}
-	if ConcatenateFiles(output, []any{first, second}, 6) || !Missing(output) {
+	if ConcatenateFiles(output, []string{first, second}, 6) || !Missing(output) {
 		t.Fatal("a length mismatch fails and removes the output")
 	}
-	if ConcatenateFiles(output, []any{first, filepath.Join(dir, "absent")}, 3) {
+	if ConcatenateFiles(output, []string{first, filepath.Join(dir, "absent")}, 3) {
 		t.Fatal("a missing chunk fails")
 	}
 }
