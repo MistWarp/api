@@ -7,7 +7,7 @@ export {
 }
 
 def pushProjectJsonToR2(object project, string gzipPath) boolean (
-  if !r2PutEncoded(project.jsonKey.toStr(), fs.readFileBytes(gzipPath).unwrapOr("".toBytes()), "application/json", "gzip") (
+  if !r2PutEncoded(project.jsonKey.toStr(), fs.readFileBytes(gzipPath).unwrapOr("".as<byte[]>), "application/json", "gzip") (
     return false
   )
   void fs.remove(stagingJsonPath(project.id.toStr()))
@@ -20,7 +20,7 @@ def stageProjectJson(object project, string gzipPath) boolean (
   if !copyFileReplacing(gzipPath, tmpPath) (
     return false
   )
-  if !fs.rename(tmpPath, path) (
+  if !fs.rename(tmpPath, path).isOk() (
     void fs.remove(tmpPath)
     return false
   )
@@ -97,7 +97,7 @@ def ensureProjectJsonSnapshot(object project) object (
     void fs.remove(tempPath)
     return {ok: false}
   )
-  byte[] snapshotBody = fs.readFileBytes(tempPath).unwrapOr("".toBytes())
+  byte[] snapshotBody = fs.readFileBytes(tempPath).unwrapOr("".as<byte[]>)
   string key = projectJsonSnapshotKey(contentHash(snapshotBody))
   if !stageR2Blob(key, snapshotBody, "application/json", "gzip") (
     void fs.remove(tempPath)
@@ -123,7 +123,7 @@ def ensureProjectWorkspaceSnapshots(object project) object (
     void fs.remove(tempPath)
     return {ok: false}
   )
-  byte[] workspaceBody = fs.readFileBytes(tempPath).unwrapOr("".toBytes())
+  byte[] workspaceBody = fs.readFileBytes(tempPath).unwrapOr("".as<byte[]>)
   string key = projectWorkspaceSnapshotKey(contentHash(workspaceBody))
   if !stageR2Blob(key, workspaceBody, "application/x-mistwarp-project", "") (
     void fs.remove(tempPath)
@@ -154,7 +154,7 @@ def flushProjectLocked(object project) (
         string gzipPath = path
         if !projectJsonIsGzip(project) (
           gzipPath = path ++ ".gz"
-          if !zip.gzip(path, gzipPath, {maxInputBytes: maxProjectJsonBytes, maxBytes: maxStoredProjectJsonBytes}) (
+          if !zip.gzip(path, gzipPath, {maxInputBytes: maxProjectJsonBytes, maxBytes: maxStoredProjectJsonBytes}).isOk() (
             return
           )
         )

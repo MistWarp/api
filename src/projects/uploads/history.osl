@@ -82,7 +82,7 @@ def createMergeCommit(*serve.Context c, object project, UploadRequest request, U
   string mergeDeltaPath = tmpDir ++ archive.workId ++ ".merge-delta.mwp"
   boolean mergeReady = copyProjectWorkspaceToPath(project, mergeTargetPath)
   mergeReady = mergeReady and copyProjectWorkspaceToPath(mergeSource, mergeSourcePath)
-  mergeReady = mergeReady and fs.writeFileBytes(mergeTreePath, history.mergeTree)
+  mergeReady = mergeReady and fs.writeFileBytes(mergeTreePath, history.mergeTree, {durable: false}).isOk()
   HistoryIdentity identity = historyIdentity(project)
   string mergeBranch = if branchMerge then request.mergeTargetBranch else identity.branch
   number mergeTimestamp = timestamp
@@ -98,7 +98,7 @@ def createMergeCommit(*serve.Context c, object project, UploadRequest request, U
     void fs.remove(mergeDeltaPath)
     return refuseWithBody(409, {ok: false, error: "could not create the merge commit", code: "merge_unavailable"})
   )
-  adoptGeneratedHistory(history, merged, fs.readFileBytes(mergeDeltaPath).unwrapOr("".toBytes()))
+  adoptGeneratedHistory(history, merged, fs.readFileBytes(mergeDeltaPath).unwrapOr("".as<byte[]>))
   void fs.remove(mergeTargetPath)
   void fs.remove(mergeSourcePath)
   void fs.remove(mergeTreePath)
@@ -125,7 +125,7 @@ def createRestoreCommit(object project, UploadRequest request, UploadHistory his
     void fs.remove(restoreDeltaPath)
     return refuseWithBody(409, {ok: false, error: "could not restore that project version", code: "restore_unavailable"})
   )
-  adoptGeneratedHistory(history, restored, fs.readFileBytes(restoreDeltaPath).unwrapOr("".toBytes()))
+  adoptGeneratedHistory(history, restored, fs.readFileBytes(restoreDeltaPath).unwrapOr("".as<byte[]>))
   void fs.remove(restoreBasePath)
   void fs.remove(restoreDeltaPath)
   return noRefusal()
@@ -170,7 +170,7 @@ def materializeWorktreeAssets(object project, byte[] body, string extractDir, bo
   string incomingPath = workId ++ ".refs.mwp"
   string outputPath = workId ++ ".materialized.mwp"
   string fetchDir = workId ++ ".assets"
-  if !fs.writeFileBytes(incomingPath, body) (
+  if !fs.writeFileBytes(incomingPath, body, {durable: false}).isOk() (
     return {ok: false}
   )
   string basePath = ""
@@ -202,7 +202,7 @@ def materializeWorktreeAssets(object project, byte[] body, string extractDir, bo
   if refs == 0 (
     return {ok: true, refs: 0}
   )
-  byte[] data = fs.readFileBytes(outputPath).unwrapOr("".toBytes())
+  byte[] data = fs.readFileBytes(outputPath).unwrapOr("".as<byte[]>)
   void fs.remove(outputPath)
   return {ok: data.len > 0, refs: refs, data: data, size: data.len}
 )
@@ -222,7 +222,7 @@ def validateUploadedHistoryMode(object project, byte[] body, string metadata, st
       return {ok: false, error: "stored history unavailable; retry later"}
     )
   )
-  if !fs.writeFileBytes(incomingPath, body) (
+  if !fs.writeFileBytes(incomingPath, body, {durable: false}).isOk() (
     return {ok: false, error: "could not stage history"}
   )
   string forkBase = (project.remixBaseCommit ?? "").toStr()
@@ -241,7 +241,7 @@ def validateUploadedHistoryMode(object project, byte[] body, string metadata, st
   )
   object res = parsed.unwrap().assert(object)
   if res.ok (
-    byte[] data = fs.readFileBytes(outputPath).unwrapOr("".toBytes())
+    byte[] data = fs.readFileBytes(outputPath).unwrapOr("".as<byte[]>)
     res.data = data
     res.size = data.len
   )

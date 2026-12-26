@@ -1,6 +1,6 @@
 # AGENTS.md
 
-mistwarp-api is the OSL backend behind https://api.mistwarp.org/v1, for the MistWarp community site and editor (scratch-gui). It needs OSL 6.1. Community data is in SQLite (`data/community.db`), other state is JSON under `data/`, and project files are in Cloudflare R2.
+mistwarp-api is the OSL backend behind https://api.mistwarp.org/v1, for the MistWarp community site and editor (scratch-gui). It needs OSL 30.3. Community data is in SQLite (`data/community.db`), other state is JSON under `data/`, and project files are in Cloudflare R2.
 
 ## Where code goes
 
@@ -19,10 +19,13 @@ The editor and site depend on every path, method, middleware order, body limit a
 
 ## OSL traps
 
-- String `.len` counts characters. Use `.toBytes().len` for anything measured in bytes: stored sizes, quotas, body caps, R2 objects.
-- Arrays are shared on assignment and when passed to a function. `.assert(array)`, `?? []` and function returns copy, so after changing a copied array, write it back (`obj.field = list`).
+- String `.len` counts characters. Use `.as<byte[]>.len` for anything measured in bytes: stored sizes, quotas, body caps, R2 objects.
+- Arrays are shared on assignment, when passed to a function, and through `obj.field ?? []` or `.assertElse(array, [])`, so changing the result changes the stored object. `.assert(array)` and function returns copy, so after changing a copied array, write it back (`obj.field = list`).
 - `result`, `set`, `error`, `option`, `xml`, `thread`, `unknown` and `channel` are reserved type names, so don't use them as variable names.
+- Timeouts are in milliseconds everywhere, and `{timeout: 10}` gives up almost at once without a warning. `thread.sleep` takes milliseconds too, while `wait` takes seconds.
 - The runtime throws where older versions returned defaults. Read request values as `(c.query("x") ?? "")`, parse bodies with `requestJSON(c)`, discard unused calls with `void`, and end fallible reads with `.unwrapOr(<default>)`.
+- `r2Client.upload` throws on a `byte[]` that comes from a `byte[] | string` parameter, so pass `body.as<byte[]>`.
+- `fs.writeFile` flushes the file and its folder to disk before it returns. Keep that for anything stored: a flush also protects the saves before it, and without it a power cut can lose about 30 seconds of them. Pass `{durable: false}` only for caches and temporary files.
 
 ## Checks
 
