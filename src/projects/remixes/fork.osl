@@ -98,6 +98,11 @@ def forkHistoryBytes(object parent, number archiveBytes) number (
   return archiveBytes
 )
 
+def forkStorageBytes(object parent, number archiveBytes) number (
+  number historyBytes = forkHistoryBytes(parent, archiveBytes) + (parent.historyAssetBytes ?? 0).toNum()
+  return projectSizeBytes(parent) + min(archiveBytes, historyBytes)
+)
+
 def prepareFork(object source, ForkRequest request, UpdateLookups lookups) PreparedFork (
   object parent = source
   number projectLimit = request.benefits.maxProjects.toNum()
@@ -139,7 +144,7 @@ def prepareFork(object source, ForkRequest request, UpdateLookups lookups) Prepa
   void fs.remove(forkPath)
   PreparedFork prepared = PreparedFork{parent: parent, history: forkBody, manifest: forkHistory, hold: noStorageHold()}
   number historyBytes = forkHistoryBytes(parent, forkBody.len)
-  number forkBytes = projectSizeBytes(parent) + historyBytes + (parent.historyAssetBytes ?? 0).toNum()
+  number forkBytes = forkStorageBytes(parent, forkBody.len)
   if usesRoturStorage(request.userId) (
     object changes = forkStorageChanges(parent, request.id, historyBytes, forkBody.len)
     prepared.holdKey = storageHoldKey(request.userId, changes, request.enforceLimits)
