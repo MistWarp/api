@@ -19,6 +19,7 @@ boolean parentUnchanged = true
 boolean historyAssetReferences = false
 array heldNames = []
 array heldWhileStoring = []
+object snapshotHolds = {}
 *db.DB testDb = db.open(work ++ "/community.db")
 *db.Collection projectSearchDocs = testDb.collection("project_search")
 
@@ -162,6 +163,7 @@ def ownedProjectSlotCount(string userId, string username) number (
   return 0
 )
 def ensureProjectJsonSnapshot(object project, string assetHold) object (
+  snapshotHolds[assetHold] = true
   return {ok: true, project: project}
 )
 def ensureProjectWorkspaceSnapshots(object project, string assetHold) object (
@@ -226,6 +228,7 @@ def holdProjectFiles(string token, string id) object (
   return if parentUnchanged then {ok: true, project: project} else {ok: false}
 )
 def releaseAssetHold(string token) (
+  snapshotHolds.delete(token)
   heldNames = []
 )
 def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object (
@@ -377,6 +380,7 @@ parentUnchanged = true
 heldWhileStoring = []
 made = remix("p1")
 testing.assert(made.status == 201 and heldWhileStoring == ["a.svg", "old.svg"] and heldNames.len == 0, "the parent's files are held until the remix is saved")
+testing.assert(snapshotHolds.len == 0, "every hold on a file made for a remix is released")
 
 object referencedParent = {workspaceKey: "project-workspaces/hash.assets.mwp", historyBytes: 40}
 testing.assert(forkHistoryBytes(referencedParent, 400) == 400, "a remix counts its whole history while histories are stored whole")
