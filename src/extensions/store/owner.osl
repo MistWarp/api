@@ -41,6 +41,7 @@ def handleUpdateDetails(*serve.Context c) (
   extension.description = details.description
   extension.tags = details.tags
   extension.homepage = details.homepage
+  extension.detailsEdited = true
   if !putDocument(extensionDocs, extensionId, extension) (
     c.internalError("could not save the extension")
     return
@@ -74,7 +75,9 @@ def handleDeleteExtension(*serve.Context c) (
   if extension.len == 0 (
     return
   )
+  number using = extensionProjectIds(extension).len
   clearExtensionBanner(extension)
+  extension.blockIdFree = using == 0
   extension.votes = 0
   extension.status = "deleted"
   extension.updated = timestamp
@@ -84,7 +87,7 @@ def handleDeleteExtension(*serve.Context c) (
   )
   withdrawPendingVersions(extensionId)
   removeVotes(extensionId)
-  c.json(200, {ok: true, projects: extensionProjectIds(extension).len})
+  c.json(200, {ok: true, projects: using})
 )
 
 def currentVersion(string extensionId, string version) object (
@@ -116,14 +119,14 @@ def takeVersionBack(object extension, object entry) string (
   if newest.len == 0 (
     return "This is the only published version. Hide or delete the extension instead."
   )
-  entry.retired = true
-  if !putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) (
-    return "could not save the version"
-  )
   extension.version = newest.version
   extension.summary = newest.summary ?? ""
   extension.permissions = newest.permissions ?? []
-  return if putDocument(extensionDocs, extension["_id"].toStr(), extension) then "" else "could not save the extension"
+  if !putDocument(extensionDocs, extension["_id"].toStr(), extension) (
+    return "could not save the extension"
+  )
+  entry.retired = true
+  return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then "" else "could not save the version"
 )
 
 def handleRemoveVersion(*serve.Context c) (
