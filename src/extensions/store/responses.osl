@@ -1,6 +1,8 @@
 export {
   extensionProjectCount,
+  extensionProjectIds,
   extensionResponse,
+  projectsUsingUrl,
   versionResponse
 }
 
@@ -17,6 +19,12 @@ def extensionProjectCount(object extension) number (
   if known >= 0 (
     return known
   )
+  number count = extensionProjectIds(extension).len
+  extensionProjectCounts.set(extensionId, count)
+  return count
+)
+
+def extensionProjectIds(object extension) array (
   object projects = {}
   array urls = extensionAddresses(extension)
   for i urls.len (
@@ -25,9 +33,7 @@ def extensionProjectCount(object extension) number (
       projects[using[j].toStr()] = true
     )
   )
-  number count = projects.getKeys().len
-  extensionProjectCounts.set(extensionId, count)
-  return count
+  return projects.getKeys()
 )
 
 def extensionResponse(object extension, string viewerId) object (
@@ -43,7 +49,8 @@ def extensionResponse(object extension, string viewerId) object (
     url: if version == "" then "" else storeSourceUrl(extensionId, version),
     tags: extension.tags,
     homepage: extension.homepage ?? "",
-    image: extension.image ?? "",
+    image: extensionImage(extension),
+    banner: (extension.bannerAt ?? 0).toNum() > 0,
     summary: extension.summary ?? "",
     permissions: extension.permissions ?? [],
     status: extension.status,
@@ -57,12 +64,14 @@ def extensionResponse(object extension, string viewerId) object (
 
 def versionResponse(object entry, boolean own) object (
   boolean published = entry.status.toStr() == "published"
+  string address = if published then storeSourceUrl(entry.extensionId.toStr(), entry.version.toStr()) else ""
   object answer = {
     version: entry.version,
     notes: entry.notes,
-    status: entry.status,
+    status: if published and !isListedVersion(entry) then "retired" else entry.status,
     bytes: entry.bytes,
-    url: if published then storeSourceUrl(entry.extensionId.toStr(), entry.version.toStr()) else "",
+    url: address,
+    projects: if published then projectsUsingUrl(address).len else 0,
     hash: if published then entry.hash else "",
     created: entry.created,
     decided: entry.decided ?? 0

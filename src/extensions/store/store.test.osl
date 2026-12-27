@@ -15,17 +15,22 @@ import "../../core/utils.osl"
 import "../reviews/publish.osl"
 import "../reviews/queue.osl"
 import "./accounts.osl"
+import "./banner.osl"
 import "./browse.osl"
 import "./import.osl"
 import "./listing.osl"
 import "./manage.osl"
 import "./model.osl"
+import "./owner.osl"
 import "./responses.osl"
 import "./submit.osl"
 
 string extensionStoreURL = "https://api.mistwarp.org/v1/extensions/"
 string testBase = "http://127.0.0.1:18371"
 string extensionStoreDir = "/tmp/mistwarp-extension-store-" ++ timestamp.toStr() ++ "/"
+string appURL = "https://api.mistwarp.org"
+string thumbnailsDir = extensionStoreDir
+number maxThumbBytes = 1048576
 string extensionReviewerKey = "reviewer-key"
 void fs.mkdir(extensionStoreDir, {recursive: true})
 *db.DB storeDb = db.open(":memory:")
@@ -70,6 +75,28 @@ def isGalleryExtensionUrl(string extensionUrl) boolean (
   return extensionUrl.startsWith("https://extensions.mistium.com/")
 )
 
+def thumbnailPath(string id) string (
+  return thumbnailsDir ++ id ++ ".png"
+)
+
+def removeThumbnail(string id) (
+  void fs.remove(thumbnailPath(id))
+)
+
+def sharedIndexEntries() array (
+  return [{id: "p1", views: 3, owner: "ada"}, {id: "p2", views: 9, owner: "bob"}, {id: "p3", views: 50, owner: "bob"}, {id: "p4", views: 80, owner: "banned"}]
+)
+
+def projectsVisibleTo(array entries, *serve.Context c) array (
+  array visible = []
+  for i entries.len (
+    if entries[i].assert(object).owner != "banned" (
+      visible.append(entries[i])
+    )
+  )
+  return visible
+)
+
 def contextAs(*serve.Context c) (
   string user = (c.header("X-Test-User") ?? "")
   c.set("authenticated", user != "")
@@ -92,6 +119,12 @@ store.GET("/extensions/:id", handleGetExtension)
 store.GET("/extensions/:id/:version/:file", handleExtensionSource)
 store.POST("/extensions", handleSubmitExtension)
 store.POST("/extensions/:id/versions", handleSubmitVersion)
+store.POST("/extensions/:id/banner", handleSetBanner)
+store.DELETE("/extensions/:id/banner", handleRemoveBanner)
+store.PUT("/extensions/:id", handleUpdateDetails)
+store.DELETE("/extensions/:id", handleDeleteExtension)
+store.DELETE("/extensions/:id/versions/:version", handleRemoveVersion)
+store.GET("/extensions/:id/projects", handleExtensionProjects)
 store.POST("/extensions/:id/vote", handleVoteExtension)
 store.POST("/extensions/:id/hide", handleHideExtension)
 store.POST("/extensions/:id/show", handleShowExtension)
@@ -118,7 +151,13 @@ def call(string method, string path, string user, object body) object (
   if path.startsWith("/extension-reviews") and user == "reviewer" (
     headers["X-Extension-Reviewer-Key"] = "reviewer-key"
   )
-  object response = if method == "GET" then requests.get(testBase ++ path, {headers: headers}).unwrap() else requests.post(testBase ++ path, {headers: headers, body: json.stringify(body)}).unwrap()
+  if method == "DELETE" (
+    object gone = requests.delete(testBase ++ path, {headers: headers}).unwrap()
+    object answer = json.parse(gone.body, {type: "object"}).unwrap().assert(object)
+    answer.httpStatus = gone.status
+    return answer
+  )
+  object response = if method == "GET" then requests.get(testBase ++ path, {headers: headers}).unwrap() else if method == "PUT" then requests.put(testBase ++ path, {headers: headers, body: json.stringify(body)}).unwrap() else requests.post(testBase ++ path, {headers: headers, body: json.stringify(body)}).unwrap()
   auto parsed = json.parse(response.body, {type: "object"})
   object data = if parsed.isOk() then parsed.unwrap().assert(object) else {text: response.body}
   data.httpStatus = response.status
@@ -317,6 +356,83 @@ testing.assert(extensionById("clock").votes == 0 and extensionById("bob-s").auth
 void call("POST", "/admin/store/extensions/clock/remove", "mist", {reason: "Test"})
 purgeUserExtensions("u_ada")
 testing.assert(call("POST", "/admin/store/extensions/clock/restore", "mist", {}).status == "unlisted" and extensionById("clock").author == "Deleted User", "restoring an extension of a deleted account keeps it hidden")
+def sendBanner(string id, string user, string data) object (
+  string body = "--edge\r\nContent-Disposition: form-data; name=\"banner\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\n" ++ data ++ "\r\n--edge--\r\n"
+  object response = requests.post(testBase ++ "/extensions/" ++ id ++ "/banner", {headers: {"X-Test-User": user, "Content-Type": "multipart/form-data; boundary=edge"}, body: body}).unwrap()
+  object data_ = json.parse(response.body, {type: "object"}).unwrap().assert(object)
+  data_.httpStatus = response.status
+  return data_
+)
+
+string webp = "RIFF1234WEBPVP8 "
+testing.assert(sendBanner("mist-s-utils", "bob", webp).httpStatus == 404, "only the author changes the banner")
+testing.assert(sendBanner("mist-s-utils", "mist", "<svg onload=alert(1)>").httpStatus == 400 and sendBanner("mist-s-utils", "mist", "RIFF1234WAVEfmt ").httpStatus == 400, "a banner has to be a picture")
+testing.assert(sendBanner("mist-s-utils", "mist", webp ++ ("a" * 1048576)).httpStatus == 400, "a banner over 1 MB is refused")
+object banner = sendBanner("mist-s-utils", "mist", webp)
+testing.assert(banner.httpStatus == 200 and banner.image.toStr().startsWith("https://api.mistwarp.org/thumbnails/extension-mist-s-utils.png?v="), "a new banner has its own address")
+object withBanner = call("GET", "/extensions/mist-s-utils", "", {})
+testing.assert(withBanner.extension.image == banner.image and withBanner.extension.banner == true and fs.readFile(thumbnailPath("extension-mist-s-utils")).unwrap() == webp, "the banner replaces the imported picture")
+testing.assert(call("DELETE", "/extensions/mist-s-utils/banner", "mist", {}).banner == false and !fs.exists(thumbnailPath("extension-mist-s-utils")) and call("GET", "/extensions/mist-s-utils", "", {}).extension.image == mine.image, "taking it away brings the old picture back")
+void sendBanner("mist-s-utils", "mist", webp)
+void call("POST", "/admin/store/extensions/mist-s-utils/remove", "mist", {reason: "Test"})
+testing.assert(!fs.exists(thumbnailPath("extension-mist-s-utils")), "removing an extension removes its banner")
+testing.assert(call("GET", "/extensions/mist-s-utils/projects", "", {}).httpStatus == 404, "a removed extension lists no projects")
+void call("POST", "/admin/store/extensions/mist-s-utils/restore", "mist", {})
+
+object using = call("GET", "/extensions/mist-s-utils/projects", "", {})
+testing.assert(using.total == 2 and using.projects[1].id == "p2" and using.projects[2].id == "p1", "the most viewed projects that use it come first")
+
+def publishAs(string user, string name, string blockId, string version) (
+  void call("POST", if version == "1" then "/extensions" else "/extensions/" ++ blockId ++ "/versions", user, listingNamed(name, blockId, version))
+  testing.assert(reviewNext("published", code ++ "//" ++ version).status == "published", name ++ " " ++ version ++ " is published")
+)
+
+def useIn(string blockId, string version, array projects) (
+  projectRecords[(extensionStoreURL ++ blockId ++ "/" ++ version ++ "/" ++ blockId ++ ".js").hashSHA256()] = {projects: projects}
+)
+
+publishAs("cy", "Dice", "dice", "1")
+publishAs("cy", "Dice", "dice", "2")
+publishAs("cy", "Dice", "dice", "3")
+object details = {description: "Rolls dice of any size", tags: ["games"], homepage: "", name: "Official Dice"}
+testing.assert(call("PUT", "/extensions/dice", "bob", details).httpStatus == 404, "only the author edits the details")
+testing.assert(call("PUT", "/extensions/dice", "cy", {description: "short"}).httpStatus == 400 and call("PUT", "/extensions/dice", "cy", {description: "Rolls dice of any size", homepage: "javascript:alert(1)"}).httpStatus == 400, "edited details follow the same rules")
+void call("POST", "/extensions/dice/versions", "cy", listingNamed("Dice", "dice", "4"))
+object edited = call("PUT", "/extensions/dice", "cy", details).extension
+testing.assert(edited.description == "Rolls dice of any size" and edited.tags == ["games"] and edited.name == "Dice", "the author edits the details, and a new name goes through review")
+testing.assert(extensionVersionDocs.findOne({extensionId: "dice", version: "4"}).unwrap().description == "Rolls dice of any size", "a version that waits keeps the edited details")
+testing.assert(call("DELETE", "/extensions/dice/versions/4", "bob", {}).httpStatus == 404 and call("DELETE", "/extensions/dice/versions/4", "cy", {}).version == "3", "the author withdraws a version that waits")
+testing.assert(call("POST", "/extension-reviews", "reviewer", {}).review == null, "a withdrawn version isn't reviewed")
+
+useIn("dice", "3", ["p1"])
+testing.assert(call("DELETE", "/extensions/dice/versions/3", "cy", {}).version == "2" and call("DELETE", "/extensions/dice/versions/2", "cy", {}).version == "1", "taking versions back returns to the one before")
+testing.assert(call("DELETE", "/extensions/dice/versions/1", "cy", {}).httpStatus == 400 and call("DELETE", "/extensions/dice/versions/3", "cy", {}).httpStatus == 404, "the last version stays, and a version is taken back once")
+testing.assert(call("GET", "/extensions/dice/3/dice.js", "", {}).httpStatus == 200 and call("GET", "/extensions/dice/2/dice.js", "", {}).httpStatus == 404, "a version that a project uses keeps its code online")
+array left_ = call("GET", "/extensions/dice", "", {}).versions
+testing.assert(left_.len == 2 and left_[1].status == "retired" and left_[2].version == "1", "players only see the versions they can load")
+testing.assert(call("POST", "/extensions/dice/versions", "cy", listingNamed("Dice", "dice", "3")).httpStatus == 400, "a number that was taken back isn't used again")
+
+void call("POST", "/extensions/dice/vote", "bob", {vote: true})
+void sendBanner("dice", "cy", webp)
+void call("POST", "/extensions/dice/versions", "cy", listingNamed("Dice", "dice", "5"))
+object inReview = call("POST", "/extension-reviews", "reviewer", {}).review
+testing.assert(call("PUT", "/extensions/dice", "cy", details).httpStatus == 409, "details wait while a version is being checked")
+testing.assert(call("DELETE", "/extensions/dice", "bob", {}).httpStatus == 404, "only the author deletes an extension")
+testing.assert(call("DELETE", "/extensions/dice", "cy", {}).projects == 1, "deleting says how many projects use it")
+testing.assert(call("POST", "/extension-reviews/" ++ inReview.id.toStr(), "reviewer", {claim: inReview.claim, outcome: "published", source: code, summary: "", permissions: []}).httpStatus == 409, "a review that finishes later doesn't publish a deleted extension")
+testing.assert(!fs.exists(thumbnailPath("extension-dice")) and extensionVoteDocs.where("extensionId", "==", "dice").count().unwrap() == 0, "its banner and votes are gone")
+testing.assert(call("GET", "/extensions?q=dice", "", {}).total == 0 and call("GET", "/me/extensions", "cy", {}).extensions.len == 0, "it leaves the store and the author's list")
+object deleted = call("GET", "/extensions/dice", "cy", {})
+testing.assert(deleted.extension.status == "deleted" and deleted.own == false and deleted.versions.len == 1 and deleted.versions[1].version == "3", "projects that use it can still look up what it does")
+testing.assert(call("GET", "/extensions/dice/3/dice.js", "", {}).httpStatus == 200 and call("GET", "/extensions/dice/1/dice.js", "", {}).httpStatus == 404, "only the code that projects use stays")
+testing.assert(call("POST", "/extensions/dice/show", "cy", {}).httpStatus == 404 and call("POST", "/extensions/dice/versions", "cy", listingNamed("Dice", "dice", "6")).httpStatus == 404 and sendBanner("dice", "cy", webp).httpStatus == 404, "a deleted extension can't be changed")
+testing.assert(call("POST", "/extensions", "dan", listingNamed("Dice", "dice", "1")).httpStatus == 409, "its ID stays taken while projects use it")
+useIn("dice", "3", [])
+testing.assert(call("GET", "/extensions/dice", "", {}).httpStatus == 404 and call("GET", "/extensions/dice/3/dice.js", "", {}).httpStatus == 404, "it is gone once no project uses it")
+testing.assert(call("POST", "/extensions", "dan", listingNamed("Dice", "dice", "1")).extension.id != "dice", "nobody else gets its address")
+purgeUserExtensions("u_cy")
+testing.assert(extensionById("dice").status == "deleted", "deleting the account keeps it deleted")
+
 mine.owner = "nobody"
 testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "an import needs a real owner")
 
