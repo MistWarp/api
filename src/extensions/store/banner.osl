@@ -1,0 +1,93 @@
+export {
+  clearExtensionBanner,
+  extensionImage,
+  handleRemoveBanner,
+  handleSetBanner
+}
+
+def bannerId(string extensionId) string (
+  return "extension-" ++ extensionId
+)
+
+def extensionImage(object extension) string (
+  number changed = (extension.bannerAt ?? 0).toNum()
+  if changed > 0 (
+    return appURL ++ "/thumbnails/" ++ bannerId(extension["_id"].toStr()) ++ ".png?v=" ++ changed.toStr()
+  )
+  return (extension.image ?? "").toStr()
+)
+
+def hasBytes(byte[] data, number skipped, array expected) boolean (
+  if data.len < skipped + expected.len (
+    return false
+  )
+  for i expected.len (
+    if data[skipped + i].toNum() != expected[i].toNum() (
+      return false
+    )
+  )
+  return true
+)
+
+def isBannerImage(byte[] data) boolean (
+  boolean isPng = hasBytes(data, 0, [137, 80, 78, 71, 13, 10, 26, 10])
+  boolean isJpeg = hasBytes(data, 0, [255, 216, 255])
+  boolean isWebp = hasBytes(data, 0, [82, 73, 70, 70]) and hasBytes(data, 8, [87, 69, 66, 80])
+  return isPng or isJpeg or isWebp
+)
+
+def clearExtensionBanner(object extension) (
+  if (extension.bannerAt ?? 0).toNum() > 0 (
+    removeThumbnail(bannerId(extension["_id"].toStr()))
+    extension.bannerAt = 0
+  )
+)
+
+def answerBanner(*serve.Context c, object extension) (
+  if !putDocument(extensionDocs, extension["_id"].toStr(), extension) (
+    c.internalError("could not save the banner")
+    return
+  )
+  c.json(200, {ok: true, image: extensionImage(extension), banner: (extension.bannerAt ?? 0).toNum() > 0})
+)
+
+def handleSetBanner(*serve.Context c) (
+  auto fileResult = c.formFile("banner")
+  if fileResult.isErr() (
+    c.badRequest("missing banner file")
+    return
+  )
+  object file = fileResult.unwrap()
+  if file.size.toNum() > maxThumbBytes (
+    c.badRequest("The banner is larger than 1 MB.")
+    return
+  )
+  if !isBannerImage(file.data.assert(byte[])) (
+    c.badRequest("The banner has to be a PNG, JPG or WebP image.")
+    return
+  )
+  string extensionId = c.param("id")
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  if !fs.writeFileBytes(thumbnailPath(bannerId(extensionId)), file.data).isOk() (
+    c.internalError("could not save the banner")
+    return
+  )
+  extension.bannerAt = timestamp
+  answerBanner(c, extension)
+)
+
+def handleRemoveBanner(*serve.Context c) (
+  sync.lock(extensionLock(c.param("id")))
+  defer sync.unlock(extensionLock(c.param("id")))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  clearExtensionBanner(extension)
+  answerBanner(c, extension)
+)

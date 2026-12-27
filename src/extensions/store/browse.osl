@@ -1,4 +1,5 @@
 export {
+  handleExtensionProjects,
   handleExtensionSource,
   handleGetExtension,
   handleListExtensions,
@@ -57,20 +58,47 @@ def handleListExtensions(*serve.Context c) (
   c.json(200, {ok: true, total: found.len, extensions: extensions})
 )
 
+def handleExtensionProjects(*serve.Context c) (
+  object extension = extensionById(c.param("id"))
+  string status = (extension.status ?? "").toStr()
+  if status != "published" and status != "unlisted" (
+    c.notFound("extension not found")
+    return
+  )
+  object using = {}
+  array ids = extensionProjectIds(extension)
+  for i ids.len (
+    using[ids[i].toStr()] = true
+  )
+  array found = []
+  array shared = projectsVisibleTo(sharedIndexEntries(), c)
+  for i shared.len (
+    if using.contains(shared[i].assert(object).id.toStr()) (
+      found.append(shared[i])
+    )
+  )
+  found.sortBy("views", "descending")
+  number offset = clampNumber(c.queryInt("offset", 0), 0, found.len)
+  c.json(200, {ok: true, total: found.len, projects: paginate(found, offset, clampNumber(c.queryInt("limit", 8), 1, 48))})
+)
+
 def handleGetExtension(*serve.Context c) (
   object extension = extensionById(c.param("id"))
   string viewerId = contextString(c, "userId")
   boolean own = extension.len > 0 and viewerId != "" and (extension.authorId.toStr() == viewerId or contextBool(c, "isAdmin"))
   string status = (extension.status ?? "").toStr()
-  if extension.len == 0 or ((status == "pending" or status == "withdrawn" or status == "removed") and !own) (
+  boolean neverPublished = status == "deleted" and extension.version.toStr() == ""
+  if extension.len == 0 or neverPublished or ((status == "pending" or status == "withdrawn" or status == "removed") and !own) (
     c.notFound("extension not found")
     return
   )
+  own = own and status != "deleted"
   array stored = if own then versionsOf(c.param("id")) else publishedVersions(c.param("id"))
   array versions = []
   for i stored.len (
     versions.append(versionResponse(stored[i].assert(object), own))
   )
+  void recountExtensionProjects(extension)
   c.json(200, {ok: true, extension: extensionResponse(extension, viewerId), versions: versions, own: own})
 )
 
@@ -81,7 +109,8 @@ def handleMyExtensions(*serve.Context c) (
   array extensions = []
   for i stored.len (
     object extension = stored[i].assert(object)
-    if extension.status.toStr() != "withdrawn" (
+    if extension.status.toStr() != "withdrawn" and extension.status.toStr() != "deleted" (
+      void recountExtensionProjects(extension)
       object answer = extensionResponse(extension, viewerId)
       array versions = versionsOf(extension["_id"].toStr())
       if versions.len > 0 (

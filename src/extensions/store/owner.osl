@@ -1,0 +1,153 @@
+export {
+  handleDeleteExtension,
+  handleRemoveVersion,
+  handleUpdateDetails
+}
+
+def updateWaitingVersions(string extensionId, object details) (
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    object entry = versions[i].assert(object)
+    if entry.status.toStr() == "queued" (
+      entry.description = details.description
+      entry.tags = details.tags
+      entry.homepage = details.homepage
+      void putDocument(extensionVersionDocs, entry["_id"].toStr(), entry)
+    )
+  )
+)
+
+def handleUpdateDetails(*serve.Context c) (
+  string extensionId = c.param("id")
+  object details = readDetails(requestJSON(c))
+  sync.lock("extension-reviews")
+  defer sync.unlock("extension-reviews")
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  details.name = extension.name
+  string error_ = detailsError(details)
+  if error_ != "" (
+    c.badRequest(error_)
+    return
+  )
+  if versionBeingRead(extensionId) (
+    c.json(409, {ok: false, code: "in_review", error: "A version is being checked right now. Try again in a few minutes."})
+    return
+  )
+  extension.description = details.description
+  extension.tags = details.tags
+  extension.homepage = details.homepage
+  extension.detailsEdited = true
+  if !putDocument(extensionDocs, extensionId, extension) (
+    c.internalError("could not save the extension")
+    return
+  )
+  updateWaitingVersions(extensionId, details)
+  c.json(200, {ok: true, extension: extensionResponse(extension, contextString(c, "userId"))})
+)
+
+def versionBeingRead(string extensionId) boolean (
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    if versions[i].assert(object).status.toStr() == "reviewing" (
+      return true
+    )
+  )
+  return false
+)
+
+def removeVotes(string extensionId) (
+  array votes = extensionVoteDocs.where("extensionId", "==", extensionId).all()
+  for i votes.len (
+    void extensionVoteDocs.deleteOne({_id: votes[i].assert(object)["_id"]})
+  )
+)
+
+def handleDeleteExtension(*serve.Context c) (
+  string extensionId = c.param("id")
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  number using = extensionProjectIds(extension).len
+  clearExtensionBanner(extension)
+  extension.blockIdFree = using == 0
+  extension.votes = 0
+  extension.status = "deleted"
+  extension.updated = timestamp
+  if !putDocument(extensionDocs, extensionId, extension) (
+    c.internalError("could not delete the extension")
+    return
+  )
+  withdrawPendingVersions(extensionId)
+  removeVotes(extensionId)
+  c.json(200, {ok: true, projects: using})
+)
+
+def currentVersion(string extensionId, string version) object (
+  array versions = versionsOf(extensionId)
+  for i versions.len (
+    object entry = versions[i].assert(object)
+    string status = entry.status.toStr()
+    if entry.version.toStr() == version and (status == "queued" or status == "reviewing" or isListedVersion(entry)) (
+      return entry
+    )
+  )
+  return {}
+)
+
+def takeVersionBack(object extension, object entry) string (
+  if entry.status.toStr() != "published" (
+    entry.status = "withdrawn"
+    entry.decided = timestamp
+    return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then "" else "could not save the version"
+  )
+  object newest = {}
+  array listed = listedVersions(extension["_id"].toStr())
+  for i listed.len (
+    object other = listed[i].assert(object)
+    if other["_id"] != entry["_id"] and isNewerVersion(other.version.toStr(), (newest.version ?? "").toStr()) (
+      newest = other
+    )
+  )
+  if newest.len == 0 (
+    return "This is the only published version. Hide or delete the extension instead."
+  )
+  extension.version = newest.version
+  extension.summary = newest.summary ?? ""
+  extension.permissions = newest.permissions ?? []
+  if !putDocument(extensionDocs, extension["_id"].toStr(), extension) (
+    return "could not save the extension"
+  )
+  entry.retired = true
+  return if putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) then "" else "could not save the version"
+)
+
+def handleRemoveVersion(*serve.Context c) (
+  string extensionId = c.param("id")
+  sync.lock("extension-reviews")
+  defer sync.unlock("extension-reviews")
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  object entry = currentVersion(extensionId, c.param("version"))
+  if entry.len == 0 (
+    c.notFound("version not found")
+    return
+  )
+  string error_ = takeVersionBack(extension, entry)
+  if error_ != "" (
+    c.badRequest(error_)
+    return
+  )
+  c.json(200, {ok: true, version: extension.version})
+)

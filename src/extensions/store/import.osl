@@ -62,9 +62,18 @@ def answerImport(*serve.Context c, object extension, object listing, boolean sav
 def importVersion(*serve.Context c, object extension, object listing) (
   string extensionId = extension["_id"].toStr()
   string source = listing.source.toStr()
+  if (extension.detailsEdited ?? false) == true (
+    listing.description = extension.description
+    listing.tags = extension.tags
+    listing.homepage = extension.homepage
+  )
   array published = publishedVersions(extensionId)
   if published.len > 0 and published[1].assert(object).hash.toStr() == source.hashSHA256() (
     object newest = published[1].assert(object)
+    if !isListedVersion(newest) (
+      c.json(409, {ok: false, code: "version_retired", error: "the author took version " ++ newest.version.toStr() ++ " back"})
+      return
+    )
     newest.permissions = listing.permissions
     listing.version = newest.version
     answerImport(c, extension, listing, putDocument(extensionVersionDocs, newest["_id"].toStr(), newest) and applyVersion(extension, listing), false)
@@ -115,6 +124,10 @@ def handleImportExtension(*serve.Context c) (
   defer sync.unlock(extensionLock(extensionId))
   object stored = extensionById(extensionId)
   object extension = if stored.len > 0 then stored else target
+  if extension.status.toStr() == "deleted" (
+    c.json(409, {ok: false, code: "extension_deleted", error: "the author deleted this extension"})
+    return
+  )
   extension.image = image
   array known = extension.legacyUrls.assert(array)
   for i legacyUrls.len (

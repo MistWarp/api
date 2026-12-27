@@ -1,5 +1,7 @@
 export {
+  detailsError,
   isNewerVersion,
+  readDetails,
   readListing
 }
 
@@ -48,12 +50,32 @@ def listingTags(object body) array (
   return tags
 )
 
-def listingError(object listing) string (
+def readDetails(object body) object (
+  return {
+    description: listingText(body, "description"),
+    homepage: listingText(body, "homepage"),
+    tags: listingTags(body)
+  }
+)
+
+def detailsError(object listing) string (
   if listing.name.toStr().len < 2 or listing.name.toStr().len > 60 (
     return "Give the extension a name of 2 to 60 characters."
   )
   if listing.description.toStr().len < 10 or listing.description.toStr().len > 500 (
     return "Describe the extension in 10 to 500 characters."
+  )
+  string homepage = listing.homepage.toStr()
+  if homepage != "" and (homepage.len > 300 or !regex.match("^https://[^\\s\"'<>]+$", homepage)) (
+    return "The source link has to be an https address."
+  )
+  return ""
+)
+
+def listingError(object listing) string (
+  string error_ = detailsError(listing)
+  if error_ != "" (
+    return error_
   )
   if !regex.match("^[A-Za-z0-9]{2,60}$", listing.blockId.toStr()) (
     return "The extension's ID can only use letters and numbers. It's the id your getInfo() returns."
@@ -63,10 +85,6 @@ def listingError(object listing) string (
   )
   if listing.notes.toStr().len > 2000 (
     return "Keep the release notes under 2,000 characters."
-  )
-  string homepage = listing.homepage.toStr()
-  if homepage != "" and (homepage.len > 300 or !regex.match("^https://[^\\s\"'<>]+$", homepage)) (
-    return "The source link has to be an https address."
   )
   string source = listing.source.toStr()
   if source.strip() == "" (
