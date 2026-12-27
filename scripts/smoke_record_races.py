@@ -106,6 +106,7 @@ def changes_to_race(run):
         "a new title": Change(post(OWNER, "", {"title": "Renamed"}, "PUT"), lambda record: record["title"] == "Renamed", waits=True),
         "commit credits": Change(credit, lambda record: "bob" in json.dumps(record.get("commitMetadata")), waits=True),
         "a release": Change(post(OWNER, "/releases", release), lambda record: record.get("publicRelease"), waits=True),
+        "a release of the commit before it": Change(post(OWNER, "/releases", {**release, "commit": "before"}), lambda record: not record.get("publicRelease"), waits=True, statuses=(409,)),
         "a deleted release": Change(drop_release, lambda record: record.get("publicRelease") == "", prepare=lambda project_id: post(OWNER, "/releases", release)(project_id), waits=True),
         "an extension index": Change(lambda project_id: server.call("POST", "/v1/admin/projects/%s/extensions/index" % project_id, "mist", {"sources": {}}, timeout=60), lambda record: True, waits=True, statuses=(200, 409)),
     }

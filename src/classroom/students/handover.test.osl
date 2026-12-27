@@ -1,0 +1,121 @@
+import "std:testing"
+import "std:json"
+
+object records = {}
+object trash = {}
+object failing = {}
+array forks = []
+array submissions = []
+array restoredDuringMove = []
+
+object docs = {}
+class SubmissionQuery (
+  def where(string field, string test, string value) SubmissionQuery (
+    return self
+  )
+  def all() array (
+    return submissions
+  )
+)
+SubmissionQuery submissionDocs = SubmissionQuery()
+
+def copyOf(object value) object (
+  return json.parse(json.stringify(value), {type: "object"}).unwrap()
+)
+def putDocument(SubmissionQuery collection, string id, object document) boolean (
+  docs[id] = document
+  return true
+)
+def usernameForId(string id) string (
+  return "teacher"
+)
+def mistwarpBenefitsForUserId(string id) object (
+  return {}
+)
+def projectHasWorkspace(object project) boolean (
+  return true
+)
+def upsertIndexEntry(object project) boolean (
+  return true
+)
+def identityMatches(string ownerId, string owner, string userId, string username) boolean (
+  return ownerId == userId
+)
+def loadProject(string id) object (
+  return if records.contains(id) then {ok: true, project: copyOf(records[id].assert(object))} else {ok: false, missing: true}
+)
+def forkProjectFor(object project, string username, string userId, object benefits, string title, string note, boolean shared) object (
+  forks.append(project.id.toStr() ++ ">" ++ username)
+  return {ok: true, project: {id: "copy-" ++ project.id.toStr()}}
+)
+def changeIn(object store, string id, def(object) boolean change) ProjectChange (
+  if !store.contains(id) (
+    return missingProject({ok: false, missing: true})
+  )
+  if failing[id] == true (
+    return writtenProject({}, false)
+  )
+  object project = copyOf(store[id].assert(object))
+  if !change(project) (
+    return unchangedProject(project)
+  )
+  store[id] = project
+  return writtenProject(project, true)
+)
+def changeProject(string id, def(object) boolean change) ProjectChange (
+  return changeIn(records, id, change)
+)
+def changeTrashedProject(string id, def(object) boolean change) ProjectChange (
+  if restoredDuringMove.contains(id) (
+    records[id] = trash[id]
+    trash.delete(id)
+  )
+  return changeIn(trash, id, change)
+)
+def ownedIn(object store, string userId) array (
+  array owned = []
+  array ids = store.getKeys()
+  for i ids.len (
+    object project = store[ids[i].toStr()].assert(object)
+    if project.ownerId == userId (
+      owned.append(project)
+    )
+  )
+  return owned
+)
+def ownerIndexEntries(string username, boolean includeUnshared) array (
+  return ownedIn(records, "s1")
+)
+def trashedProjectsOwnedBy(string userId, string username) array (
+  return ownedIn(trash, userId)
+)
+
+import "../../storage/records/project_change.osl"
+import "./handover.osl"
+
+array team = [{username: "amy", userId: "s2"}]
+records.solo = {id: "solo", owner: "kid", ownerId: "s1", collaborators: [], title: "Solo"}
+records.group = {id: "group", owner: "kid", ownerId: "s1", collaborators: team, title: "Group"}
+trash.old = {id: "old", owner: "kid", ownerId: "s1", collaborators: [], title: "Old"}
+trash.back = {id: "back", owner: "kid", ownerId: "s1", collaborators: [], title: "Back"}
+restoredDuringMove.append("back")
+
+failing.group = true
+object first = handOverStudentProjects("s1", "kid", "parent", "u1")
+testing.assert(first.ok == false and records.group.ownerId == "s1", "a group project that could not be handed on stops the release and is not taken from the group")
+testing.assert(studentOwnsProjects("s1", "kid"), "the student still owns it")
+testing.assert(records.solo.ownerId == "u1" and trash.old.ownerId == "u1", "their own projects moved")
+testing.assert(records.back.ownerId == "u1" and !trash.contains("back"), "a project restored from the trash meanwhile moves too")
+
+failing.group = false
+object second = handOverStudentProjects("s1", "kid", "parent", "u1")
+testing.assert(second.ok == true and records.group.ownerId == "s2" and !studentOwnsProjects("s1", "kid"), "trying again passes the group project to the teammate")
+testing.assert(second.moved.len == 0, "a group project is not reported as moved to the claimant")
+
+submissions.append({_id: "w1", projectId: "solo", state: "turned_in"})
+object student = {_id: "s1", displayName: "Kid"}
+forks = []
+archiveSubmittedWork(student, {ownerId: "t1", owner: "teacher"})
+submissions[1] = docs.w1
+archiveSubmittedWork(student, {ownerId: "t1", owner: "teacher"})
+testing.assert(forks == ["solo>teacher"] and docs.w1.projectId == "copy-solo", "trying again does not copy submitted work twice")

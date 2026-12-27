@@ -50,11 +50,15 @@ def completeProjectPurchase(string key) object (
     number owed = entry.price.toNum()
     string seller = project.owner.toStr()
     array splits = (entry.splits ?? projectCommerceSplits(project)).assertElse(array, [])
+    boolean added = addToLibrary(buyer, project.id.toStr())
     ProjectChange sold = changeProject(project.id.toStr(), def(object latest) boolean -> (
       if hasBought(latest, buyer) (
         return false
       )
       recordSale(latest, buyer, owed, ownerAmountFromSplits(latest, owed, splits))
+      if added (
+        latest.saves = projectSaves(latest) + 1
+      )
       return true
     ))
     if sold.missing or sold.failed (
@@ -62,9 +66,6 @@ def completeProjectPurchase(string key) object (
     )
     project = sold.project
     if sold.saved (
-      if addToLibrary(buyer, project.id.toStr()) (
-        project.saves = bumpProjectSaves(project.id.toStr(), 1)
-      )
       upsertIndexEntry(project)
       siteBroadcastStats(project.id.toStr(), buyer, {saved: true})
       addPurchaseRecord(buyer, {projectId: project.id.toStr(), title: project.title, seller: seller, amount: owed, at: timestamp})

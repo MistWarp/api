@@ -119,7 +119,7 @@ def handleCreateRelease(*serve.Context c) (
   object release = {_id: releaseId, projectId: project.id, version: version, channel: releaseChannel, notes: notes, commit: commit, jsonGzip: true, jsonUrl: jsonUrl, assetsBase: assetsBaseUrl(), created: timestamp, creator: contextString(c, "username"), creatorId: contextString(c, "userId")}
   Refusal unsaved = noRefusal()
   runLocked(projectSaveLock(project.id.toStr()), def() -> (
-    unsaved = storeRelease(project.id.toStr(), release)
+    unsaved = storeRelease(project, release)
   ))
   if refused(c, unsaved) return
   storageSettleProject(project)
@@ -129,10 +129,14 @@ def handleCreateRelease(*serve.Context c) (
   c.json(201, {ok: true, release: publicReleaseRecord(release, projectJsonAccess(project, c))})
 )
 
-def storeRelease(string projectId, object release) Refusal (
+def storeRelease(object requested, object release) Refusal (
+  string projectId = requested.id.toStr()
   object loaded = loadProject(projectId)
   if loaded.ok != true (
     return refuse(404, "project not found")
+  )
+  if release.commit.toStr() != "" and projectGitHead(loaded.project.assert(object)) != projectGitHead(requested) (
+    return projectChangedRefusal()
   )
   object snapshot = ensureProjectJsonSnapshot(loaded.project.assert(object))
   if !snapshot.ok (

@@ -1,0 +1,121 @@
+def setProjectOwner(object project, string username, string userId) (
+  project.owner = username
+  project.ownerId = userId
+  project.ownerType = ""
+  project.edited = timestamp
+)
+
+def moveProjectOwner(string id, string username, string userId) ProjectChange (
+  ProjectChange moved = changeProject(id, def(object project) boolean -> (
+    setProjectOwner(project, username, userId)
+    return true
+  ))
+  if moved.saved (
+    upsertIndexEntry(moved.project)
+  )
+  return moved
+)
+
+def passToTeammate(object project) boolean (
+  array team = project.collaborators.assertElse(array, [])
+  if team.len == 0 (
+    return false
+  )
+  object next = team[1].assert(object)
+  array rest = []
+  for i team.len (
+    if i > 1 (
+      rest.append(team[i])
+    )
+  )
+  project.collaborators = rest
+  setProjectOwner(project, next.username.toStr(), next.userId.toStr())
+  return true
+)
+
+def archiveSubmittedWork(object student, object classDoc) (
+  string teacherId = classDoc.ownerId.toStr()
+  string teacherName = usernameForId(teacherId)
+  if teacherName == "" (
+    teacherName = classDoc.owner.toStr()
+  )
+  array submissions = submissionDocs.where("studentId", "==", student["_id"].toStr()).all()
+  for i submissions.len (
+    object submission = submissions[i].assert(object)
+    string state = submission.state.toStr()
+    if (submission.groupId ?? "").toStr() == "" and (state == "turned_in" or state == "returned") and (submission.archived ?? false) != true (
+      auto loaded = loadProject(submission.projectId.toStr())
+      if loaded.ok and projectHasWorkspace(loaded.project.assert(object)) (
+        object project = loaded.project.assert(object)
+        object copy = forkProjectFor(project, teacherName, teacherId, mistwarpBenefitsForUserId(teacherId), (project.title.toStr() ++ " (" ++ student.displayName.toStr() ++ ")").trim(1, 100), "", false)
+        if copy.ok == true (
+          submission.projectId = copy.project.id
+        )
+      )
+      submission.archived = true
+      submission.studentName = student.displayName
+      putDocument(submissionDocs, submission["_id"].toStr(), submission)
+    )
+  )
+)
+
+def handOverProject(object project, string claimantName, string claimantId) ProjectChange (
+  if project.collaborators.assertElse(array, []).len == 0 (
+    return moveProjectOwner(project.id.toStr(), claimantName, claimantId)
+  )
+  if projectHasWorkspace(project) (
+    forkProjectFor(project, claimantName, claimantId, mistwarpBenefitsForUserId(claimantId), project.title.toStr(), "", false)
+  )
+  ProjectChange passed = changeProject(project.id.toStr(), passToTeammate)
+  if passed.saved (
+    upsertIndexEntry(passed.project)
+  )
+  boolean leftAlone = !passed.saved and !passed.missing and !passed.failed
+  return if leftAlone then moveProjectOwner(project.id.toStr(), claimantName, claimantId) else passed
+)
+
+def handOverTrashedProject(string id, string claimantName, string claimantId) ProjectChange (
+  ProjectChange handed = changeTrashedProject(id, def(object project) boolean -> (
+    project.owner = claimantName
+    project.ownerId = claimantId
+    project.collaborators = []
+    return true
+  ))
+  return if handed.missing then moveProjectOwner(id, claimantName, claimantId) else handed
+)
+
+def handOverStudentProjects(string studentId, string studentName, string claimantName, string claimantId) object (
+  boolean ok = true
+  array moved = []
+  array entries = ownerIndexEntries(studentName, true)
+  for i entries.len (
+    auto loaded = loadProject(entries[i].assert(object).id.toStr())
+    if loaded.ok (
+      ProjectChange handed = handOverProject(loaded.project.assert(object), claimantName, claimantId)
+      if handed.saved and handed.project.ownerId.toStr() == claimantId (
+        moved.append(handed.project.id)
+      )
+      ok = ok and !handed.failed
+    )
+  )
+  array trashed = trashedProjectsOwnedBy(studentId, studentName)
+  for i trashed.len (
+    ProjectChange handed = handOverTrashedProject(trashed[i].assert(object).id.toStr(), claimantName, claimantId)
+    ok = ok and !handed.failed
+  )
+  return {ok: ok, moved: moved, trashed: trashed}
+)
+
+def studentOwnsProjects(string studentId, string studentName) boolean (
+  array entries = ownerIndexEntries(studentName, true)
+  for i entries.len (
+    object loaded = loadProject(entries[i].assert(object).id.toStr())
+    if loaded.ok == true (
+      object project = loaded.project.assert(object)
+      if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), studentId, studentName) (
+        return true
+      )
+    )
+  )
+  return trashedProjectsOwnedBy(studentId, studentName).len > 0
+)
