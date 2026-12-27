@@ -71,6 +71,7 @@ CHECK_STEPS.add("build kind checks")
 CHECK_STEPS.add("player sound checks")
 CHECK_STEPS.add("history reference checks")
 CHECK_STEPS.add("history reference r2 checks")
+CHECK_STEPS.add("report evidence checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -165,9 +166,12 @@ def ai_disclosure_checks(server):
     queue = queued()
     results["a no goes to moderators"] = len(queue) == 1 and queue[0]["target"] == project_id and "Six fingers" in queue[0]["context"]
     review = queue[0]["id"] if queue else ""
+    evidence = "/v1/admin/reports/evidence/" + project_id
+    results["the review keeps a copy"] = server.call("GET", evidence, "mist")[1].get("exists") is True
     results["a moderator picks a real label"] = server.call("POST", "/v1/admin/reports/action", "mist", {"id": review, "action": "label_ai", "level": "none"})[0] == 400
     labelled = server.call("POST", "/v1/admin/reports/action", "mist", {"id": review, "action": "label_ai", "level": "generated", "uses": ["art"]})[0]
     results["a moderator can add the label"] = labelled == 200 and project()["aiDisclosure"] == {"level": "generated", "uses": ["art"], "setBy": "moderator"} and queued() == []
+    results["labelling it removes the copy"] = server.call("GET", evidence, "mist")[1].get("exists") is False
     locked_status, locked, _ = server.call("PUT", path, "sam", {"aiDisclosure": {"level": "none"}})
     results["the creator can't undo it"] = locked_status == 403 and locked.get("code") == "ai_label_locked"
     results["labelled projects can't be reported"] = server.call("POST", path + "/ai-report", "bob", report)[0] == 409
@@ -301,6 +305,104 @@ def build_kind_checks(server):
     server.call("DELETE", "/v1/projects/" + remix_id, "alice")
     server.call("DELETE", path, "sam")
     return project_id, results
+
+
+def report_evidence_checks(server):
+    def evidence(project_id, who="mist"):
+        status, body, _ = server.call("GET", "/v1/admin/reports/evidence/" + project_id, who)
+        return body if status == 200 else {}
+
+    def local(url):
+        return urllib.parse.urlsplit(url)._replace(scheme="", netloc="").geturl()
+
+    def report(project_id, who):
+        return server.call("POST", "/v1/reports", who, {"type": "project", "target": project_id, "reason": "Smoke report", "category": "other"})[0]
+
+    def reports_on(project_id):
+        reports = server.call("GET", "/v1/admin/reports", "mist")[1].get("reports", [])
+        return [entry["id"] for entry in reports if entry.get("target") == project_id and not entry.get("resolved")]
+
+    def resolve(report_id):
+        return server.call("POST", "/v1/admin/reports/resolve", "mist", {"id": report_id})[0]
+
+    def opens(name, base="/blobs/assets"):
+        status, body, _ = server.call("GET", base + "/" + name)
+        return status == 200 and body.get("sha256") == hashlib.sha256(pictures[name]).hexdigest()
+
+    def make(title, names):
+        project_id = server.call("POST", "/v1/projects", "sam", {"title": title})[1].get("id", "")
+        server.upload(project_id, "sam", sb3_archive(project_with_costumes(names), {name: pictures[name] for name in names}))
+        server.call("POST", "/v1/projects/" + project_id + "/visibility", "sam", {"visibility": "public"})
+        return project_id
+
+    def copy_opens(project_id, expected):
+        found = evidence(project_id)
+        status, body, _ = server.call("GET", local(found.get("projectJsonUrl", "/missing")))
+        names = [costume["md5ext"] for target in body.get("targets", []) for costume in target["costumes"]]
+        return status == 200 and names == expected and all(opens(name, local(found["assetsBase"])) for name in names)
+
+    folder = os.path.join(server.dir, "data", "report-evidence")
+    results = {"a new install has the evidence folder": os.path.isdir(folder)}
+    pictures = dict(svg_asset("evidence " + label) for label in ("own", "shared", "later", "lonely"))
+    own, shared, later, lonely = pictures
+    reported, other = make("Reported", [own, shared]), make("Other", [shared])
+    path = "/v1/projects/" + reported
+    server.form(path + "/thumbnail", "sam", {}, {"thumbnail": opaque_png(480, 360)})
+    thumbnail = server.thumbnail(reported)
+    results["a release is made"] = server.call("POST", path + "/releases", "sam", {"version": "1.0", "channel": "stable"})[0] in (200, 201)
+
+    results["nothing is kept before a report"] = evidence(reported).get("exists") is False
+    results["a report is made"] = report(reported, "alice") == 201
+    first = evidence(reported)
+    config = first.get("config", {})
+    results["a report keeps a copy"] = first.get("exists") is True and config.get("title") == "Reported" and config.get("owner") == "sam"
+    results["the copy has no keys to the live project"] = first.get("exists") is True and "viewKey" not in config and "bannedViewKey" not in config
+    results["only admins see it"] = evidence(reported, "sam") == {} and evidence(reported, None) == {}
+    results["the copy opens"] = copy_opens(reported, [own, shared])
+    json_path = "/blobs/evidence/" + reported + "/project.json"
+    results["project.json needs its key"] = server.call("GET", json_path)[0] == 404 and server.call("GET", json_path + "?k=wrong")[0] == 404
+    results["other files don't open from the copy"] = first.get("exists") is True and server.call("GET", "/blobs/evidence/" + reported + "/assets/" + later)[0] == 404
+    kept = os.path.join(folder, reported, "thumbnail.png")
+    results["the thumbnail is kept"] = False
+    if thumbnail and os.path.exists(kept):
+        with open(kept, "rb") as handle:
+            results["the thumbnail is kept"] = handle.read().decode("latin-1") == thumbnail
+
+    server.upload(reported, "sam", sb3_archive(project_with_costumes([later]), {later: pictures[later]}))
+    server.call("PUT", path, "sam", {"title": "Nothing to see"})
+    results["the copy survives an edit"] = server.read_project(reported)["assets"] == [later] and copy_opens(reported, [own, shared])
+    results["a second report keeps the first copy"] = report(reported, "bob") == 201 and evidence(reported) == first and first.get("exists") is True
+    server.call("POST", path + "/unpublish", "sam", {})
+    results["the copy survives deleting"] = server.call("DELETE", path, "sam")[0] == 200 and copy_opens(reported, [own, shared])
+    waiting = reports_on(reported)
+    results["the copy stays while a report is open"] = len(waiting) == 2 and resolve(waiting[0]) == 200 and copy_opens(reported, [own, shared])
+    results["the last report removes the copy"] = first.get("exists") is True and resolve(waiting[-1]) == 200 and evidence(reported).get("exists") is False and not os.path.exists(os.path.join(folder, reported))
+    results["its project.json link closes"] = server.call("GET", local(first.get("projectJsonUrl", "/missing")))[0] == 404
+    results["a release keeps its files"] = opens(own)
+    results["other projects keep their files"] = opens(shared)
+    results["the trashed project keeps its files"] = opens(later)
+
+    results["a live project is reported"] = report(other, "alice") == 201 and evidence(other).get("exists") is True
+    results["resolving it keeps the project's files"] = resolve((reports_on(other) or [""])[0]) == 200 and opens(shared) and server.call("GET", "/v1/projects/" + other + "/project.json")[0] == 200
+    with server.faulty("report-evidence"):
+        results["a report is saved without a copy"] = report(other, "alice") == 201 and len(reports_on(other)) == 1 and evidence(other).get("exists") is False
+    with open(server.log.name) as handle:
+        results["and the log says so"] = "report evidence for project " + other in handle.read()
+    results["the next report keeps a copy"] = report(other, "bob") == 201 and evidence(other).get("exists") is True
+
+    purged = make("Purged", [lonely])
+    results["a project to purge is reported"] = report(purged, "alice") == 201
+    server.call("POST", "/v1/projects/" + purged + "/unpublish", "sam", {})
+    server.call("DELETE", "/v1/projects/" + purged, "sam")
+    results["the copy survives purging"] = server.call("DELETE", "/v1/trash/" + purged, "sam")[0] == 200 and copy_opens(purged, [lonely])
+    results["files nothing uses go with the copy"] = resolve((reports_on(purged) or [""])[0]) == 200 and server.call("GET", "/blobs/assets/" + lonely)[0] == 404
+
+    for waiting in reports_on(other):
+        resolve(waiting)
+    server.call("DELETE", "/v1/trash/" + reported, "sam")
+    server.call("POST", "/v1/projects/" + other + "/unpublish", "sam", {})
+    server.call("DELETE", "/v1/projects/" + other, "sam")
+    return (reported, other, purged), results
 
 
 def free_port():
@@ -1068,6 +1170,10 @@ def upload_flow(server, step, ids, steps):
     for index, song_project in enumerate(song_projects):
         ids[song_project] = "<song %d>" % index
     steps.append({"step": "player sound checks", "status": 0, "body": song_results})
+    evidence_projects, evidence_results = report_evidence_checks(server)
+    for index, evidence_project in enumerate(evidence_projects):
+        ids[evidence_project] = "<evidence %d>" % index
+    steps.append({"step": "report evidence checks", "status": 0, "body": evidence_results})
 
     head, edited = head_and_edited()
     upload("upload stale edited", {"expectedEdited": "1"})

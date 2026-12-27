@@ -202,7 +202,6 @@ def needed_checks(run, checks, original, remix, sounds):
     single = run.create("bob", "Single", [released, reported, doomed])
     live = run.create("sam", "Reported", [reported])
     server.call("POST", "/v1/projects/%s/visibility" % live, "sam", {"visibility": "public"})
-    os.makedirs(run.path("report-evidence", live), exist_ok=True)
     checks["a report is made"] = server.call("POST", "/v1/reports", "alice", {"type": "project", "target": live, "reason": "Smoke report", "category": "other"})[0] in (200, 201) and os.path.exists(run.path("report-evidence", live, "meta.json"))
     report = next(item["id"] for item in server.call("GET", "/v1/admin/reports", "mist")[1]["reports"] if item.get("target") == live)
     checks["resolving a report"] = server.call("POST", "/v1/admin/reports/resolve", "mist", {"id": report})[0] == 200 and not os.path.exists(run.path("report-evidence", live, "meta.json"))

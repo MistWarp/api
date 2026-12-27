@@ -1,0 +1,122 @@
+import "std:testing"
+import "std:fs"
+import "std:json"
+import "std:serve"
+import "std:sync"
+
+string testDir = "/tmp/mistwarp-evidence-test-" ++ timestamp.toStr() ++ "/"
+string reportEvidenceDir = testDir ++ "report-evidence/"
+string appURL = "http://test"
+void fs.mkdir(testDir, {recursive: true})
+
+object projects = {}
+array reports = []
+array removedKeys = []
+array cleanups = []
+boolean loadThrows = false
+number serial = 0
+
+def isSafePathPart(string value) boolean (
+  return value != "" and !value.contains("/") and !value.contains("..")
+)
+
+def isValidMd5Ext(string name) boolean (
+  return true
+)
+
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+
+def serveBlobKey(*serve.Context c, string key) (
+  c.notFound(key)
+)
+
+def serveProjectJsonStorageKey(*serve.Context c, string key, boolean gzip) (
+  c.notFound(key)
+)
+
+def randomString(number length) string (
+  serial += 1
+  return "random" ++ serial.toStr()
+)
+
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  return {ok: true, data: json.parse(fs.readFile(path).unwrapOr("{}"), {type: "object"}).unwrap()}
+)
+
+def writeFile(string path, object data) boolean (
+  return fs.writeFile(path, json.stringify(data)).isOk()
+)
+
+def loadProject(string id) object (
+  if loadThrows (
+    throw "disk gone"
+  )
+  if !projects.contains(id) (
+    return {ok: false}
+  )
+  return {ok: true, project: json.parse(json.stringify(projects[id]), {type: "object"}).unwrap()}
+)
+
+def ensureProjectJsonSnapshot(object project) object (
+  return {ok: project.jsonKey.toStr() != "", project: project}
+)
+
+def thumbnailPath(string id) string (
+  return testDir ++ id ++ ".png"
+)
+
+def loadReports() array (
+  return reports
+)
+
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) (
+  removedKeys.append(key)
+)
+
+def deleteUnusedAssets(array assets, array leavingIds) (
+  cleanups.append({assets: assets, leavingIds: leavingIds})
+)
+
+import "./evidence.osl"
+
+projects.p1 = {id: "p1", title: "Before", jsonKey: "project-json/one", assets: ["one.svg"], viewKey: "live", bannedViewKey: "banned"}
+reports = [{type: "project", target: "p1", resolved: false}]
+void fs.writeFile(thumbnailPath("p1"), "picture")
+snapshotProjectEvidence("p1")
+object kept = loadEvidenceMeta("p1")
+testing.assert(kept.title == "Before" and kept.evidenceJsonKey == "project-json/one", "a reported project is copied into its own new folder")
+testing.assert(fs.readFile(reportEvidenceDir ++ "p1/thumbnail.png").unwrapOr("") == "picture", "its thumbnail is copied")
+testing.assert(!kept.contains("viewKey") and !kept.contains("bannedViewKey"), "the copy leaves out the live project's keys")
+
+projects.p1 = {id: "p1", title: "After", jsonKey: "project-json/two", assets: ["two.svg"]}
+snapshotProjectEvidence("p1")
+testing.assert(loadEvidenceMeta("p1").title == "Before" and loadEvidenceMeta("p1").evidenceKey == kept.evidenceKey, "a second report keeps the first copy")
+
+maybeClearProjectEvidence("p1")
+testing.assert(loadEvidenceMeta("p1").len > 0 and removedKeys.len == 0, "the copy stays while a report is open")
+reports = [{type: "project", target: "p1", resolved: true}]
+maybeClearProjectEvidence("p1")
+testing.assert(!fs.exists(reportEvidenceDir ++ "p1") and removedKeys == ["project-json/one"], "the last resolved report removes the copy")
+testing.assert(cleanups.len == 1 and cleanups[1].assert(object).assets == ["one.svg"] and cleanups[1].assert(object).leavingIds.len == 0, "its files are only removed if no project still uses them, the reported one included")
+
+projects.p2 = {id: "p2", title: "Two", jsonKey: "project-json/two", assets: []}
+void fs.mkdir(testDir ++ "p2.png", {recursive: true})
+snapshotProjectEvidence("p2")
+testing.assert(loadEvidenceMeta("p2").title == "Two", "a thumbnail that can't be copied doesn't lose the rest")
+
+loadThrows = true
+snapshotProjectEvidence("p3")
+loadThrows = false
+testing.assert(sync.tryLock("report-evidence-p3"), "an error while copying is contained and frees the lock")
+sync.unlock("report-evidence-p3")
+
+void fs.remove(reportEvidenceDir)
+void fs.writeFile(testDir ++ "report-evidence", "in the way")
+snapshotProjectEvidence("p2")
+testing.assert(loadEvidenceMeta("p2").len == 0, "a folder that can't be made doesn't stop the report")
+void fs.remove(testDir)
