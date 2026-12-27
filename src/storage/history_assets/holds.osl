@@ -1,8 +1,9 @@
 export {
   addHeldAssets,
+  claimStorageKey,
   finishLeavingAssets,
   holdAssets,
-  holdProjectAssets,
+  holdProjectFiles,
   markLeavingAssetsLocked,
   newAssetHold,
   releaseAssetHold
@@ -10,6 +11,8 @@ export {
 
 object heldAssets = {}
 object leavingAssets = {}
+object keysLeftForLater = {}
+number projectHoldAttempts = 20
 
 def newAssetHold() string (
   return randomString(16)
@@ -40,16 +43,82 @@ def holdAssets(string token, array names) (
 )
 
 def releaseAssetHold(string token) (
+  object ready = releaseHeldNames(token)
+  for key of ready (
+    void try(removeProjectStorageKeyIfOrphaned(key, "", ready[key] == true))
+  )
+)
+
+def releaseHeldNames(string token) object (
   sync.lock("asset-references")
   defer sync.unlock("asset-references")
   heldAssets.delete(token)
+  object held = {}
+  addHeldAssets(held)
+  object ready = {}
+  array keys = keysLeftForLater.getKeys()
+  for i keys.len (
+    string key = keys[i].toStr()
+    if !held.contains(key) (
+      ready[key] = keysLeftForLater[key]
+      keysLeftForLater.delete(key)
+    )
+  )
+  return ready
 )
 
-def holdProjectAssets(string token, object project) boolean (
+def projectFileNames(object project) array (
   array names = projectStoredAssets(project)
-  holdAssets(token, names)
-  auto current = readFile(projectsDir ++ project.id.toStr() ++ ".json")
-  return current.ok and historyOnlyAssets(names, projectStoredAssets(current.data.assert(object))).len == 0
+  array keys = projectWorkspaceKeys(project)
+  for i keys.len (
+    names.append(keys[i])
+  )
+  string jsonKey = (project.jsonKey ?? "").toStr()
+  if jsonKey != "" (
+    names.append(jsonKey)
+  )
+  return names
+)
+
+def holdProjectFiles(string token, string id) object (
+  object loaded = loadProject(id)
+  for attempt projectHoldAttempts (
+    if loaded.ok != true (
+      return loaded
+    )
+    array names = projectFileNames(loaded.project.assert(object))
+    holdAssets(token, names)
+    loaded = loadProject(id)
+    if loaded.ok == true and historyOnlyAssets(projectFileNames(loaded.project.assert(object)), names).len == 0 (
+      return loaded
+    )
+  )
+  return {ok: false, error: "the project kept changing"}
+)
+
+def tryClaimStorageKey(string key, boolean workspace) string (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  if leavingAssets.contains(key) (
+    return "busy"
+  )
+  object held = {}
+  addHeldAssets(held)
+  if held.contains(key) (
+    keysLeftForLater[key] = workspace
+    return "held"
+  )
+  leavingAssets[key] = true
+  return "claimed"
+)
+
+def claimStorageKey(string key, boolean workspace) boolean (
+  string claim = tryClaimStorageKey(key, workspace)
+  while claim == "busy" (
+    thread.sleep(50)
+    claim = tryClaimStorageKey(key, workspace)
+  )
+  return claim == "claimed"
 )
 
 def addHeldAssets(object used) (

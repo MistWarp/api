@@ -12,6 +12,7 @@ class ForkRequest (
   string branch = ""
   boolean enforceLimits = true
   object disclosure = {}
+  string fileHold = ""
 )
 
 class PreparedFork (
@@ -66,7 +67,14 @@ def forkProjectFor(object source, string username, string userId, object benefit
 )
 
 def forkProjectWith(object source, ForkRequest request, UpdateLookups lookups, ForkOutcome outcome) (
-  PreparedFork prepared = prepareFork(source, request, lookups)
+  request.fileHold = newAssetHold()
+  defer releaseAssetHold(request.fileHold)
+  object held = holdProjectFiles(request.fileHold, source.id.toStr())
+  if held.ok != true (
+    outcome.forked = {ok: false, status: 409, code: "project_changed", error: "the project changed while it was being remixed"}
+    return
+  )
+  PreparedFork prepared = prepareFork(held.project.assert(object), request, lookups)
   if lookups.missed or prepared.failure.len > 0 (
     outcome.forked = prepared.failure
     return
@@ -164,12 +172,7 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
   string parentId = parent.id.toStr()
   byte[] forkBody = prepared.history
   object forkHistory = prepared.manifest
-  string assetHold = newAssetHold()
-  defer releaseAssetHold(assetHold)
-  if !holdProjectAssets(assetHold, parent) (
-    return {ok: false, status: 409, code: "project_changed", error: "the project changed while it was being remixed"}
-  )
-  object stored = storeHistoryArchive(forkBody, assetHold, "")
+  object stored = storeHistoryArchive(forkBody, request.fileHold, "")
   if !stored.ok (
     return {ok: false, status: 500, code: "store_failed", error: "could not store fork history"}
   )

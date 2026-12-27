@@ -167,7 +167,9 @@ def fastForwardPullLocked(*serve.Context c, object pull, object target, object s
   sync.lock(lockName)
   defer sync.unlock(lockName)
   auto latestTargetResult = loadProject(target.id.toStr())
-  auto latestSourceResult = loadProject(source.id.toStr())
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  object latestSourceResult = holdProjectFiles(assetHold, source.id.toStr())
   if !latestTargetResult.ok or !latestSourceResult.ok or projectGitHead(latestTargetResult.project.assert(object)) != currentTargetHead or projectGitHead(latestSourceResult.project.assert(object)) != currentSourceHead (
     c.json(409, {ok: false, error: "a project changed while this merge was processing", code: "head_changed"})
     return {ok: false}
@@ -219,12 +221,6 @@ def fastForwardPullLocked(*serve.Context c, object pull, object target, object s
   mergeArchiveGit = checkedHistory.manifest.assert(object)
   if mergeArchiveBody.len > maxWorkspaceBytes (
     c.json(413, {ok: false, error: "MistWarp project history exceeds the 90 MB limit", code: "workspace_too_large"})
-    return {ok: false}
-  )
-  string assetHold = newAssetHold()
-  defer releaseAssetHold(assetHold)
-  if !holdProjectAssets(assetHold, source) (
-    c.json(409, {ok: false, error: "a project changed while this merge was processing", code: "head_changed"})
     return {ok: false}
   )
   object stored = storeHistoryArchive(mergeArchiveBody, assetHold, "")

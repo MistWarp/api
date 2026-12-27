@@ -78,6 +78,14 @@ def readFile(string path) object (
 def writeFile(string path, object data) boolean (
   return fs.writeFile(path, json.stringify(data)).isOk()
 )
+array removedKeys = []
+def loadProject(string id) object (
+  auto res = readFile(projectsDir ++ id ++ ".json")
+  return if res.ok then {ok: true, project: res.data} else {ok: false}
+)
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) (
+  removedKeys.append(key)
+)
 def held(string name) boolean (
   object names = {}
   addHeldAssets(names)
@@ -91,7 +99,7 @@ def deletedFrom(array candidates, array leavingIds) array (
   return sorted
 )
 
-void writeFile(projectsDir ++ "p1.json", {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg", "live.svg"], workspaceKey: "project-workspaces/a.assets.mwp"})
+void writeFile(projectsDir ++ "p1.json", {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg", "live.svg"], jsonKey: "project-json/a.json.gz", workspaceKey: "project-workspaces/a.assets.mwp"})
 void writeFile(trashDir ++ "p2.json", {id: "p2", assets: ["trash.svg"], historyAssets: ["trash-past.svg"]})
 void fs.mkdir(reportEvidenceDir ++ "p3", {recursive: true})
 void writeFile(reportEvidenceDir ++ "p3/meta.json", {id: "p3", assets: ["evidence.svg"]})
@@ -177,11 +185,33 @@ testing.assert(heldAfterWaiting and held("leaving.svg"), "and goes on once the d
 releaseAssetHold("late")
 testing.assert(!held("leaving.svg"), "a finished save holds nothing")
 
-object kept = {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg"]}
-testing.assert(holdProjectAssets("copy", kept) and held("live.svg") and held("past.svg"), "a project's files are held for a copy of it")
-testing.assert(!holdProjectAssets("copy", {id: "p1", assets: ["live.svg", "dropped.svg"]}), "a file the project dropped meanwhile refuses the copy")
-testing.assert(!holdProjectAssets("copy", {id: "gone", assets: []}), "and so does a deleted project")
+object copied = holdProjectFiles("copy", "p1")
+testing.assert(copied.ok == true and copied.project.id == "p1" and held("live.svg") and held("past.svg") and held("project-workspaces/a.assets.mwp") and held("project-json/a.json.gz"), "a project's files are held for a copy of it")
+testing.assert(!claimStorageKey("project-json/a.json.gz", false) and removedKeys.len == 0, "a file a copy is reading is not deleted")
 releaseAssetHold("copy")
+testing.equal(removedKeys, ["project-json/a.json.gz"], "it is looked at again once the copy has finished")
+releaseAssetHold("copy")
+testing.equal(removedKeys.len, 1, "and only once")
+testing.assert(holdProjectFiles("copy", "gone").ok != true and !held("live.svg"), "a deleted project cannot be copied")
+
+testing.assert(claimStorageKey("project-json/a.json.gz", false), "a file nobody is copying can be deleted")
+boolean copyDone = false
+*sync.WaitGroup lateCopy = sync.waitGroup()
+lateCopy.add()
+object lateProject = {}
+def copyDuringDeletion() (
+  lateProject = holdProjectFiles("late", "p1")
+  copyDone = true
+  lateCopy.done()
+)
+thread.new(copyDuringDeletion)
+wait 0.2
+testing.assert(!copyDone, "a copy waits for a file that is being deleted")
+void writeFile(projectsDir ++ "p1.json", {id: "p1", assets: ["live.svg"], jsonKey: "project-json/b.json.gz", workspaceKey: "project-workspaces/b.mwp"})
+finishLeavingAssets(["project-json/a.json.gz"])
+lateCopy.wait()
+testing.assert(lateProject.ok == true and lateProject.project.jsonKey == "project-json/b.json.gz" and held("project-json/b.json.gz") and held("project-workspaces/b.mwp"), "and then copies the files the project has now")
+releaseAssetHold("late")
 
 testDb.close()
 void fs.remove(work)
