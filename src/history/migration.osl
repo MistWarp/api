@@ -107,10 +107,13 @@ def generateProjectHistory(object project, string parentPath, string parentHead,
 
   byte[] workspace = fs.readFileBytes(workspacePath).unwrapOr("".as<byte[]>)
   void fs.remove(workspacePath)
-  string workspaceKey = projectWorkspaceSnapshotKey(contentHash(workspace))
-  if !stageR2Blob(workspaceKey, workspace, "application/x-mistwarp-project", "") (
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  object stored = storeHistoryArchive(workspace, assetHold, "")
+  if !stored.ok (
     return {ok: false, error: "could not store generated history"}
   )
+  string workspaceKey = stored.key.toStr()
 
   currentResult = loadProject(id)
   if !currentResult.ok (
@@ -127,9 +130,7 @@ def generateProjectHistory(object project, string parentPath, string parentHead,
     return {ok: false, error: "project changed during migration; will retry later"}
   )
 
-  current.workspaceKey = workspaceKey
-  current.workspaceLayers = [workspaceKey]
-  current.historyBytes = workspace.len
+  recordProjectHistory(current, stored)
   current.gitHead = head
   current.gitBranch = "main"
   current.gitCommits = history.commits

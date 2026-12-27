@@ -24,6 +24,8 @@ import uuid
 import zipfile
 import zlib
 
+from smoke_history_references import history_reference_checks
+
 PROJECT_JSON = {
     "targets": [{
         "isStage": True, "name": "Stage", "variables": {}, "lists": {}, "broadcasts": {}, "blocks": {},
@@ -67,6 +69,8 @@ CHECK_STEPS.add("tagged create checks")
 CHECK_STEPS.add("AI disclosure checks")
 CHECK_STEPS.add("build kind checks")
 CHECK_STEPS.add("player sound checks")
+CHECK_STEPS.add("history reference checks")
+CHECK_STEPS.add("history reference r2 checks")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -459,7 +463,7 @@ class Fault:
 
 
 class Server:
-    def __init__(self, binary, keep, r2=False):
+    def __init__(self, binary, keep, r2=False, settings=None):
         self.binary = os.path.abspath(binary)
         self.keep = keep
         self.dir = tempfile.mkdtemp(prefix="mw-smoke-")
@@ -478,6 +482,8 @@ class Server:
                 self.r2.objects = {}
                 threading.Thread(target=self.r2.serve_forever, daemon=True).start()
                 env.write("R2_ENDPOINT=http://127.0.0.1:%d\nR2_BUCKET=smoke\nR2_ACCESS_KEY_ID=smoke\nR2_SECRET_ACCESS_KEY=smoke\n" % self.r2.server_address[1])
+            for name, value in (settings or {}).items():
+                env.write("%s=%s\n" % (name, value))
         with open(os.path.join(data, "agreement.json"), "w") as handle:
             json.dump({"version": 1, "text": "", "updatedAt": 1700000000000}, handle)
         with open(os.path.join(data, "agreement.md"), "w") as handle:
@@ -2011,7 +2017,14 @@ def run(binary, sb3, keep):
         steps.append({"step": "blob inventory", "status": 0, "body": server.blob_inventory()})
     finally:
         server.stop()
-    steps.append({"step": "r2 checks", "status": 0, "body": r2_checks(binary, keep)})
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        separate = {
+            "r2 checks": pool.submit(r2_checks, binary, keep),
+            "history reference checks": pool.submit(history_reference_checks, sys.modules[__name__], binary, keep),
+            "history reference r2 checks": pool.submit(history_reference_checks, sys.modules[__name__], binary, keep, True),
+        }
+        for name, job in separate.items():
+            steps.append({"step": name, "status": 0, "body": job.result()})
     for record in steps:
         record["body"] = normalize(record["body"], ids)
     return steps

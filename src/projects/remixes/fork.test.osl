@@ -10,10 +10,15 @@ import "../requests/refusal.osl"
 import "../requests/request.osl"
 import "../requests/lock.osl"
 import "../updates/lookups.osl"
+import "../../storage/blobs/addressing.osl"
 
 string work = "/tmp/mistwarp-remix-test-" ++ timestamp.toStr()
 void fs.mkdir(work, {recursive: true})
 string tmpDir = work ++ "/"
+boolean parentUnchanged = true
+boolean historyAssetReferences = false
+array heldNames = []
+array heldWhileStoring = []
 *db.DB testDb = db.open(work ++ "/community.db")
 *db.Collection projectSearchDocs = testDb.collection("project_search")
 
@@ -62,7 +67,7 @@ def resetScenario() (
 )
 
 def parentProject() object (
-  return {id: "p1", title: "Parent", jsonKey: "project-json/parent", storedJsonBytes: parentBytes, assets: [], gitBranch: "main"}
+  return {id: "p1", title: "Parent", jsonKey: "project-json/parent", storedJsonBytes: parentBytes, assets: ["a.svg"], historyAssets: ["a.svg", "old.svg"], gitBranch: "main"}
 )
 
 def loadProject(string id) object (
@@ -212,17 +217,26 @@ def storageSettle(string userId, object hold) (
     settled.append(reservations[i].assertElse(object, {}).id.toStr())
   )
 )
-def projectWorkspaceSnapshotKey(string hash) string (
-  return "project-workspaces/" ++ hash
+def newAssetHold() string (
+  return "hold"
 )
-def contentHash(any body) string (
-  return "hash"
+def holdProjectAssets(string token, object project) boolean (
+  heldNames = projectStoredAssets(project)
+  return parentUnchanged
 )
-def stageR2Blob(string key, any body, string contentType, string contentEncoding) boolean (
+def releaseAssetHold(string token) (
+  heldNames = []
+)
+def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object (
   if failing (
     throw "IOError: staging failed"
   )
-  return true
+  heldWhileStoring = heldNames
+  return {ok: true, key: "project-workspaces/hash.mwp", bytes: body.len, assets: []}
+)
+def recordProjectHistory(object project, object stored) (
+  project.workspaceKey = stored.key
+  project.historyBytes = stored.bytes
 )
 def storedProjectExtensions(object project) array (
   return []
@@ -353,6 +367,25 @@ resetScenario()
 saveWorks = false
 copied = forkProjectFor(parentProject(), "teacher", "u_teacher", mistwarpBenefitsForUserId("u_teacher"), "Copy", "", false)
 testing.assert(copied.code == "save_failed" and released == ["hold1"], "a classroom copy that can't be saved releases its hold")
+
+resetScenario()
+parentUnchanged = false
+made = remix("p1")
+testing.assert(made.status == 409 and made.body.code == "project_changed" and released == ["hold1"] and settled.len == 0, "a parent that dropped a file before it was held is not remixed")
+parentUnchanged = true
+heldWhileStoring = []
+made = remix("p1")
+testing.assert(made.status == 201 and heldWhileStoring == ["a.svg", "old.svg"] and heldNames.len == 0, "the parent's files are held until the remix is saved")
+
+object referencedParent = {workspaceKey: "project-workspaces/hash.assets.mwp", historyBytes: 40}
+testing.assert(forkHistoryBytes(referencedParent, 400) == 400, "a remix counts its whole history while histories are stored whole")
+historyAssetReferences = true
+testing.assert(forkHistoryBytes(referencedParent, 400) == 40 and forkHistoryBytes({workspaceKey: "project-workspaces/hash.mwp", historyBytes: 40}, 400) == 400, "a remix expects the smaller size only from a parent stored that way")
+
+object heavyParent = {workspaceKey: "project-workspaces/hash.assets.mwp", historyBytes: 40, historyAssetBytes: 40000000}
+testing.assert(forkStorageBytes(heavyParent, 7) == 17 and forkStorageBytes(heavyParent, 400) == 410, "a remix never needs more room than its own history takes")
+historyAssetReferences = false
+testing.assert(forkStorageBytes(heavyParent, 7) == 17, "also while histories are stored whole")
 
 testDb.close()
 void fs.remove(work, {force: true})

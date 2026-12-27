@@ -1,0 +1,221 @@
+export {
+  deleteUnusedAssets,
+  releaseAssets
+}
+
+string unfinishedAssetCleanupFile = "data/unfinished-asset-cleanup.json"
+
+def addNeededAssets(object used, array names) (
+  for i names.len (
+    used[names[i].toStr()] = true
+  )
+)
+
+def recordsIn(string directory) object (
+  auto listed = fs.readDir(directory)
+  if listed.isErr() (
+    return {ok: storagefs.Missing(directory), files: []}
+  )
+  return {ok: true, files: listed.unwrap()}
+)
+
+def addProjectAssets(object used, string directory, array leavingIds, object seen) string (
+  object records = recordsIn(directory)
+  if !records.ok (
+    return directory
+  )
+  array files = records.files.assert(array)
+  for i files.len (
+    string path = directory ++ files[i].toStr()
+    if path.endsWith(".json") and !seen.contains(path) (
+      auto loaded = readFile(path)
+      if !loaded.ok (
+        if fs.exists(path) (
+          return path
+        )
+      ) else (
+        seen[path] = true
+        object project = loaded.data.assert(object)
+        if directory != trashDir or !leavingIds.contains(project.id.toStr()) (
+          if usesReferencedHistory(project) and !project.contains("historyAssets") (
+            return path
+          )
+          addNeededAssets(used, projectStoredAssets(project))
+        )
+      )
+    )
+  )
+  return ""
+)
+
+def addEvidenceAssets(object used) string (
+  object records = recordsIn(reportEvidenceDir)
+  if !records.ok (
+    return reportEvidenceDir
+  )
+  array ids = records.files.assert(array)
+  for i ids.len (
+    string path = reportEvidenceDir ++ ids[i].toStr() ++ "/meta.json"
+    auto loaded = readFile(path)
+    if loaded.ok (
+      addNeededAssets(used, (loaded.data.assert(object).assets ?? []).assertElse(array, []))
+    ) else if fs.exists(path) (
+      return path
+    )
+  )
+  return ""
+)
+
+def readReleaseAssets(object release) object (
+  string key = (release.jsonKey ?? "").toStr()
+  string path = releasesDir ++ release["_id"].toStr().replace(":", "-") ++ ".json"
+  if key != "" (
+    path = localBlobPath(key)
+  )
+  if fs.exists(path) (
+    return nativeResult(projectdigest.AssetNamesJSON(path))
+  )
+  if key == "" or r2Local (
+    return {ok: true}
+  )
+  auto downloaded = r2Client.download(key)
+  if downloaded.isErr() (
+    return {ok: downloaded.unwrapErr().kind == "NotFoundError"}
+  )
+  string workPath = tmpDir ++ "release-assets." ++ randomString(12)
+  object read = {ok: false}
+  if fs.writeFileBytes(workPath, downloaded.unwrap(), {durable: false}).isOk() (
+    read = nativeResult(projectdigest.AssetNamesJSON(workPath))
+  )
+  void fs.remove(workPath)
+  return read
+)
+
+def releaseAssets(object release) object (
+  if release.contains("assets") and release.assets != null (
+    return {ok: true, assets: release.assets.assertElse(array, [])}
+  )
+  object read = readReleaseAssets(release)
+  if read.ok == true and read.contains("assets") (
+    void try(releaseDocs.updateOne({_id: release["_id"]}, {assets: (read.assets ?? []).assertElse(array, [])}))
+  )
+  return {ok: read.ok == true, assets: (read.assets ?? []).assertElse(array, [])}
+)
+
+def addReleaseAssets(object used, array leavingIds) string (
+  array releases = releaseDocs.all()
+  for i releases.len (
+    object release = releases[i].assert(object)
+    if !leavingIds.contains((release.projectId ?? "").toStr()) (
+      object read = releaseAssets(release)
+      if !read.ok (
+        return "release " ++ release["_id"].toStr()
+      )
+      addNeededAssets(used, read.assets.assert(array))
+    )
+  )
+  return ""
+)
+
+def readOlderReleases() (
+  array releases = releaseDocs.all()
+  for i releases.len (
+    void try(releaseAssets(releases[i].assert(object)))
+  )
+)
+
+def neededAssets(array leavingIds) object (
+  object used = {}
+  object seen = {}
+  array directories = [projectsDir, trashDir, projectsDir]
+  string unreadable = ""
+  for i directories.len (
+    if unreadable == "" (
+      unreadable = addProjectAssets(used, directories[i].toStr(), leavingIds, seen)
+    )
+  )
+  if unreadable == "" (
+    unreadable = addEvidenceAssets(used)
+  )
+  if unreadable == "" (
+    unreadable = addReleaseAssets(used, leavingIds)
+  )
+  return {ok: unreadable == "", unreadable: unreadable, used: used}
+)
+
+def unfinishedAssetCleanup() array (
+  auto loaded = readFile(unfinishedAssetCleanupFile)
+  if !loaded.ok (
+    return []
+  )
+  return (loaded.data.assert(object).assets ?? []).assertElse(array, [])
+)
+
+def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  array unfinished = unfinishedAssetCleanup()
+  object wanted = {}
+  addNeededAssets(wanted, candidates)
+  addNeededAssets(wanted, unfinished)
+  array names = wanted.getKeys()
+  object needed = try(neededAssets(leavingIds)).unwrapOr({ok: false, unreadable: "a stored record"})
+  if !needed.ok (
+    log "WARNING: kept " ++ names.len.toStr() ++ " assets because " ++ needed.unreadable.toStr() ++ " could not be read"
+    void writeFile(unfinishedAssetCleanupFile, {assets: names})
+    return []
+  )
+  object used = needed.used.assert(object)
+  object heldNames = {}
+  addHeldAssets(heldNames)
+  array held = []
+  for i names.len (
+    if heldNames.contains(names[i].toStr()) (
+      held.append(names[i])
+    )
+  )
+  addNeededAssets(used, heldNames.getKeys())
+  if held.len > 0 (
+    void writeFile(unfinishedAssetCleanupFile, {assets: held})
+  ) else if unfinished.len > 0 (
+    void fs.remove(unfinishedAssetCleanupFile)
+  )
+  array removable = removableAssets(names, used, copies)
+  markLeavingAssetsLocked(removable)
+  return removable
+)
+
+def cleanUpLater(array names) (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  object waiting = {}
+  addNeededAssets(waiting, unfinishedAssetCleanup())
+  addNeededAssets(waiting, names)
+  void writeFile(unfinishedAssetCleanupFile, {assets: waiting.getKeys()})
+)
+
+def deleteUnusedAssets(array candidates, array leavingIds) (
+  if candidates.len == 0 (
+    return
+  )
+  void try(readOlderReleases())
+  sync.lock("player-sounds")
+  defer sync.unlock("player-sounds")
+  object copies = try(loadPlayerSounds().copies.assert(object)).unwrapOr({})
+  array removable = claimUnusedAssets(candidates, leavingIds, copies)
+  if removable.len == 0 (
+    return
+  )
+  defer finishLeavingAssets(removable)
+  if !forgetAssets(removable) (
+    log "WARNING: kept " ++ removable.len.toStr() ++ " unused assets because the asset index could not be saved"
+    cleanUpLater(removable)
+    return
+  )
+  for i removable.len (
+    r2Remove(assetObjectKey(removable[i].toStr()))
+  )
+  if copies.len > 0 (
+    forgetPlayerSounds(removable)
+  )
+)

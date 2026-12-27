@@ -1,8 +1,14 @@
 export {
   contentHash,
+  historyOnlyAssets,
+  isReferencedWorkspaceKey,
+  projectHistoryAssets,
   projectJsonSnapshotKey,
+  projectStoredAssets,
   projectWorkspaceKeys,
-  projectWorkspaceSnapshotKey
+  projectWorkspaceSnapshotKey,
+  referencedWorkspaceKey,
+  usesReferencedHistory
 }
 
 def projectJsonSnapshotKey(string hash) string (
@@ -11,6 +17,14 @@ def projectJsonSnapshotKey(string hash) string (
 
 def projectWorkspaceSnapshotKey(string hash) string (
   return "project-workspaces/" ++ hash ++ ".mwp"
+)
+
+def referencedWorkspaceKey(string hash) string (
+  return "project-workspaces/" ++ hash ++ ".assets.mwp"
+)
+
+def isReferencedWorkspaceKey(string key) boolean (
+  return key.endsWith(".assets.mwp")
 )
 
 type BlobBody = byte[] | string
@@ -30,4 +44,47 @@ def projectWorkspaceKeys(object project) array (
     return [project.workspaceKey]
   )
   return []
+)
+
+def usesReferencedHistory(object project) boolean (
+  array keys = projectWorkspaceKeys(project)
+  for i keys.len (
+    if isReferencedWorkspaceKey(keys[i].toStr()) (
+      return true
+    )
+  )
+  return false
+)
+
+def projectHistoryAssets(object project) array (
+  return (project.historyAssets ?? []).assertElse(array, [])
+)
+
+def historyOnlyAssets(array historyAssets, array assets) array (
+  object current = {}
+  for i assets.len (
+    current[assets[i].toStr()] = true
+  )
+  array extra = []
+  for i historyAssets.len (
+    string name = historyAssets[i].toStr()
+    if !current.contains(name) (
+      current[name] = true
+      extra.append(name)
+    )
+  )
+  return extra
+)
+
+def projectStoredAssets(object project) array (
+  array assets = (project.assets ?? []).assertElse(array, [])
+  array stored = []
+  for i assets.len (
+    stored.append(assets[i])
+  )
+  array extra = historyOnlyAssets(projectHistoryAssets(project), assets)
+  for i extra.len (
+    stored.append(extra[i])
+  )
+  return stored
 )

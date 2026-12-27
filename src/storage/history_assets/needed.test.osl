@@ -1,0 +1,187 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:regex"
+import "std:s3"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/projectdigest"
+import "go:mistwarp.local/storagefs"
+import "../blobs/addressing.osl"
+import "../player_sounds/policy.osl"
+import "./holds.osl"
+import "./needed.osl"
+
+string work = "/tmp/mistwarp-needed-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+string projectsDir = work ++ "projects/"
+string trashDir = work ++ "trash/"
+string reportEvidenceDir = work ++ "evidence/"
+string releasesDir = work ++ "releases/"
+string tmpDir = work ++ "tmp/"
+string cleanupFile = work ++ "unfinished.json"
+unfinishedAssetCleanupFile = cleanupFile
+boolean r2Local = true
+array folders = [projectsDir, trashDir, reportEvidenceDir, releasesDir, tmpDir]
+for i folders.len (
+  void fs.mkdir(folders[i].toStr(), {recursive: true})
+)
+*db.DB testDb = db.open(work ++ "community.db")
+*db.Collection releaseDocs = testDb.collection("releases")
+
+*s3.Client r2Client = s3.new({endpoint: "http://127.0.0.1:18371", bucket: "test", accessKeyId: "test", secretAccessKey: "test"})
+
+array removed = []
+array forgotten = []
+boolean indexWritable = true
+object playerCopies = {}
+
+def nativeResult(string encoded) object (
+  return json.parse(encoded, {type: "object"}).unwrapOr({ok: false})
+)
+def randomString(number length) string (
+  return "r"
+)
+def localBlobPath(string key) string (
+  return work ++ "blobs/" ++ key
+)
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+def r2Remove(string key) boolean (
+  removed.append(key.replace("assets/", ""))
+  return true
+)
+def forgetAssets(array names) boolean (
+  if !indexWritable (
+    return false
+  )
+  forgotten ++= names
+  return true
+)
+def loadPlayerSounds() object (
+  return {copies: playerCopies}
+)
+def forgetPlayerSounds(array assets) (
+  for i assets.len (
+    playerCopies.delete(assets[i].toStr().replace(".wav", ""))
+  )
+)
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  auto parsed = json.parse(fs.readFile(path), {type: "object"})
+  return if parsed.isErr() then {ok: false} else {ok: true, data: parsed.unwrap()}
+)
+def writeFile(string path, object data) boolean (
+  return fs.writeFile(path, json.stringify(data)).isOk()
+)
+def held(string name) boolean (
+  object names = {}
+  addHeldAssets(names)
+  return names.contains(name)
+)
+def deletedFrom(array candidates, array leavingIds) array (
+  removed = []
+  deleteUnusedAssets(candidates, leavingIds)
+  array sorted = removed
+  sorted.sort()
+  return sorted
+)
+
+void writeFile(projectsDir ++ "p1.json", {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg", "live.svg"], workspaceKey: "project-workspaces/a.assets.mwp"})
+void writeFile(trashDir ++ "p2.json", {id: "p2", assets: ["trash.svg"], historyAssets: ["trash-past.svg"]})
+void fs.mkdir(reportEvidenceDir ++ "p3", {recursive: true})
+void writeFile(reportEvidenceDir ++ "p3/meta.json", {id: "p3", assets: ["evidence.svg"]})
+void releaseDocs.insertOne({_id: "p1:r1", projectId: "p1", jsonKey: "", assets: ["release.svg"]})
+void fs.writeFile(releasesDir ++ "p1-r0.json", "{\"targets\":[{\"costumes\":[{\"md5ext\":\"cd21514d0531fdffb22204e0ec5ed84a.svg\"}],\"sounds\":[]}]}")
+void releaseDocs.insertOne({_id: "p1:r0", projectId: "p1", jsonKey: ""})
+
+array everything = ["live.svg", "past.svg", "trash.svg", "trash-past.svg", "evidence.svg", "release.svg", "cd21514d0531fdffb22204e0ec5ed84a.svg", "unused.svg"]
+testing.equal(deletedFrom(everything, []), ["unused.svg"], "only a file nothing needs is deleted")
+testing.equal(forgotten, ["unused.svg"], "and it leaves the index")
+testing.equal(releaseDocs.findById("p1:r0").unwrap().assert(object).assets, ["cd21514d0531fdffb22204e0ec5ed84a.svg"], "an older release remembers its files once they are read")
+testing.equal(deletedFrom(everything, ["p2"]), ["trash-past.svg", "trash.svg", "unused.svg"], "a project leaving the trash no longer keeps its files")
+testing.equal(deletedFrom(everything, ["p1"]), ["cd21514d0531fdffb22204e0ec5ed84a.svg", "release.svg", "unused.svg"], "its releases leave with it, but a record that still exists keeps its files")
+testing.equal(deletedFrom(["evidence.svg"], ["p3"]), [], "report evidence keeps its files after the project is gone")
+testing.equal(deletedFrom([], []), [], "nothing to check deletes nothing")
+
+string hold = newAssetHold()
+holdAssets(hold, ["unused.svg"])
+testing.equal(deletedFrom(["unused.svg", "other.svg"], []), ["other.svg"], "a file a save is using stays")
+testing.equal(readFile(cleanupFile).data.assets, ["unused.svg"], "and is looked at again later")
+releaseAssetHold(hold)
+testing.equal(deletedFrom(["another.svg"], []), ["another.svg", "unused.svg"], "the next cleanup deletes it once the save has finished")
+testing.assert(!fs.exists(cleanupFile), "nothing is left to look at again")
+
+void fs.writeFile(projectsDir ++ "broken.json", "not json")
+testing.equal(deletedFrom(["unused.svg"], []), [], "an unreadable project deletes nothing")
+testing.equal(readFile(cleanupFile).data.assets, ["unused.svg"], "the file waits for a check that can finish")
+void fs.remove(projectsDir ++ "broken.json")
+testing.equal(deletedFrom(["another.svg"], []), ["another.svg", "unused.svg"], "and goes once every record can be read")
+
+void writeFile(projectsDir ++ "p4.json", {id: "p4", assets: [], workspaceKey: "project-workspaces/b.assets.mwp"})
+testing.equal(deletedFrom(["unused.svg"], []), [], "a history whose files are not recorded deletes nothing")
+void fs.remove(projectsDir ++ "p4.json")
+void fs.writeFile(trashDir ++ "broken.json", "not json")
+testing.equal(deletedFrom(["unused.svg"], []), [], "an unreadable trash record deletes nothing")
+void fs.remove(trashDir ++ "broken.json")
+void fs.mkdir(reportEvidenceDir ++ "p5", {recursive: true})
+void fs.writeFile(reportEvidenceDir ++ "p5/meta.json", "not json")
+testing.equal(deletedFrom(["unused.svg"], []), [], "unreadable evidence deletes nothing")
+void fs.remove(reportEvidenceDir ++ "p5")
+r2Local = false
+void releaseDocs.insertOne({_id: "p1:r2", projectId: "p1", jsonKey: "project-json/x.json.gz"})
+testing.equal(deletedFrom(["unused.svg"], []), [], "a release that cannot be read deletes nothing")
+void releaseDocs.deleteOne({_id: "p1:r2"})
+r2Local = true
+testing.equal(deletedFrom(["unused.svg"], []), ["unused.svg"], "everything readable again deletes it")
+
+indexWritable = false
+testing.equal(deletedFrom(["unused.svg"], []), [], "files stay when the index cannot be saved")
+indexWritable = true
+testing.equal(deletedFrom(["another.svg"], []), ["another.svg", "unused.svg"], "and leave with the next cleanup")
+
+playerCopies = {"song": "copy"}
+holdAssets("copying", ["copy.ogg"])
+testing.equal(deletedFrom(["song.wav"], []), ["song.wav"], "a player copy a save is using as its own sound stays")
+releaseAssetHold("copying")
+playerCopies = {"song": "copy"}
+testing.equal(deletedFrom(["song.wav"], []), ["copy.ogg", "song.wav"], "a sound takes its player copy with it")
+testing.equal(playerCopies.len, 0, "and the copy is forgotten")
+playerCopies = {"past": "copy"}
+void writeFile(projectsDir ++ "p6.json", {id: "p6", assets: [], historyAssets: ["past.wav"]})
+testing.equal(deletedFrom(["past.wav"], []), [], "a sound only a history needs keeps its copy")
+
+sync.lock("asset-references")
+markLeavingAssetsLocked(["leaving.svg"])
+sync.unlock("asset-references")
+boolean waited = false
+boolean heldAfterWaiting = false
+*sync.WaitGroup lateSave = sync.waitGroup()
+lateSave.add()
+def holdLeaving() (
+  holdAssets("late", ["leaving.svg"])
+  heldAfterWaiting = waited
+  lateSave.done()
+)
+thread.new(holdLeaving)
+wait 0.2
+testing.assert(!held("leaving.svg"), "a save waits for a file that is being deleted")
+waited = true
+finishLeavingAssets(["leaving.svg"])
+lateSave.wait()
+testing.assert(heldAfterWaiting and held("leaving.svg"), "and goes on once the deletion has finished")
+releaseAssetHold("late")
+testing.assert(!held("leaving.svg"), "a finished save holds nothing")
+
+object kept = {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg"]}
+testing.assert(holdProjectAssets("copy", kept) and held("live.svg") and held("past.svg"), "a project's files are held for a copy of it")
+testing.assert(!holdProjectAssets("copy", {id: "p1", assets: ["live.svg", "dropped.svg"]}), "a file the project dropped meanwhile refuses the copy")
+testing.assert(!holdProjectAssets("copy", {id: "gone", assets: []}), "and so does a deleted project")
+releaseAssetHold("copy")
+
+testDb.close()
+void fs.remove(work)

@@ -22,11 +22,15 @@ def projectStorageSummary(object project, object assetSizes) object (
     jsonBlobs[jsonKey] = max(0, jsonBytes)
   )
   object historyBlobs = {}
+  object fullHistories = {}
   array layers = projectWorkspaceKeys(project)
   if layers.len > 0 (
     historyBlobs[layers.join("|")] = max(0, (project.historyBytes ?? 0).toNum())
   )
-  return {json: jsonBlobs, history: historyBlobs, assets: assets}
+  if layers.len > 0 and usesReferencedHistory(project) (
+    fullHistories[layers.join("|")] = (project.fullHistoryBytes ?? 0).toNum()
+  )
+  return {json: jsonBlobs, history: historyBlobs, assets: assets, fullHistory: fullHistories, historyAssets: projectHistoryAssets(project)}
 )
 
 def addReleaseBlob(object summary, string key, number bytes) object (
@@ -36,6 +40,32 @@ def addReleaseBlob(object summary, string key, number bytes) object (
     summary.json = jsonBlobs
   )
   return summary
+)
+
+def historyAssetTotal(array summaries, object assetSizes, object counted) number (
+  object seen = {}
+  number bytes = 0
+  number saved = 0
+  for i summaries.len (
+    object summary = summaries[i].assertElse(object, {})
+    object full = (summary.fullHistory ?? {}).assertElse(object, {})
+    object history = (summary.history ?? {}).assertElse(object, {})
+    for key of full (
+      if !seen.contains(key) (
+        seen[key] = true
+        saved += max(0, full[key].toNum() - (history[key] ?? 0).toNum())
+      )
+    )
+    array names = (summary.historyAssets ?? []).assertElse(array, [])
+    for j names.len (
+      string name = names[j].toStr()
+      if !counted.contains(name) (
+        counted[name] = true
+        bytes += (assetSizes[name] ?? 0).toNum()
+      )
+    )
+  )
+  return min(bytes, saved)
 )
 
 def storageTotals(array summaries, object assetSizes, array backpack) object (
@@ -69,6 +99,7 @@ def storageTotals(array summaries, object assetSizes, array backpack) object (
       )
     )
   )
+  assetBytes += historyAssetTotal(summaries, assetSizes, assetSeen)
   object bodySeen = {}
   number backpackBytes = 0
   for i backpack.len (

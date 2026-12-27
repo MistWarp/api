@@ -78,14 +78,29 @@ def forkRefused(number status, string code, string message) PreparedFork (
   return PreparedFork{failure: {ok: false, status: status, code: code, error: message}}
 )
 
-def forkStorageChanges(object parent, string forkId, number historyBytes) object (
+def forkStorageChanges(object parent, string forkId, number historyBytes, number fullBytes) object (
   object forkSummary = projectStorageSummary(parent, loadAssetsIndex().assets.assertElse(object, {}))
   object forkHistoryBlob = {}
   forkHistoryBlob["incoming:" ++ forkId] = historyBytes
   forkSummary.history = forkHistoryBlob
+  object fullHistory = {}
+  fullHistory["incoming:" ++ forkId] = fullBytes
+  forkSummary.fullHistory = fullHistory
   object saving = {}
   saving[forkId] = forkSummary
   return {projects: saving}
+)
+
+def forkHistoryBytes(object parent, number archiveBytes) number (
+  if historyAssetReferences and usesReferencedHistory(parent) (
+    return min(archiveBytes, (parent.historyBytes ?? 0).toNum())
+  )
+  return archiveBytes
+)
+
+def forkStorageBytes(object parent, number archiveBytes) number (
+  number historyBytes = forkHistoryBytes(parent, archiveBytes) + (parent.historyAssetBytes ?? 0).toNum()
+  return projectSizeBytes(parent) + min(archiveBytes, historyBytes)
 )
 
 def prepareFork(object source, ForkRequest request, UpdateLookups lookups) PreparedFork (
@@ -128,9 +143,10 @@ def prepareFork(object source, ForkRequest request, UpdateLookups lookups) Prepa
   byte[] forkBody = fs.readFileBytes(forkPath).unwrapOr("".as<byte[]>)
   void fs.remove(forkPath)
   PreparedFork prepared = PreparedFork{parent: parent, history: forkBody, manifest: forkHistory, hold: noStorageHold()}
-  number forkBytes = projectSizeBytes(parent) + forkBody.len
+  number historyBytes = forkHistoryBytes(parent, forkBody.len)
+  number forkBytes = forkStorageBytes(parent, forkBody.len)
   if usesRoturStorage(request.userId) (
-    object changes = forkStorageChanges(parent, request.id, forkBody.len)
+    object changes = forkStorageChanges(parent, request.id, historyBytes, forkBody.len)
     prepared.holdKey = storageHoldKey(request.userId, changes, request.enforceLimits)
     prepared.hold = lookupStorageHold(lookups, request.userId, changes, request.enforceLimits)
     if prepared.hold.ok != true (
@@ -148,8 +164,13 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
   string parentId = parent.id.toStr()
   byte[] forkBody = prepared.history
   object forkHistory = prepared.manifest
-  string forkKey = projectWorkspaceSnapshotKey(contentHash(forkBody))
-  if !stageR2Blob(forkKey, forkBody, "application/x-mistwarp-project", "") (
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  if !holdProjectAssets(assetHold, parent) (
+    return {ok: false, status: 409, code: "project_changed", error: "the project changed while it was being remixed"}
+  )
+  object stored = storeHistoryArchive(forkBody, assetHold, "")
+  if !stored.ok (
     return {ok: false, status: 500, code: "store_failed", error: "could not store fork history"}
   )
 
@@ -161,8 +182,6 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
     description: "",
     instructions: "",
     repo: null,
-    workspaceKey: forkKey,
-    workspaceLayers: [forkKey],
     jsonKey: parent.jsonKey,
     viewKey: randomString(16),
     created: timestamp,
@@ -183,7 +202,6 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
     brokenhearts: [],
     assets: parent.assets,
     sizeBytes: projectSizeBytes(parent),
-    historyBytes: forkBody.len,
     gitHead: forkHistory.head,
     remixBaseCommit: forkHistory.head,
     gitBranch: forkHistory.branch,
@@ -191,6 +209,7 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
     gitGraph: forkHistory.graph,
     collaborators: []
   }
+  recordProjectHistory(project, stored)
   object parentEntry = (projectSearchDocs.findById(parentId).unwrap() ?? {})
   if parentEntry.len > 0 and parentEntry.contains("remixRoot") and parentEntry.remixRoot.toStr() != "" (
     project.remixRoot = parentEntry.remixRoot

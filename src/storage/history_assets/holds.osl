@@ -1,0 +1,76 @@
+export {
+  addHeldAssets,
+  finishLeavingAssets,
+  holdAssets,
+  holdProjectAssets,
+  markLeavingAssetsLocked,
+  newAssetHold,
+  releaseAssetHold
+}
+
+object heldAssets = {}
+object leavingAssets = {}
+
+def newAssetHold() string (
+  return randomString(16)
+)
+
+def tryHoldAssets(string token, array names) boolean (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  for i names.len (
+    if leavingAssets.contains(names[i].toStr()) (
+      return false
+    )
+  )
+  if !heldAssets.contains(token) (
+    heldAssets[token] = {}
+  )
+  object held = heldAssets[token]
+  for i names.len (
+    held[names[i].toStr()] = true
+  )
+  return true
+)
+
+def holdAssets(string token, array names) (
+  while !tryHoldAssets(token, names) (
+    thread.sleep(50)
+  )
+)
+
+def releaseAssetHold(string token) (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  heldAssets.delete(token)
+)
+
+def holdProjectAssets(string token, object project) boolean (
+  array names = projectStoredAssets(project)
+  holdAssets(token, names)
+  auto current = readFile(projectsDir ++ project.id.toStr() ++ ".json")
+  return current.ok and historyOnlyAssets(names, projectStoredAssets(current.data.assert(object))).len == 0
+)
+
+def addHeldAssets(object used) (
+  for token of heldAssets (
+    object held = heldAssets[token].assert(object)
+    for name of held (
+      used[name] = true
+    )
+  )
+)
+
+def markLeavingAssetsLocked(array names) (
+  for i names.len (
+    leavingAssets[names[i].toStr()] = true
+  )
+)
+
+def finishLeavingAssets(array names) (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  for i names.len (
+    leavingAssets.delete(names[i].toStr())
+  )
+)

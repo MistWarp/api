@@ -1,0 +1,63 @@
+export {
+  expandReferencedHistories
+}
+
+def expandProjectHistory(object project) boolean (
+  string workPath = tmpDir ++ "expand-history." ++ randomString(12) ++ ".mwp"
+  boolean ready = copyProjectWorkspaceToPath(project, workPath)
+  byte[] body = if ready then fs.readFileBytes(workPath).unwrapOr("".as<byte[]>) else "".as<byte[]>
+  void fs.remove(workPath)
+  if body.len == 0 (
+    return false
+  )
+  string key = projectWorkspaceSnapshotKey(contentHash(body))
+  if !stageR2Blob(key, body, "application/x-mistwarp-project", "") (
+    return false
+  )
+  if (project.projectOnlyCommitKey ?? "").toStr() == (project.workspaceKey ?? "").toStr() (
+    project.projectOnlyCommitKey = key
+  )
+  recordProjectHistory(project, {key: key, bytes: body.len, fullBytes: body.len, assets: []})
+  return true
+)
+
+def expandStoredProject(string path) boolean (
+  auto loaded = readFile(path)
+  if !loaded.ok (
+    return !fs.exists(path)
+  )
+  object project = loaded.data.assert(object)
+  if !usesReferencedHistory(project) (
+    return true
+  )
+  array previousKeys = projectWorkspaceKeys(project)
+  if !expandProjectHistory(project) or !writeFile(path, project) (
+    return false
+  )
+  for i previousKeys.len (
+    removeProjectStorageKeyIfOrphaned(previousKeys[i].toStr(), project.id.toStr(), true)
+  )
+  return true
+)
+
+def expandReferencedHistories() number (
+  void fs.remove(tmpDir ++ "git-inspection/")
+  if fs.exists(tmpDir ++ "git-inspection/") (
+    log "Could not clear the history cache in " ++ tmpDir
+    return 1
+  )
+  number failed = 0
+  array directories = [projectsDir, trashDir]
+  for d directories.len (
+    string directory = directories[d].toStr()
+    array files = fs.readDir(directory)
+    for i files.len (
+      string file = files[i].toStr()
+      if file.endsWith(".json") and try(expandStoredProject(directory ++ file)).unwrapOr(false) != true (
+        failed += 1
+        log "Could not restore the full history of " ++ file.replace(".json", "")
+      )
+    )
+  )
+  return failed
+)

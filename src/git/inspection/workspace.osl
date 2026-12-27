@@ -1,6 +1,7 @@
 export {
   cachedProjectWorkspacePath,
   projectWorkspaceFingerprint,
+  workspaceCachePath,
   writeForkHistoryArchive
 }
 
@@ -13,6 +14,10 @@ def projectWorkspaceFingerprint(object project) string (
     identity ++= keys[i].toStr().as<byte[]>.len.toStr() ++ ":" ++ keys[i].toStr() ++ ";"
   )
   return identity.hashSHA256()
+)
+
+def workspaceCachePath(object project) string (
+  return tmpDir ++ "git-inspection/" ++ projectWorkspaceFingerprint(project) ++ ".mwp"
 )
 
 def gitInspectionCacheVersion() string (
@@ -37,7 +42,7 @@ def cachedProjectWorkspacePath(object project) string (
   if keys.len == 0 (
     return ""
   )
-  if keys.len == 1 (
+  if keys.len == 1 and !isReferencedWorkspaceKey(keys[1].toStr()) (
     string localPath = localBlobPath(keys[1].toStr())
     if fs.exists(localPath) (
       return localPath
@@ -47,7 +52,7 @@ def cachedProjectWorkspacePath(object project) string (
   void fs.mkdir(cacheDir, {recursive: true})
   string cacheName = projectWorkspaceFingerprint(project) ++ ".mwp"
   pruneGitInspectionCache(cacheDir, cacheName)
-  string cachedPath = cacheDir ++ cacheName
+  string cachedPath = workspaceCachePath(project)
   if fs.exists(cachedPath) (
     return cachedPath
   )

@@ -46,6 +46,9 @@ def storeProjectAssetLocked(*serve.Context c, object project, string name, objec
   string assetLock = "asset-upload-" ++ name
   sync.lock(assetLock)
   defer sync.unlock(assetLock)
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  holdAssets(assetHold, [name])
   object assetsIndex = loadAssetsIndex()
   object knownAssets = assetsIndex.assets
   if knownAssets.contains(name) (
@@ -60,9 +63,10 @@ def storeProjectAssetLocked(*serve.Context c, object project, string name, objec
     c.internalError("asset upload failed")
     return false
   )
-  knownAssets[name] = file.size
-  if !saveAssetsIndex(assetsIndex) (
-    r2Remove(assetObjectKey(name))
+  object added = {}
+  added[name] = file.size
+  if !rememberAssets(added) (
+    deleteUnusedAssets([name], [])
     c.internalError("asset index update failed")
     return false
   )
@@ -73,14 +77,18 @@ def storeStagedAssetLocked(string name, byte[] data, number size) boolean (
   string assetLock = "asset-upload-" ++ name
   sync.lock(assetLock)
   defer sync.unlock(assetLock)
+  string assetHold = newAssetHold()
+  defer releaseAssetHold(assetHold)
+  holdAssets(assetHold, [name])
   object assetsIndex = loadAssetsIndex()
   object knownAssets = assetsIndex.assets
   boolean stored = knownAssets.contains(name)
   if !stored (
     stored = stageR2Blob(assetObjectKey(name), data, contentTypeForExt(extPartOf(name)), "")
     if stored (
-      knownAssets[name] = size
-      stored = saveAssetsIndex(assetsIndex)
+      object added = {}
+      added[name] = size
+      stored = rememberAssets(added)
     )
   )
   return stored

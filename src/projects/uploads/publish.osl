@@ -2,6 +2,7 @@ export {}
 
 class UploadRollback (
   array previousWorkspaceKeys = []
+  array previousHistoryAssets = []
   string ownerId = ""
   object hold = {}
   string previousJsonKey = ""
@@ -49,6 +50,7 @@ def saveUploadThumbnail(*serve.Context c, string projectId) (
 
 def applyUploadedFiles(object project, object uploadResult, object extensionResult, UploadRollback rollback) (
   project.assets = uploadResult.assets
+  measureHistoryAssets(project, uploadResult.assetSizes.assert(object))
   project.edited = timestamp
   rollback.previousJsonKey = project.jsonKey.toStr()
   if rollback.previousJsonKey.startsWith("project-json/") or (project.contains("inheritedJson") and project.inheritedJson == true) (
@@ -104,6 +106,10 @@ def settleSavedUpload(object project, UploadRollback rollback, string uploader) 
   array replacedKeys = replacedWorkspaceKeys(project, rollback.previousWorkspaceKeys)
   if replacedJsonKey != "" or replacedKeys.len > 0 (
     thread.new(cleanupReplacedProjectStorage, project.id.toStr(), replacedJsonKey, replacedKeys)
+  )
+  array droppedAssets = historyOnlyAssets(rollback.previousHistoryAssets, projectStoredAssets(project))
+  if droppedAssets.len > 0 (
+    thread.new(deleteUnusedAssets, droppedAssets, [])
   )
 )
 

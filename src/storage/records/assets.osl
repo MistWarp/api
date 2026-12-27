@@ -1,6 +1,7 @@
 export {
+  forgetAssets,
   loadAssetsIndex,
-  saveAssetsIndex
+  rememberAssets
 }
 
 def loadAssetsIndex() object (
@@ -11,6 +12,40 @@ def loadAssetsIndex() object (
   return res.data.assert(object)
 )
 
-def saveAssetsIndex(object index) boolean (
+def assetsIndexReadable() boolean (
+  return !fs.exists(assetsIndexFile) or readFile(assetsIndexFile).ok
+)
+
+def rememberAssets(object sizes) boolean (
+  sync.lock("assets-index")
+  defer sync.unlock("assets-index")
+  if !assetsIndexReadable() (
+    return false
+  )
+  object index = loadAssetsIndex()
+  object known = index.assets
+  for name of sizes (
+    known[name] = sizes[name]
+  )
   return writeFile(assetsIndexFile, index)
+)
+
+def forgetAssets(array names) boolean (
+  sync.lock("assets-index")
+  defer sync.unlock("assets-index")
+  if !assetsIndexReadable() (
+    return false
+  )
+  object index = loadAssetsIndex()
+  object known = index.assets
+  boolean changed = false
+  for i names.len (
+    string name = names[i].toStr()
+    void assetBlobDocs.deleteOne({_id: name})
+    if known.contains(name) (
+      known.delete(name)
+      changed = true
+    )
+  )
+  return !changed or writeFile(assetsIndexFile, index)
 )
