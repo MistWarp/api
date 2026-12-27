@@ -23,56 +23,8 @@ def handleSetVisibility(*serve.Context c) (
     c.badRequest("visibility must be public, unlisted, or private")
     return
   )
-  if target != "private" and projectMustStayPrivate(project) (
-    c.forbidden("classroom projects stay private")
-    return
-  )
-  if target != "private" and refuseIfHiddenByModerator(project, c) (
-    return
-  )
-  if projectVisibility(project) == target (
-    c.json(200, {ok: true, project: projectResponse(project, c)})
-    return
-  )
-
-  boolean firstShare = false
-  if target == "public" or target == "unlisted" (
-    string blockedExtension = projectBlockedExtension(project)
-    if blockedExtension != "" (
-      c.badRequest("remove the blocked extension before sharing: " ++ blockedExtension)
-      return
-    )
-    boolean everUploaded = project.lastUploadAt.toNum() > 0
-    everUploaded = everUploaded or (project.contains("pendingJson") and project.pendingJson == true)
-    if !everUploaded (
-      c.badRequest("upload the project before sharing it")
-      return
-    )
-  )
-
-  if target == "public" (
-    firstShare = project.sharedAt.toNum() == 0
-    project.shared = true
-    project.visibility = "public"
-    if firstShare (
-      project.sharedAt = timestamp
-    )
-  ) else if target == "unlisted" (
-    project.shared = false
-    project.visibility = "unlisted"
-  ) else (
-    makeProjectPrivate(project)
-  )
-
-  project.edited = timestamp
-  saveProject(project)
-  upsertIndexEntry(project)
-
-  if target == "private" (
-    clearFeaturedProject(project)
-  )
-  if firstShare (
-    projectFirstShared(project)
-  )
-  c.json(200, {ok: true, project: projectResponse(project, c)})
+  ShareChange share = ShareChange()
+  ProjectChange changed = changeProjectVisibility(project.id.toStr(), target, "upload the project before sharing it", share)
+  if refused(c, share.refusal) return
+  c.json(200, {ok: true, project: projectResponse(changed.project, c)})
 )

@@ -115,24 +115,48 @@ def handleCreateRelease(*serve.Context c) (
   if body.contains("commit") (
     commit = body.commit.toStr()
   )
-  object snapshot = ensureProjectJsonSnapshot(project)
-  if !snapshot.ok (
-    c.internalError("could not snapshot the current project")
-    return
-  )
-  project = snapshot.project.assert(object)
   string jsonUrl = appURL ++ "/v1/projects/" ++ project.id.toStr() ++ "/releases/" ++ url.escape(releaseId) ++ "/project.json"
-  object release = {_id: releaseId, projectId: project.id, version: version, channel: releaseChannel, notes: notes, commit: commit, jsonKey: project.jsonKey, jsonBytes: (project.storedJsonBytes ?? 0).toNum(), jsonGzip: true, assets: (project.assets ?? []).assertElse(array, []), jsonUrl: jsonUrl, assetsBase: assetsBaseUrl(), created: timestamp, creator: contextString(c, "username"), creatorId: contextString(c, "userId")}
-  void releaseDocs.insertOne(release)
+  object release = {_id: releaseId, projectId: project.id, version: version, channel: releaseChannel, notes: notes, commit: commit, jsonGzip: true, jsonUrl: jsonUrl, assetsBase: assetsBaseUrl(), created: timestamp, creator: contextString(c, "username"), creatorId: contextString(c, "userId")}
+  Refusal unsaved = noRefusal()
+  runLocked(projectSaveLock(project.id.toStr()), def() -> (
+    unsaved = storeRelease(project.id.toStr(), release)
+  ))
+  if refused(c, unsaved) return
   storageSettleProject(project)
-  if releaseChannel == "stable" (
-    project.publicRelease = releaseId
-    saveProject(project)
-  )
   if releaseChannel != "checkpoint" (
     addActivity(contextString(c, "username"), "release", {projectId: project.id, projectTitle: project.title, version: version})
   )
   c.json(201, {ok: true, release: publicReleaseRecord(release, projectJsonAccess(project, c))})
+)
+
+def storeRelease(string projectId, object release) Refusal (
+  object loaded = loadProject(projectId)
+  if loaded.ok != true (
+    return refuse(404, "project not found")
+  )
+  object snapshot = ensureProjectJsonSnapshot(loaded.project.assert(object))
+  if !snapshot.ok (
+    return refuse(500, "could not snapshot the current project")
+  )
+  object project = snapshot.project.assert(object)
+  release.jsonKey = project.jsonKey
+  release.jsonBytes = (project.storedJsonBytes ?? 0).toNum()
+  release.assets = (project.assets ?? []).assertElse(array, [])
+  void releaseDocs.insertOne(release)
+  if release.channel.toStr() != "stable" (
+    return noRefusal()
+  )
+  return changeRefusal(setPublicRelease(projectId, "", release["_id"].toStr()))
+)
+
+def setPublicRelease(string projectId, string replaced, string releaseId) ProjectChange (
+  return changeProject(projectId, def(object project) boolean -> (
+    if replaced != "" and (project.publicRelease ?? "").toStr() != replaced (
+      return false
+    )
+    project.publicRelease = releaseId
+    return true
+  ))
 )
 
 def handleGetReleaseProjectJson(*serve.Context c) (
@@ -186,13 +210,12 @@ def handleDeleteRelease(*serve.Context c) (
   void releaseDocs.deleteOne({_id: release["_id"]})
   void fs.remove(releasesDir ++ release["_id"].toStr().replace(":", "-") ++ ".json")
   if jsonKey != "" (
-    removeProjectStorageKeyIfOrphaned(jsonKey, "", false)
+    runLocked(projectSaveLock(project.id.toStr()), def() -> (
+      removeProjectStorageKeyIfOrphaned(jsonKey, "", false)
+    ))
   )
   storageSettleProject(project)
-  if project.publicRelease.toStr() == release["_id"].toStr() (
-    project.publicRelease = ""
-    saveProject(project)
-  )
+  if refused(c, changeRefusal(setPublicRelease(project.id.toStr(), release["_id"].toStr(), ""))) return
   c.json(200, {ok: true})
 )
 

@@ -48,6 +48,7 @@ def applyCommitPatch(string id, string sha, object body,*serve.Context c, boolea
     return {status: 404, error: "project not found"}
   )
   object project = loaded.project.assert(object)
+  object loadedFields = projectFields(project)
   string role = projectRoleFor(project, c)
   if !projectSourcePolicyAllows(project, role == "owner") (
     return {status: 403, error: "only the owner can edit commits for this project"}
@@ -78,7 +79,7 @@ def applyCommitPatch(string id, string sha, object body,*serve.Context c, boolea
   metadata[sha] = commitMeta
   project.commitMetadata = metadata
   project.edited = timestamp
-  if !saveProject(project) (
+  if !saveProjectChanges(project, loadedFields).saved (
     return {status: 500, error: "could not save commit co-authors"}
   )
   upsertIndexEntry(project)
@@ -108,7 +109,7 @@ def handlePatchCommit(*serve.Context c) (
 
 def applyCommitPatchLocked(*serve.Context c) object (
   warmProjectOrgAccess(c.param("id"), c)
-  string lockName = "project-history-" ++ c.param("id")
+  string lockName = projectSaveLock(c.param("id"))
   sync.lock(lockName)
   defer sync.unlock(lockName)
   return applyCommitPatch(c.param("id"), c.param("sha"), requestJSON(c), c, contextBool(c, "isAdmin"))

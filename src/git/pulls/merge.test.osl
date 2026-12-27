@@ -164,8 +164,18 @@ def randomString(number length) string (
 def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) (
   return
 )
-def saveProject(object project) boolean (
-  return false
+object changedProjects = {}
+def projectFields(object project) object (
+  return {}
+)
+def saveProjectChanges(object project, object fields) ProjectChange (
+  return writtenProject(project, false)
+)
+def changeProject(string id, def(object) boolean change) ProjectChange (
+  object project = (changedProjects[id] ?? {id: id}).assert(object)
+  boolean changed = change(project)
+  changedProjects[id] = project
+  return if changed then writtenProject(project, true) else unchangedProject(project)
 )
 def sourcePolicyAllowsViewer(object project,*serve.Context c) boolean (
   return false
@@ -223,6 +233,8 @@ def validateUploadedHistory(object project, byte[] body, string metadata, string
 )
 import "../../storage/blobs/addressing.osl"
 import "../../storage/records/revision.osl"
+import "../../storage/records/project_change.osl"
+import "../../projects/requests/lock.osl"
 import "../projects/branches.osl"
 import "../projects/heads.osl"
 import "./access.osl"
@@ -274,6 +286,8 @@ testing.assert(!completeNativePull({id: "p9", gitHead: pullBaseB}, "1", pullBase
 testing.assert(completeNativePull({id: "p9", gitHead: pullBaseB}, "1", pullBaseA, pullBaseB, true), "an editor completes the pull")
 object mergedPull = pullDocument("p9", "1")
 testing.assert(mergedPull.state == "merged" and mergedPull.headCommit == pullBaseB and mergedPull.mergedCommit == pullBaseB and lockIsFree("pull-comment-count:p9:1"), "a completed pull records the merged remix head and the merge commit")
+object countedProject = changedProjects.p9.assert(object)
+testing.assert(countedProject.acceptedChanges == 1 and countedProject.mergedContributors == ["mist"] and !countedProject.contains("gitHead"), "a completed pull is counted on the latest record without writing the rest of the copy it was given")
 testing.assert(!completeNativePull({id: "p9", gitHead: pullBaseB}, "1", pullBaseA, pullBaseB, true), "a pull is only completed once")
 testing.assert(closePullLocked("p9", "1").len == 0 and pullDocument("p9", "1").state == "merged" and lockIsFree("pull-comment-count:p9:1"), "closing a merged pull leaves it merged")
 object openToClose = {"_id": "p9:2", targetProjectId: "p9", index: 2, state: "open", headCommit: pullBaseA}

@@ -82,75 +82,75 @@ def renameUserInProfiles(string oldKey, string newKey, string newName) (
   )
 )
 
-def renameUserInProjects(string oldKey, string newKey, string newName, string userId) (
+def renameUserInProject(object project, string oldKey, string newName, string userId) boolean (
+  boolean changed = false
+  if normalizeUsername(project.owner.toStr()) == oldKey and !ownedByAnotherOrg(project, userId) (
+    project.owner = newName
+    project.ownerId = userId
+    changed = true
+  )
+  array loves = project.loves.assert(array)
+  if arrayContainsUserKey(loves, oldKey) (
+    project.loves = replaceUserInArray(loves, oldKey, newName)
+    changed = true
+  )
+  if project.contains("everLoved") and project.everLoved != null (
+    array everLoved = project.everLoved.assertElse(array, [])
+    if arrayContainsUserKey(everLoved, oldKey) (
+      project.everLoved = replaceUserInArray(everLoved, oldKey, newName)
+      changed = true
+    )
+  )
+  if project.contains("brokenhearts") and project.brokenhearts != null (
+    array broken = project.brokenhearts.assert(array)
+    if arrayContainsUserKey(broken, oldKey) (
+      project.brokenhearts = replaceUserInArray(broken, oldKey, newName)
+      changed = true
+    )
+  )
+  if project.contains("buyers") and project.buyers != null (
+    array buyers = project.buyers.assert(array)
+    for j buyers.len (
+      object buyer = buyers[j].assert(object)
+      if normalizeUsername(buyer.user.toStr()) == oldKey (
+        buyer.user = newName
+        buyers[j] = buyer
+        changed = true
+      )
+    )
+    project.buyers = buyers
+  )
+  if project.contains("collaborators") and project.collaborators != null (
+    array collaborators = project.collaborators.assert(array)
+    for j collaborators.len (
+      object collaborator = collaborators[j].assert(object)
+      if normalizeUsername(collaborator.username.toStr()) == oldKey (
+        collaborator.username = newName
+        collaborator.userId = userId
+        collaborators[j] = collaborator
+        changed = true
+      )
+    )
+    project.collaborators = collaborators
+  )
+  if project.contains("mergedContributors") and project.mergedContributors != null (
+    array contributors = project.mergedContributors.assert(array)
+    if stringArrayContainsUser(contributors, oldKey) (
+      project.mergedContributors = replaceUserInArray(contributors, oldKey, newName)
+      changed = true
+    )
+  )
+  return changed
+)
+
+def renameUserInProjects(string oldKey, string newName, string userId) (
   array files = fs.readDir(projectsDir).unwrapOr([])
   for i files.len (
     string name = files[i].toStr()
     if name.endsWith(".json") (
-      auto res = loadProject(name.replace(".json", ""))
-      if res.ok (
-        object project = res.project.assert(object)
-        boolean changed = false
-        if normalizeUsername(project.owner.toStr()) == oldKey and !ownedByAnotherOrg(project, userId) (
-          project.owner = newName
-          project.ownerId = userId
-          changed = true
-        )
-        array loves = project.loves.assert(array)
-        if arrayContainsUserKey(loves, oldKey) (
-          project.loves = replaceUserInArray(loves, oldKey, newName)
-          changed = true
-        )
-        if project.contains("everLoved") and project.everLoved != null (
-          array everLoved = project.everLoved.assertElse(array, [])
-          if arrayContainsUserKey(everLoved, oldKey) (
-            project.everLoved = replaceUserInArray(everLoved, oldKey, newName)
-            changed = true
-          )
-        )
-        if project.contains("brokenhearts") and project.brokenhearts != null (
-          array broken = project.brokenhearts.assert(array)
-          if arrayContainsUserKey(broken, oldKey) (
-            project.brokenhearts = replaceUserInArray(broken, oldKey, newName)
-            changed = true
-          )
-        )
-        if project.contains("buyers") and project.buyers != null (
-          array buyers = project.buyers.assert(array)
-          for j buyers.len (
-            object buyer = buyers[j].assert(object)
-            if normalizeUsername(buyer.user.toStr()) == oldKey (
-              buyer.user = newName
-              buyers[j] = buyer
-              changed = true
-            )
-          )
-          project.buyers = buyers
-        )
-        if project.contains("collaborators") and project.collaborators != null (
-          array collaborators = project.collaborators.assert(array)
-          for j collaborators.len (
-            object collaborator = collaborators[j].assert(object)
-            if normalizeUsername(collaborator.username.toStr()) == oldKey (
-              collaborator.username = newName
-              collaborator.userId = userId
-              collaborators[j] = collaborator
-              changed = true
-            )
-          )
-          project.collaborators = collaborators
-        )
-        if project.contains("mergedContributors") and project.mergedContributors != null (
-          array contributors = project.mergedContributors.assert(array)
-          if stringArrayContainsUser(contributors, oldKey) (
-            project.mergedContributors = replaceUserInArray(contributors, oldKey, newName)
-            changed = true
-          )
-        )
-        if changed (
-          saveProject(project)
-          upsertIndexEntry(project)
-        )
+      ProjectChange renamed = changeProject(name.replace(".json", ""), def(object project) boolean -> renameUserInProject(project, oldKey, newName, userId))
+      if renamed.saved (
+        upsertIndexEntry(renamed.project)
       )
     )
   )

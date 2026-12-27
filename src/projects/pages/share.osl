@@ -1,0 +1,62 @@
+export {}
+
+class ShareChange (
+  boolean firstShare = false
+  Refusal refusal = Refusal()
+)
+
+def shareRefusal(object project, string uploadFirst) Refusal (
+  string blockedExtension = projectBlockedExtension(project)
+  if blockedExtension != "" (
+    return refuse(400, "remove the blocked extension before sharing: " ++ blockedExtension)
+  )
+  boolean everUploaded = project.lastUploadAt.toNum() > 0
+  everUploaded = everUploaded or (project.contains("pendingJson") and project.pendingJson == true)
+  if !everUploaded (
+    return refuse(400, uploadFirst)
+  )
+  return noRefusal()
+)
+
+def applyVisibility(object project, string target, string uploadFirst, ShareChange share) boolean (
+  if target != "private" (
+    share.refusal = if projectMustStayPrivate(project) then refuse(403, "classroom projects stay private") else moderatorHoldRefusal(project)
+    if isRefused(share.refusal) return false
+  )
+  if projectVisibility(project) == target and (target != "public" or project.shared == true) (
+    return false
+  )
+  if target == "private" (
+    makeProjectPrivate(project)
+    project.edited = timestamp
+    return true
+  )
+  share.refusal = shareRefusal(project, uploadFirst)
+  if isRefused(share.refusal) return false
+  project.shared = target == "public"
+  project.visibility = target
+  if target == "public" and project.sharedAt.toNum() == 0 (
+    project.sharedAt = timestamp
+    share.firstShare = true
+  )
+  project.edited = timestamp
+  return true
+)
+
+def changeProjectVisibility(string id, string target, string uploadFirst, ShareChange share) ProjectChange (
+  ProjectChange change = changeProject(id, def(object project) boolean -> applyVisibility(project, target, uploadFirst, share))
+  if !change.saved (
+    if !isRefused(share.refusal) (
+      share.refusal = changeRefusal(change)
+    )
+    return change
+  )
+  upsertIndexEntry(change.project)
+  if target == "private" (
+    clearFeaturedProject(change.project)
+  )
+  if share.firstShare (
+    projectFirstShared(change.project)
+  )
+  return change
+)

@@ -1,0 +1,168 @@
+import "std:testing"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/storagefs"
+
+string work = "/tmp/mistwarp-changes-test-" ++ timestamp.toStr() ++ "/"
+string projectsDir = work ++ "projects/"
+string trashDir = work ++ "trash/"
+void fs.mkdir(projectsDir, {recursive: true})
+void fs.mkdir(trashDir, {recursive: true})
+number serial = 0
+boolean writesFail = false
+
+def randomString(number length) string (
+  return "r" ++ timestamp.toStr()
+)
+def isSafePathPart(string part) boolean (
+  return part != "" and !part.contains("/")
+)
+def userIdForUsername(string username) string (
+  return "u_" ++ username
+)
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  auto parsed = json.parse(fs.readFile(path).unwrapOr(""), {type: "object"})
+  return if parsed.isErr() then {ok: false} else {ok: true, data: parsed.unwrap()}
+)
+def writeFile(string path, object data) boolean (
+  serial += 1
+  string next = path ++ ".tmp." ++ serial.toStr()
+  return !writesFail and fs.writeFile(next, json.stringify(data)).isOk() and fs.rename(next, path).isOk()
+)
+def stored(string id) object (
+  return readFile(projectsDir ++ id ++ ".json").data.assert(object)
+)
+def lockIsFree(string lockName) boolean (
+  return thread.new(def() -> (
+    boolean taken = sync.tryLock(lockName)
+    if taken (
+      sync.unlock(lockName)
+    )
+    return taken
+  )).wait()
+)
+
+import "./project_change.osl"
+import "./projects.osl"
+import "./changes.osl"
+import "./trash.osl"
+
+testing.assert(addProject({id: "p1", owner: "mist", ownerId: "u_mist", views: 0, loves: [], workspaceKey: "old", workspaceLayers: ["old"], jsonKey: "json-1", edited: 10, vanitySlug: "x"}), "a new project is stored")
+testing.assert(!addProject({id: "p1", owner: "bob"}) and stored("p1").owner == "mist", "adding never replaces a stored project")
+testing.assert(!addProject({id: "../p"}), "an unsafe id is refused")
+
+object upload = loadProject("p1").project.assert(object)
+object loadedFields = projectFields(upload)
+object stale = loadProject("p1").project.assert(object)
+def countView(object project) boolean (
+  project.views = project.views.toNum() + 1
+  project.edited = 50
+  return true
+)
+testing.assert(changeProject("p1", countView).saved, "a small change is saved while an upload runs")
+upload.workspaceKey = "new"
+upload.workspaceLayers = ["new"]
+upload.jsonKey = "json-2"
+upload.edited = 40
+upload.gitHead = "head"
+upload.delete("vanitySlug")
+ProjectChange uploaded = saveProjectChanges(upload, loadedFields)
+testing.assert(uploaded.saved and stored("p1").workspaceKey == "new" and stored("p1").jsonKey == "json-2" and stored("p1").gitHead == "head" and !stored("p1").contains("vanitySlug"), "a long save stores what it changed")
+testing.assert(stored("p1").views == 1 and upload.views == 1, "and keeps the change made while it ran, in the record and in its own copy")
+testing.assert(stored("p1").edited == 50, "the latest edit time is kept")
+testing.assert(changeProject(stale.id.toStr(), countView).saved and stored("p1").workspaceKey == "new" and stored("p1").views == 2, "a change after the save keeps the new history")
+
+object first = loadProject("p1").project.assert(object)
+object firstFields = projectFields(first)
+testing.assert(changeProject("p1", def(object project) boolean -> (
+  project.owner = "alice"
+  return true
+)).saved, "the owner changes during a long change")
+first.owner = "bob"
+ProjectChange conflicted = saveProjectChanges(first, firstFields)
+testing.assert(conflicted.conflict and !conflicted.saved and stored("p1").owner == "alice" and first.owner == "bob", "two changes to one field refuse the later one instead of losing the earlier")
+object same = loadProject("p1").project.assert(object)
+object sameFields = projectFields(same)
+void changeProject("p1", def(object project) boolean -> (
+  project.title = "Same"
+  return true
+))
+same.title = "Same"
+testing.assert(saveProjectChanges(same, sameFields).saved, "the same change made twice is not a conflict")
+
+ProjectChange declined = changeProject("p1", def(object project) boolean -> false)
+testing.assert(!declined.saved and !declined.missing and !declined.failed and declined.project.owner == "alice", "a change can decide to do nothing")
+ProjectChange missing = changeProject("nope", countView)
+testing.assert(missing.missing and !fs.exists(projectsDir ++ "nope.json"), "changing a missing project does not create one")
+void fs.writeFile(projectsDir ++ "broken.json", "not json")
+ProjectChange unreadable = changeProject("broken", countView)
+testing.assert(unreadable.failed and !unreadable.missing and fs.readFile(projectsDir ++ "broken.json").unwrap() == "not json", "an unreadable record is left alone")
+writesFail = true
+testing.assert(changeProject("p1", countView).failed, "a failed write is reported")
+object unsaved = loadProject("p1").project.assert(object)
+object unsavedFields = projectFields(unsaved)
+unsaved.title = "Lost"
+testing.assert(saveProjectChanges(unsaved, unsavedFields).failed and unsaved.title == "Lost", "a failed long save is reported and keeps its own copy")
+writesFail = false
+def throwing(object project) boolean (
+  throw "bad change"
+)
+def changeAndThrow() boolean (
+  return changeProject("p1", throwing).saved
+)
+testing.assert(try(changeAndThrow()).isErr() and lockIsFree("project-record-p1"), "a change that throws releases the record")
+
+void changeProject("p1", def(object project) boolean -> (
+  project.views = 0
+  return true
+))
+*sync.WaitGroup jobs = sync.waitGroup()
+def countMany() (
+  for i 25 (
+    void changeProject("p1", countView)
+  )
+  jobs.done()
+)
+def saveMany() (
+  for i 25 (
+    object project = loadProject("p1").project.assert(object)
+    object fields = projectFields(project)
+    project.workspaceKey = "history-" ++ i.toStr()
+    void saveProjectChanges(project, fields)
+  )
+  jobs.done()
+)
+for i 4 (
+  jobs.add()
+  thread.new(countMany)
+)
+jobs.add()
+thread.new(saveMany)
+jobs.wait()
+testing.assert(stored("p1").views == 100 and stored("p1").workspaceKey == "history-25", "nothing is lost when changes and saves race")
+
+object leaving = loadProject("p1").project.assert(object)
+object leavingFields = projectFields(leaving)
+leaving.workspaceKey = "late"
+testing.assert(moveProjectToTrash("p1", def(object project) boolean -> false).project.owner == "alice" and fs.exists(projectsDir ++ "p1.json"), "a refused move leaves the project live")
+testing.assert(moveProjectToTrash("p1", def(object project) boolean -> (
+  project.deletedAt = 1
+  return true
+)).saved and !fs.exists(projectsDir ++ "p1.json") and loadTrashedProject("p1").project.views == 100, "the latest record moves to the trash")
+testing.assert(saveProjectChanges(leaving, leavingFields).missing and changeProject("p1", countView).missing and !fs.exists(projectsDir ++ "p1.json"), "a save that ends after the project was deleted does not bring it back")
+testing.assert(changeTrashedProject("p1", def(object project) boolean -> (
+  project.owner = "mist"
+  return true
+)).saved, "a trashed project can change")
+testing.assert(addProject({id: "p1", owner: "other"}) and restoreTrashedProject("p1", countView).conflict and stored("p1").owner == "other" and fs.exists(trashDir ++ "p1.json"), "restoring never replaces a live project")
+testing.assert(deleteProjectFile("p1") and restoreTrashedProject("p1", def(object project) boolean -> (
+  project.delete("deletedAt")
+  return true
+)).saved and stored("p1").owner == "mist" and !stored("p1").contains("deletedAt") and !fs.exists(trashDir ++ "p1.json"), "a restored project leaves the trash")
+testing.assert(restoreTrashedProject("p1", countView).missing, "a project is only restored once")
+void fs.remove(work)

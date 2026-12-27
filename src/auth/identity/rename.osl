@@ -1,4 +1,6 @@
-export {}
+export {
+  recordProjectOwnerId
+}
 
 def renameUser(string userId, string oldName, string newName) (
   string oldKey = normalizeUsername(oldName)
@@ -9,7 +11,7 @@ def renameUser(string userId, string oldName, string newName) (
   userIdsCache.delete("username:" ++ oldKey)
   userIdsCache.set("username:" ++ newKey, userId)
   renameUserInProfiles(oldKey, newKey, newName)
-  renameUserInProjects(oldKey, newKey, newName, userId)
+  renameUserInProjects(oldKey, newName, userId)
   renameUserInComments(oldKey, newKey, newName, userId)
   renameUserInNotifications(userId, oldKey, newKey, newName)
   renameUserInActivity(oldKey, newKey, newName)
@@ -51,6 +53,16 @@ def removeBannedUserLocked(string key) (
   )
 )
 
+def recordProjectOwnerId(string id, string userId) (
+  void changeProject(id, def(object project) boolean -> (
+    if (project.ownerId ?? "").toStr() == userId (
+      return false
+    )
+    project.ownerId = userId
+    return true
+  ))
+)
+
 def backfillOwnerIdForUserProjects(string userId, string username) (
   string ownerKey = normalizeUsername(username)
   if userId == "" or ownerKey == "" (
@@ -62,14 +74,7 @@ def backfillOwnerIdForUserProjects(string userId, string username) (
     if (entry.ownerType ?? "").toStr() != "org" and (entry.ownerId ?? "").toStr() != userId (
       entry.ownerId = userId
       putDocument(projectSearchDocs, entry["_id"].toStr(), entry)
-      auto loaded = loadProject(entry.id.toStr())
-      if loaded.ok (
-        object project = loaded.project.assert(object)
-        if (project.ownerId ?? "").toStr() != userId (
-          project.ownerId = userId
-          saveProject(project)
-        )
-      )
+      recordProjectOwnerId(entry.id.toStr(), userId)
     )
   )
 )

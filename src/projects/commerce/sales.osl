@@ -50,15 +50,26 @@ def completeProjectPurchase(string key) object (
     number owed = entry.price.toNum()
     string seller = project.owner.toStr()
     array splits = (entry.splits ?? projectCommerceSplits(project)).assertElse(array, [])
-    recordSale(project, buyer, owed, ownerAmountFromSplits(project, owed, splits))
-    if addToLibrary(buyer, project.id.toStr()) (
-      project.saves = projectSaves(project) + 1
+    ProjectChange sold = changeProject(project.id.toStr(), def(object latest) boolean -> (
+      if hasBought(latest, buyer) (
+        return false
+      )
+      recordSale(latest, buyer, owed, ownerAmountFromSplits(latest, owed, splits))
+      return true
+    ))
+    if sold.missing or sold.failed (
+      return {ok: false}
     )
-    saveProject(project)
-    upsertIndexEntry(project)
-    siteBroadcastStats(project.id.toStr(), buyer, {saved: true})
-    addPurchaseRecord(buyer, {projectId: project.id.toStr(), title: project.title, seller: seller, amount: owed, at: timestamp})
-    notifyContentOwner(project, buyer, "purchase", {projectId: project.id, projectTitle: project.title, amount: owed})
+    project = sold.project
+    if sold.saved (
+      if addToLibrary(buyer, project.id.toStr()) (
+        project.saves = bumpProjectSaves(project.id.toStr(), 1)
+      )
+      upsertIndexEntry(project)
+      siteBroadcastStats(project.id.toStr(), buyer, {saved: true})
+      addPurchaseRecord(buyer, {projectId: project.id.toStr(), title: project.title, seller: seller, amount: owed, at: timestamp})
+      notifyContentOwner(project, buyer, "purchase", {projectId: project.id, projectTitle: project.title, amount: owed})
+    )
   )
   forgetPurchase(key)
   return {ok: true, project: project}

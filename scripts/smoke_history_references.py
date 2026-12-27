@@ -17,9 +17,9 @@ def sound(label):
 
 
 class References:
-    def __init__(self, smoke, binary, keep, r2, older):
+    def __init__(self, smoke, binary, keep, r2, older, references=True):
         self.smoke = smoke
-        self.server = smoke.Server(binary, keep, r2=r2, settings={"HISTORY_ASSET_REFERENCES": "true"})
+        self.server = smoke.Server(binary, keep, r2=r2, settings={"HISTORY_ASSET_REFERENCES": "true" if references else "false"})
         self.older = older
         self.r2 = r2
         self.expected = {}

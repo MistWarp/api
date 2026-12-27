@@ -1,6 +1,7 @@
 export {
-  purgeProject,
-  purgeProjects
+  purgeLiveProject,
+  purgeProjects,
+  purgeTrashedProject
 }
 
 def leavingAssets(object project) array (
@@ -30,25 +31,79 @@ def purgeProjectStorage(object project) (
   storageSettleProject(project)
 )
 
-def purgeProject(object project) (
-  array assets = leavingAssets(project)
-  purgeProjectStorage(project)
-  deleteUnusedAssets(assets, [project.id.toStr()])
-  void fs.remove(trashDir ++ project.id.toStr() ++ ".json")
-  deleteProjectCommunityRecords(project.id.toStr())
-  removeProjectFromSpaces(project.id.toStr())
+def finishPurge(string id, array assets) (
+  deleteUnusedAssets(assets, [id])
+  void fs.remove(trashDir ++ id ++ ".json")
 )
 
-def purgeProjects(array projects) (
-  array assets = []
-  array ids = []
-  for i projects.len (
-    object project = projects[i].assert(object)
-    ids.append(project.id.toStr())
-    assets ++= leavingAssets(project)
+def purgeProjectRecords(string id) (
+  deleteProjectCommunityRecords(id)
+  removeProjectFromSpaces(id)
+)
+
+def purgeTrashedProject(string id, def(object) boolean leaving) boolean (
+  boolean purged = false
+  boolean restored = false
+  runLocked(projectSaveLock(id), def() -> (
+    object loaded = loadTrashedProject(id)
+    if loaded.ok != true or !leaving(loaded.project.assert(object)) (
+      return
+    )
+    purged = true
+    restored = fs.exists(projectsDir ++ id ++ ".json")
+    if restored (
+      void fs.remove(trashDir ++ id ++ ".json")
+      return
+    )
+    object project = loaded.project.assert(object)
+    array assets = leavingAssets(project)
     purgeProjectStorage(project)
+    finishPurge(id, assets)
+  ))
+  if purged and !restored (
+    purgeProjectRecords(id)
   )
-  deleteUnusedAssets(assets, ids)
+  return purged
+)
+
+def purgeLiveProject(string id, def(object) boolean leaving) object (
+  object project = {}
+  runLocked(projectSaveLock(id), def() -> (
+    object loaded = loadProject(id)
+    if loaded.ok == true and leaving(loaded.project.assert(object)) (
+      project = loaded.project.assert(object)
+      array assets = leavingAssets(project)
+      purgeProjectStorage(project)
+      finishPurge(id, assets)
+    )
+  ))
+  if project.len > 0 (
+    purgeProjectRecords(id)
+  )
+  return project
+)
+
+def purgeProjects(array ids, def(object) boolean leaving) array (
+  array assets = []
+  array purged = []
+  for i ids.len (
+    string id = ids[i].toStr()
+    runLocked(projectSaveLock(id), def() -> (
+      object loaded = loadProject(id)
+      if loaded.ok == true and leaving(loaded.project.assert(object)) (
+        object project = loaded.project.assert(object)
+        purged.append(id)
+        assets ++= leavingAssets(project)
+        purgeProjectStorage(project)
+      )
+    ))
+  )
+  deleteUnusedAssets(assets, purged)
+  return purged
+)
+
+def recoveryEnded(object project) boolean (
+  return project.contains("purgeAt") and project.purgeAt.toNum() <= timestamp
 )
 
 def purgeExpiredTrash() (
@@ -56,12 +111,10 @@ def purgeExpiredTrash() (
   for i files.len (
     string file = files[i].toStr()
     if file.endsWith(".json") (
-      auto res = readFile(trashDir ++ file)
-      if res.ok (
-        object project = res.data.assert(object)
-        if project.contains("purgeAt") and project.purgeAt.toNum() <= timestamp (
-          purgeProject(project)
-        )
+      string id = file.replace(".json", "")
+      object loaded = loadTrashedProject(id)
+      if loaded.ok == true and recoveryEnded(loaded.project.assert(object)) (
+        void purgeTrashedProject(id, recoveryEnded)
       )
     )
   )

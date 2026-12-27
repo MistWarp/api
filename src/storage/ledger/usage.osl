@@ -43,20 +43,27 @@ def backfillLiveProjectHistoryBytes(string id, object inventory) boolean (
   if bytes < 0 (
     return false
   )
-  project.historyBytes = bytes
-  boolean saved = saveProject(project)
-  if saved (
-    upsertIndexEntry(project)
+  ProjectChange change = changeProject(id, def(object latest) boolean -> recordHistoryBytes(latest, bytes))
+  if change.saved (
+    upsertIndexEntry(change.project)
   )
-  return saved
+  return !change.failed
 )
 
-def backfillTrashedProjectHistoryBytes(string file, object inventory) boolean (
-  auto loaded = readFile(trashDir ++ file)
+def recordHistoryBytes(object project, number bytes) boolean (
+  if project.contains("historyBytes") (
+    return false
+  )
+  project.historyBytes = bytes
+  return true
+)
+
+def backfillTrashedProjectHistoryBytes(string id, object inventory) boolean (
+  auto loaded = loadTrashedProject(id)
   if !loaded.ok (
     return true
   )
-  object project = loaded.data.assert(object)
+  object project = loaded.project.assert(object)
   if project.contains("historyBytes") (
     return true
   )
@@ -64,8 +71,7 @@ def backfillTrashedProjectHistoryBytes(string file, object inventory) boolean (
   if bytes < 0 (
     return false
   )
-  project.historyBytes = bytes
-  return writeFile(trashDir ++ file, project)
+  return !changeTrashedProject(id, def(object latest) boolean -> recordHistoryBytes(latest, bytes)).failed
 )
 
 def storageInventory() object (
@@ -105,7 +111,7 @@ def backfillProjectHistoryBytes() (
   array trashFiles = fs.readDir(trashDir).unwrapOr([])
   for i trashFiles.len (
     string file = trashFiles[i].toStr()
-    if file.endsWith(".json") and !backfillTrashedProjectHistoryBytes(file, inventory) (
+    if file.endsWith(".json") and !backfillTrashedProjectHistoryBytes(file.replace(".json", ""), inventory) (
       unresolved += 1
     )
   )

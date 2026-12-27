@@ -45,21 +45,10 @@ def handleReportAction(*serve.Context c) (
       c.badRequest("tell the creator why their project is hidden")
       return
     )
-    auto hideResult = loadProject(found.target.toStr())
-    if !hideResult.ok (
-      c.notFound("project not found")
-      return
-    )
-    hideProjectForModeration(hideResult.project.assert(object), hideReason, contextString(c, "username"))
+    if refused(c, changeRefusal(hideProjectForModeration(found.target.toStr(), hideReason, contextString(c, "username")))) return
   )
   if action == "unshare_project" (
-    auto res = loadProject(found.target.toStr())
-    if !res.ok (
-      c.notFound("project not found")
-      return
-    )
-    object project = res.project.assert(object)
-    void withdrawProject(project)
+    if refused(c, changeRefusal(withdrawProject(found.target.toStr()))) return
   )
   if action == "ban_user" (
     string name = reportTargetUser(found)
@@ -96,12 +85,8 @@ def handleReportAction(*serve.Context c) (
     )
     setStanding(name, "warning", reason, contextString(c, "username"))
     if found.type.toStr() == "project" (
-      auto pr = loadProject(found.target.toStr())
-      if pr.ok (
-        object removedProject = pr.project.assert(object)
-        purgeProject(removedProject)
-        deleteProjectCommunityRecords(found.target.toStr())
-        removeProjectFromSpaces(found.target.toStr())
+      object removedProject = purgeLiveProject(found.target.toStr(), def(object project) boolean -> true)
+      if removedProject.len > 0 (
         clearFeaturedProject(removedProject)
       )
     )
@@ -127,34 +112,23 @@ def labelReportedProject(*serve.Context c, object found, object body) boolean (
     return false
   )
   string projectId = found.target.toStr()
-  object outcome = {status: 404}
-  runLocked(projectSaveLock(projectId), def() -> (
-    outcome.status = saveModeratorAiLabel(projectId, (body.level ?? "").toStr(), cleanAiUses(body.uses ?? []))
+  string level = (body.level ?? "").toStr()
+  array uses = cleanAiUses(body.uses ?? [])
+  boolean labelled = false
+  ProjectChange change = changeProject(projectId, def(object project) boolean -> (
+    labelled = setModeratorAiLabel(project, level, uses)
+    return labelled
   ))
-  if outcome.status == 400 (
-    c.badRequest("choose an AI label")
-  ) else if outcome.status == 404 (
+  if change.missing (
     c.notFound("project not found")
-  ) else if outcome.status != 200 (
+  ) else if !labelled (
+    c.badRequest("choose an AI label")
+  ) else if !change.saved (
     c.internalError("could not save the AI label")
+  ) else (
+    upsertIndexEntry(change.project)
   )
-  return outcome.status == 200
-)
-
-def saveModeratorAiLabel(string projectId, string level, array uses) number (
-  auto loaded = loadProject(projectId)
-  if !loaded.ok (
-    return 404
-  )
-  object project = loaded.project.assert(object)
-  if !setModeratorAiLabel(project, level, uses) (
-    return 400
-  )
-  if !saveProject(project) (
-    return 500
-  )
-  upsertIndexEntry(project)
-  return 200
+  return change.saved
 )
 
 def markReportActionLocked(string id, string resolvedBy, string action) boolean (

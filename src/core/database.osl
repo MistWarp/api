@@ -181,7 +181,15 @@ def deleteProjectCommunityRecords(string projectId) boolean (
 )
 
 def syncSearchProject(object project) boolean (
-  object entry = indexEntryFromProject(project)
+  string id = project.id.toStr()
+  string entryLock = "search-entry:" ++ id
+  sync.lock(entryLock)
+  defer sync.unlock(entryLock)
+  object loaded = loadProject(id)
+  if loaded.missing == true (
+    return dropSearchEntry(id)
+  )
+  object entry = indexEntryFromProject(if loaded.ok == true then loaded.project.assert(object) else project)
   if entry.remixRoot.toStr() == "" and entry.remixParent.toStr() != "" (
     object parent = (projectSearchDocs.findById(entry.remixParent.toStr()).unwrap() ?? {})
     if parent.len > 0 (
@@ -191,11 +199,8 @@ def syncSearchProject(object project) boolean (
       )
     )
   )
-  string entryLock = "search-entry:" ++ project.id.toStr()
-  sync.lock(entryLock)
-  defer sync.unlock(entryLock)
-  object before = projectSearchDocs.findById(project.id.toStr()).unwrap() ?? {}
-  boolean saved = putDocument(projectSearchDocs, project.id.toStr(), entry)
+  object before = projectSearchDocs.findById(id).unwrap() ?? {}
+  boolean saved = putDocument(projectSearchDocs, id, entry)
   if saved and (listedForEveryone(before) or listedForEveryone(entry)) (
     forgetSharedProjects()
   )
@@ -215,6 +220,13 @@ def syncSearchProfile(object profile) boolean (
 )
 
 def removeSearchProject(string id) boolean (
+  string entryLock = "search-entry:" ++ id
+  sync.lock(entryLock)
+  defer sync.unlock(entryLock)
+  return dropSearchEntry(id)
+)
+
+def dropSearchEntry(string id) boolean (
   void projectSearchDocs.deleteOne({_id: id})
   forgetSharedProjects()
   return true

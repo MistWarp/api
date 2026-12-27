@@ -14,45 +14,13 @@ def handlePublishProject(*serve.Context c) (
     c.forbidden("not your project")
     return
   )
-  if projectMustStayPrivate(project) (
-    c.forbidden("classroom projects stay private")
-    return
+  ShareChange share = ShareChange()
+  ProjectChange published = changeProjectVisibility(project.id.toStr(), "public", "upload the project before publishing", share)
+  if refused(c, share.refusal) return
+  if published.saved (
+    thread.new(warmShareCard, project.id.toStr())
   )
-  if refuseIfHiddenByModerator(project, c) (
-    return
-  )
-  if project.shared == true and projectVisibility(project) == "public" (
-    c.json(200, {ok: true, project: projectResponse(project, c)})
-    return
-  )
-
-  string blockedExtension = projectBlockedExtension(project)
-  if blockedExtension != "" (
-    c.badRequest("remove the blocked extension before sharing: " ++ blockedExtension)
-    return
-  )
-
-  boolean everUploaded = project.lastUploadAt.toNum() > 0
-  everUploaded = everUploaded or (project.contains("pendingJson") and project.pendingJson == true)
-  if !everUploaded (
-    c.badRequest("upload the project before publishing")
-    return
-  )
-
-  boolean firstShare = project.sharedAt.toNum() == 0
-  project.shared = true
-  project.visibility = "public"
-  if firstShare (
-    project.sharedAt = timestamp
-  )
-  project.edited = timestamp
-  saveProject(project)
-  upsertIndexEntry(project)
-  thread.new(warmShareCard, project.id.toStr())
-  if firstShare (
-    projectFirstShared(project)
-  )
-  c.json(200, {ok: true, project: projectResponse(project, c)})
+  c.json(200, {ok: true, project: projectResponse(published.project, c)})
 )
 
 def handleUnpublishProject(*serve.Context c) (
@@ -71,6 +39,7 @@ def handleUnpublishProject(*serve.Context c) (
     return
   )
 
-  void withdrawProject(project)
-  c.json(200, {ok: true, project: projectResponse(project, c)})
+  ProjectChange withdrawn = withdrawProject(project.id.toStr())
+  if refused(c, changeRefusal(withdrawn)) return
+  c.json(200, {ok: true, project: projectResponse(withdrawn.project, c)})
 )

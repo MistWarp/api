@@ -117,13 +117,39 @@ def handleGetClaim(*serve.Context c) (
   })
 )
 
-def moveProjectOwner(object project, string username, string userId) (
+def setProjectOwner(object project, string username, string userId) (
   project.owner = username
   project.ownerId = userId
   project.ownerType = ""
   project.edited = timestamp
-  saveProject(project)
-  upsertIndexEntry(project)
+)
+
+def moveProjectOwner(string id, string username, string userId) ProjectChange (
+  ProjectChange moved = changeProject(id, def(object project) boolean -> (
+    setProjectOwner(project, username, userId)
+    return true
+  ))
+  if moved.saved (
+    upsertIndexEntry(moved.project)
+  )
+  return moved
+)
+
+def passToTeammate(object project) boolean (
+  array team = project.collaborators.assertElse(array, [])
+  if team.len == 0 (
+    return false
+  )
+  object next = team[1].assert(object)
+  array rest = []
+  for i team.len (
+    if i > 1 (
+      rest.append(team[i])
+    )
+  )
+  project.collaborators = rest
+  setProjectOwner(project, next.username.toStr(), next.userId.toStr())
+  return true
 )
 
 def archiveSubmittedWork(object student, object classDoc) (
@@ -152,24 +178,18 @@ def archiveSubmittedWork(object student, object classDoc) (
   )
 )
 
-def handOverGroupProject(object project, object student, string claimantName, string claimantId) boolean (
-  array team = project.collaborators.assertElse(array, [])
-  if team.len == 0 (
+def handOverGroupProject(object project, string claimantName, string claimantId) boolean (
+  if project.collaborators.assertElse(array, []).len == 0 (
     return false
-  )
-  object next = team[1].assert(object)
-  array rest = []
-  for i team.len (
-    if i > 1 (
-      rest.append(team[i])
-    )
   )
   if projectHasWorkspace(project) (
     forkProjectFor(project, claimantName, claimantId, mistwarpBenefitsForUserId(claimantId), project.title.toStr(), "", false)
   )
-  project.collaborators = rest
-  moveProjectOwner(project, next.username.toStr(), next.userId.toStr())
-  return true
+  ProjectChange passed = changeProject(project.id.toStr(), passToTeammate)
+  if passed.saved (
+    upsertIndexEntry(passed.project)
+  )
+  return passed.saved
 )
 
 def leaveClassGroups(object student) (
@@ -231,23 +251,33 @@ def releaseStudentLocked(*serve.Context c, object student, object classDoc, stri
   archiveSubmittedWork(student, classDoc)
   array moved = []
   array entries = ownerIndexEntries(studentName, true)
+  boolean allMoved = true
   for i entries.len (
     auto loaded = loadProject(entries[i].assert(object).id.toStr())
     if loaded.ok (
       object project = loaded.project.assert(object)
-      if !handOverGroupProject(project, student, claimantName, claimantId) (
-        moveProjectOwner(project, claimantName, claimantId)
-        moved.append(project.id)
+      if !handOverGroupProject(project, claimantName, claimantId) (
+        ProjectChange handed = moveProjectOwner(project.id.toStr(), claimantName, claimantId)
+        if handed.saved (
+          moved.append(project.id)
+        )
+        allMoved = allMoved and !handed.failed
       )
     )
   )
   array trashed = trashedProjectsOwnedBy(studentId, studentName)
   for i trashed.len (
-    object project = trashed[i].assert(object)
-    project.owner = claimantName
-    project.ownerId = claimantId
-    project.collaborators = []
-    writeFile(trashDir ++ project.id.toStr() ++ ".json", project)
+    ProjectChange handed = changeTrashedProject(trashed[i].assert(object).id.toStr(), def(object project) boolean -> (
+      project.owner = claimantName
+      project.ownerId = claimantId
+      project.collaborators = []
+      return true
+    ))
+    allMoved = allMoved and !handed.failed
+  )
+  if !allMoved (
+    c.internalError("Some projects could not be moved. Try again.")
+    return {ok: false}
   )
   leaveClassGroups(student)
   purgeUser(studentId, studentName)
