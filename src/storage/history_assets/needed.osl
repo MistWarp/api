@@ -19,7 +19,7 @@ def recordsIn(string directory) object (
   return {ok: true, files: listed.unwrap()}
 )
 
-def addProjectAssets(object used, string directory, array leavingIds) string (
+def addProjectAssets(object used, string directory, array leavingIds, object seen) string (
   object records = recordsIn(directory)
   if !records.ok (
     return directory
@@ -27,13 +27,14 @@ def addProjectAssets(object used, string directory, array leavingIds) string (
   array files = records.files.assert(array)
   for i files.len (
     string path = directory ++ files[i].toStr()
-    if path.endsWith(".json") (
+    if path.endsWith(".json") and !seen.contains(path) (
       auto loaded = readFile(path)
       if !loaded.ok (
         if fs.exists(path) (
           return path
         )
       ) else (
+        seen[path] = true
         object project = loaded.data.assert(object)
         if directory != trashDir or !leavingIds.contains(project.id.toStr()) (
           if usesReferencedHistory(project) and !project.contains("historyAssets") (
@@ -125,9 +126,13 @@ def readOlderReleases() (
 
 def neededAssets(array leavingIds) object (
   object used = {}
-  string unreadable = addProjectAssets(used, projectsDir, leavingIds)
-  if unreadable == "" (
-    unreadable = addProjectAssets(used, trashDir, leavingIds)
+  object seen = {}
+  array directories = [projectsDir, trashDir, projectsDir]
+  string unreadable = ""
+  for i directories.len (
+    if unreadable == "" (
+      unreadable = addProjectAssets(used, directories[i].toStr(), leavingIds, seen)
+    )
   )
   if unreadable == "" (
     unreadable = addEvidenceAssets(used)
@@ -161,13 +166,15 @@ def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
     return []
   )
   object used = needed.used.assert(object)
+  object heldNames = {}
+  addHeldAssets(heldNames)
   array held = []
   for i names.len (
-    if assetIsHeld(names[i].toStr()) (
-      used[names[i].toStr()] = true
+    if heldNames.contains(names[i].toStr()) (
       held.append(names[i])
     )
   )
+  addNeededAssets(used, heldNames.getKeys())
   if held.len > 0 (
     void writeFile(unfinishedAssetCleanupFile, {assets: held})
   ) else if unfinished.len > 0 (
@@ -176,6 +183,15 @@ def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
   array removable = removableAssets(names, used, copies)
   markLeavingAssetsLocked(removable)
   return removable
+)
+
+def cleanUpLater(array names) (
+  sync.lock("asset-references")
+  defer sync.unlock("asset-references")
+  object waiting = {}
+  addNeededAssets(waiting, unfinishedAssetCleanup())
+  addNeededAssets(waiting, names)
+  void writeFile(unfinishedAssetCleanupFile, {assets: waiting.getKeys()})
 )
 
 def deleteUnusedAssets(array candidates, array leavingIds) (
@@ -191,7 +207,11 @@ def deleteUnusedAssets(array candidates, array leavingIds) (
     return
   )
   defer finishLeavingAssets(removable)
-  forgetAssets(removable)
+  if !forgetAssets(removable) (
+    log "WARNING: kept " ++ removable.len.toStr() ++ " unused assets because the asset index could not be saved"
+    cleanUpLater(removable)
+    return
+  )
   for i removable.len (
     r2Remove(assetObjectKey(removable[i].toStr()))
   )

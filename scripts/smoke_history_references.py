@@ -139,7 +139,7 @@ def saving_checks(run, checks):
     checks["a small save comes back the same"] = run.save(original, "sam", {"first.wav": b"removed"}, [second[0]], delta=True)
     record = run.record(original)
     checks["the history keeps a removed sound"] = first[0] not in record["assets"] and first[0] in record["historyAssets"] and run.points_at(original, first, second)
-    checks["it counts once"] = record["historyAssetBytes"] == len(first[1]) and record["historyBytes"] == len(run.stored(original))
+    checks["it counts once"] = record["historyAssetBytes"] == min(len(first[1]), record["fullHistoryBytes"] - record["historyBytes"]) and record["historyBytes"] == len(run.stored(original))
     worktree = {"second.wav": second[1], "notes.txt": b"not committed"}
     checks["uncommitted files are saved"] = run.save(original, "sam", {}, [second[0]], worktree=worktree)
     entries = run.history(original, "sam").entries
@@ -223,8 +223,12 @@ def needed_checks(run, checks, original, remix, sounds):
 def return_checks(run, checks, remix, sounds):
     server = run.server
     checks["the remix points at stored files"] = run.record(remix)["workspaceKey"].endswith(".assets.mwp")
+    run.intact(remix, "alice")
     server.halt()
-    run.forget_rebuilt()
+    cached = glob.glob(run.path("tmp", "git-inspection", "*.mwp"))
+    for path in cached:
+        os.truncate(path, os.path.getsize(path) // 2)
+    checks["damaged cached copies are in the way"] = len(cached) > 0
     finished = subprocess.run([server.binary, "history-expand"], cwd=server.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
     record = run.record(remix)
     checks["full archives are restored"] = finished.returncode == 0 and not record["workspaceKey"].endswith(".assets.mwp") and "historyAssets" not in record

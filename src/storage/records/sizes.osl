@@ -35,19 +35,20 @@ def measureHistoryAssets(object project, object assetSizes) (
     return
   )
   array assets = (project.assets ?? []).assertElse(array, [])
-  project.historyAssetBytes = assetBytesOf(historyOnlyAssets(projectHistoryAssets(project), assets), assetSizes)
+  number saved = max(0, (project.fullHistoryBytes ?? 0).toNum() - (project.historyBytes ?? 0).toNum())
+  project.historyAssetBytes = min(saved, assetBytesOf(historyOnlyAssets(projectHistoryAssets(project), assets), assetSizes))
 )
 
 def recordProjectHistory(object project, object stored) (
   project.workspaceKey = stored.key
   project.workspaceLayers = [stored.key]
   project.historyBytes = stored.bytes
-  if stored.assets.assert(array).len > 0 (
+  if usesReferencedHistory(project) (
     project.historyAssets = stored.assets
-  ) else if usesReferencedHistory(project) (
-    project.historyAssets = []
+    project.fullHistoryBytes = stored.fullBytes
   ) else (
     project.delete("historyAssets")
+    project.delete("fullHistoryBytes")
   )
   measureHistoryAssets(project, if projectHistoryAssets(project).len > 0 then loadAssetsIndex().assets.assert(object) else {})
 )

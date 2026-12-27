@@ -65,6 +65,14 @@ def rebuildHistoryArchive(string storedPath, string outputPath, string fetchDir)
   return rebuilt.ok == true
 )
 
+def storedArchiveIntact(string key, string path) boolean (
+  boolean intact = referencedWorkspaceKey(contentHash(fs.readFileBytes(path).unwrapOr("".as<byte[]>))) == key
+  if !intact (
+    log "WARNING: the stored history " ++ key ++ " is damaged"
+  )
+  return intact
+)
+
 def copyWorkspaceKeyToPath(string key, string outputPath) boolean (
   if !isReferencedWorkspaceKey(key) (
     return copyStorageKeyToPath(key, outputPath)
@@ -75,7 +83,7 @@ def copyWorkspaceKeyToPath(string key, string outputPath) boolean (
   )
   string storedPath = outputPath ++ ".stored"
   string fetchDir = outputPath ++ ".assets"
-  boolean rebuilt = copyStorageKeyToPath(key, storedPath) and rebuildHistoryArchive(storedPath, outputPath, fetchDir)
+  boolean rebuilt = copyStorageKeyToPath(key, storedPath) and storedArchiveIntact(key, storedPath) and rebuildHistoryArchive(storedPath, outputPath, fetchDir)
   void fs.remove(storedPath)
   void fs.remove(fetchDir)
   return rebuilt
@@ -99,7 +107,7 @@ def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object 
   if packed.ok == true (
     keepRebuiltHistory(key, body)
   )
-  return {ok: true, key: key, bytes: storedBody.len, assets: if packed.ok == true then packed.assets else []}
+  return {ok: true, key: key, bytes: storedBody.len, fullBytes: body.len, assets: if packed.ok == true then packed.assets else []}
 )
 
 def keepRebuiltHistory(string key, byte[] body) (
@@ -109,7 +117,7 @@ def keepRebuiltHistory(string key, byte[] body) (
   )
   void fs.mkdir(tmpDir ++ "git-inspection/", {recursive: true})
   string temporaryPath = cachedPath ++ ".tmp." ++ randomString(8)
-  if !fs.writeFileBytes(temporaryPath, body, {durable: false}).isOk() or !fs.rename(temporaryPath, cachedPath).isOk() (
+  if !fs.writeFileBytes(temporaryPath, body).isOk() or !fs.rename(temporaryPath, cachedPath).isOk() (
     void fs.remove(temporaryPath)
   )
 )

@@ -78,11 +78,14 @@ def forkRefused(number status, string code, string message) PreparedFork (
   return PreparedFork{failure: {ok: false, status: status, code: code, error: message}}
 )
 
-def forkStorageChanges(object parent, string forkId, number historyBytes) object (
+def forkStorageChanges(object parent, string forkId, number historyBytes, number fullBytes) object (
   object forkSummary = projectStorageSummary(parent, loadAssetsIndex().assets.assertElse(object, {}))
   object forkHistoryBlob = {}
   forkHistoryBlob["incoming:" ++ forkId] = historyBytes
   forkSummary.history = forkHistoryBlob
+  object fullHistory = {}
+  fullHistory["incoming:" ++ forkId] = fullBytes
+  forkSummary.fullHistory = fullHistory
   object saving = {}
   saving[forkId] = forkSummary
   return {projects: saving}
@@ -138,7 +141,7 @@ def prepareFork(object source, ForkRequest request, UpdateLookups lookups) Prepa
   number historyBytes = forkHistoryBytes(parent, forkBody.len)
   number forkBytes = projectSizeBytes(parent) + historyBytes + (parent.historyAssetBytes ?? 0).toNum()
   if usesRoturStorage(request.userId) (
-    object changes = forkStorageChanges(parent, request.id, historyBytes)
+    object changes = forkStorageChanges(parent, request.id, historyBytes, forkBody.len)
     prepared.holdKey = storageHoldKey(request.userId, changes, request.enforceLimits)
     prepared.hold = lookupStorageHold(lookups, request.userId, changes, request.enforceLimits)
     if prepared.hold.ok != true (
@@ -158,9 +161,8 @@ def createFork(PreparedFork prepared, ForkRequest request, ForkOutcome outcome) 
   object forkHistory = prepared.manifest
   string assetHold = newAssetHold()
   defer releaseAssetHold(assetHold)
-  holdAssets(assetHold, projectStoredAssets(parent))
-  if !fs.exists(projectsDir ++ parentId ++ ".json") (
-    return {ok: false, status: 404, code: "not_found", error: "project not found"}
+  if !holdProjectAssets(assetHold, parent) (
+    return {ok: false, status: 409, code: "project_changed", error: "the project changed while it was being remixed"}
   )
   object stored = storeHistoryArchive(forkBody, assetHold, "")
   if !stored.ok (

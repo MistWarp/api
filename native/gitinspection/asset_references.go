@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -185,6 +186,13 @@ func (a archive) blobExtensions() map[string]map[string]bool {
 	return extensions
 }
 
+func worktreeAssetExtension(name string) string {
+	if !utf8.ValidString(name) {
+		return ""
+	}
+	return assetExtension(name)
+}
+
 func HistoryAssetCandidates(path string) assetReferencesResult {
 	reader, opened, err := openArchive(path)
 	if err != nil {
@@ -222,7 +230,7 @@ func HistoryAssetCandidates(path string) assetReferencesResult {
 		}
 	}
 	for name, item := range opened.worktree {
-		extension := assetExtension(name)
+		extension := worktreeAssetExtension(name)
 		if extension == "" || item.UncompressedSize64 < minReferencedBytes || item.UncompressedSize64 > maxObjectBytes {
 			continue
 		}
@@ -291,6 +299,9 @@ func writeArchiveFile(path string, write func(*zip.Writer) error) (err error) {
 	if closeErr := writer.Close(); err == nil {
 		err = closeErr
 	}
+	if err == nil {
+		err = output.Sync()
+	}
 	if closeErr := output.Close(); err == nil {
 		err = closeErr
 	}
@@ -335,7 +346,7 @@ func WriteReferencedArchive(path, outputPath string, assetsByOID map[string]stri
 		omitted[name] = true
 	}
 	for name, item := range opened.worktree {
-		if assetExtension(name) == "" || item.UncompressedSize64 < minReferencedBytes || item.UncompressedSize64 > maxObjectBytes {
+		if worktreeAssetExtension(name) == "" || item.UncompressedSize64 < minReferencedBytes || item.UncompressedSize64 > maxObjectBytes {
 			continue
 		}
 		file, err := hashWorktreeFile(item)
@@ -491,7 +502,7 @@ func rebuildReferencedFile(file assetReference, dirs []string) rebuiltFile {
 		rebuilt := rebuiltFile{body: body}
 		if file.Object {
 			var compressed bytes.Buffer
-			compressor, _ := zlib.NewWriterLevel(&compressed, zlib.BestSpeed)
+			compressor, _ := zlib.NewWriterLevel(&compressed, zlib.DefaultCompression)
 			fmt.Fprintf(compressor, "blob %d\x00", file.Size)
 			compressor.Write(body)
 			rebuilt.err = compressor.Close()

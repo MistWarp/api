@@ -3,6 +3,8 @@ package gitinspection
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/md5"
+	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -207,5 +209,51 @@ func TestUploadedAssetListIsDropped(t *testing.T) {
 		if item.Name == assetReferencesEntry {
 			t.Fatal("an uploaded asset list was kept")
 		}
+	}
+}
+
+func TestReferencedArchiveKeepsFilesItCannotName(t *testing.T) {
+	costume := bytes.Repeat([]byte("<svg/>"), 300)
+	path := filepath.Join(t.TempDir(), "odd.mwp")
+	err := writeArchiveFile(path, func(writer *zip.Writer) error {
+		for _, name := range []string{"cat\xff.svg", "cat\xfe.svg", "cat.svg"} {
+			destination, err := writer.CreateHeader(&zip.FileHeader{Name: name, NonUTF8: true})
+			if err != nil {
+				return err
+			}
+			if _, err := destination.Write(costume); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := md5.Sum(costume)
+	asset := hex.EncodeToString(digest[:]) + ".svg"
+	hasher := blobHasher(int64(len(costume)))
+	hasher.Write(costume)
+	stored := filepath.Join(t.TempDir(), "stored.mwp")
+	written := WriteReferencedArchive(path, stored, map[string]string{hex.EncodeToString(hasher.Sum(nil)): asset})
+	if !written.OK || written.Files != 1 {
+		t.Fatalf("only the readable name should be left out: %+v", written)
+	}
+	rebuilt := filepath.Join(t.TempDir(), "rebuilt.mwp")
+	if result := RebuildReferencedArchive(stored, rebuilt, assetFolder(t, map[string][]byte{asset: costume})); !result.OK {
+		t.Fatalf("rebuild failed: %+v", result)
+	}
+	reader, err := zip.OpenReader(rebuilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	names := []string{}
+	for _, item := range reader.File {
+		names = append(names, item.Name)
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"cat.svg", "cat\xfe.svg", "cat\xff.svg"}) {
+		t.Fatalf("names changed: %q", names)
 	}
 }

@@ -34,6 +34,7 @@ for i folders.len (
 
 array removed = []
 array forgotten = []
+boolean indexWritable = true
 object playerCopies = {}
 
 def nativeResult(string encoded) object (
@@ -53,6 +54,9 @@ def r2Remove(string key) boolean (
   return true
 )
 def forgetAssets(array names) boolean (
+  if !indexWritable (
+    return false
+  )
   forgotten ++= names
   return true
 )
@@ -73,6 +77,11 @@ def readFile(string path) object (
 )
 def writeFile(string path, object data) boolean (
   return fs.writeFile(path, json.stringify(data)).isOk()
+)
+def held(string name) boolean (
+  object names = {}
+  addHeldAssets(names)
+  return names.contains(name)
 )
 def deletedFrom(array candidates, array leavingIds) array (
   removed = []
@@ -130,6 +139,15 @@ void releaseDocs.deleteOne({_id: "p1:r2"})
 r2Local = true
 testing.equal(deletedFrom(["unused.svg"], []), ["unused.svg"], "everything readable again deletes it")
 
+indexWritable = false
+testing.equal(deletedFrom(["unused.svg"], []), [], "files stay when the index cannot be saved")
+indexWritable = true
+testing.equal(deletedFrom(["another.svg"], []), ["another.svg", "unused.svg"], "and leave with the next cleanup")
+
+playerCopies = {"song": "copy"}
+holdAssets("copying", ["copy.ogg"])
+testing.equal(deletedFrom(["song.wav"], []), ["song.wav"], "a player copy a save is using as its own sound stays")
+releaseAssetHold("copying")
 playerCopies = {"song": "copy"}
 testing.equal(deletedFrom(["song.wav"], []), ["copy.ogg", "song.wav"], "a sound takes its player copy with it")
 testing.equal(playerCopies.len, 0, "and the copy is forgotten")
@@ -151,13 +169,19 @@ def holdLeaving() (
 )
 thread.new(holdLeaving)
 wait 0.2
-testing.assert(!assetIsHeld("leaving.svg"), "a save waits for a file that is being deleted")
+testing.assert(!held("leaving.svg"), "a save waits for a file that is being deleted")
 waited = true
 finishLeavingAssets(["leaving.svg"])
 lateSave.wait()
-testing.assert(heldAfterWaiting and assetIsHeld("leaving.svg"), "and goes on once the deletion has finished")
+testing.assert(heldAfterWaiting and held("leaving.svg"), "and goes on once the deletion has finished")
 releaseAssetHold("late")
-testing.assert(!assetIsHeld("leaving.svg"), "a finished save holds nothing")
+testing.assert(!held("leaving.svg"), "a finished save holds nothing")
+
+object kept = {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg"]}
+testing.assert(holdProjectAssets("copy", kept) and held("live.svg") and held("past.svg"), "a project's files are held for a copy of it")
+testing.assert(!holdProjectAssets("copy", {id: "p1", assets: ["live.svg", "dropped.svg"]}), "a file the project dropped meanwhile refuses the copy")
+testing.assert(!holdProjectAssets("copy", {id: "gone", assets: []}), "and so does a deleted project")
+releaseAssetHold("copy")
 
 testDb.close()
 void fs.remove(work)

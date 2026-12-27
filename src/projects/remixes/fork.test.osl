@@ -15,9 +15,7 @@ import "../../storage/blobs/addressing.osl"
 string work = "/tmp/mistwarp-remix-test-" ++ timestamp.toStr()
 void fs.mkdir(work, {recursive: true})
 string tmpDir = work ++ "/"
-string projectsDir = work ++ "/projects/"
-void fs.mkdir(projectsDir, {recursive: true})
-void fs.writeFile(projectsDir ++ "p1.json", "{}")
+boolean parentUnchanged = true
 boolean historyAssetReferences = false
 array heldNames = []
 array heldWhileStoring = []
@@ -222,8 +220,9 @@ def storageSettle(string userId, object hold) (
 def newAssetHold() string (
   return "hold"
 )
-def holdAssets(string token, array names) (
-  heldNames = names
+def holdProjectAssets(string token, object project) boolean (
+  heldNames = projectStoredAssets(project)
+  return parentUnchanged
 )
 def releaseAssetHold(string token) (
   heldNames = []
@@ -370,10 +369,10 @@ copied = forkProjectFor(parentProject(), "teacher", "u_teacher", mistwarpBenefit
 testing.assert(copied.code == "save_failed" and released == ["hold1"], "a classroom copy that can't be saved releases its hold")
 
 resetScenario()
-void fs.remove(projectsDir ++ "p1.json")
+parentUnchanged = false
 made = remix("p1")
-testing.assert(made.status == 404 and released == ["hold1"] and settled.len == 0, "a parent deleted before its files are held is not remixed")
-void fs.writeFile(projectsDir ++ "p1.json", "{}")
+testing.assert(made.status == 409 and made.body.code == "project_changed" and released == ["hold1"] and settled.len == 0, "a parent that dropped a file before it was held is not remixed")
+parentUnchanged = true
 heldWhileStoring = []
 made = remix("p1")
 testing.assert(made.status == 201 and heldWhileStoring == ["a.svg", "old.svg"] and heldNames.len == 0, "the parent's files are held until the remix is saved")
