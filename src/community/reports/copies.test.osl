@@ -91,8 +91,19 @@ def writeForkHistoryArchive(object project, string branch, string forkId, string
   void fs.writeFile(outputPath, "history")
   return {ok: true, manifest: {head: project.gitHead, branch: branch, commits: [], graph: {}}}
 )
+boolean firstCopySaves = false
+def saveFirstCopy() (
+  object first = loadProject("first").project.assert(object)
+  string replaced = first.jsonKey.toStr()
+  first.jsonKey = "project-json/first"
+  void addProject(first)
+  cleanupReplacedProjectStorage("first", replaced, [])
+)
 def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object (
   saveIfDuring("fork end")
+  if firstCopySaves (
+    saveFirstCopy()
+  )
   stored["project-workspaces/fork"] = true
   return {ok: true, key: "project-workspaces/fork", bytes: body.len, assets: []}
 )
@@ -153,8 +164,9 @@ def storeProjectExtensions(string projectId, array previousExtensions, array ext
 def upsertIndexEntry(object project) boolean (
   return true
 )
+string copyId = "copy"
 def generateId() string (
-  return "copy"
+  return copyId
 )
 def contextString(*serve.Context c, string key) string (
   return ""
@@ -220,13 +232,14 @@ def r2PutEncoded(string key, byte[] body, string contentType, string contentEnco
   return false
 )
 def stageR2Blob(string key, byte[] body, string contentType, string contentEncoding) boolean (
-  return false
+  stored[key] = true
+  return true
 )
 def copyFileReplacing(string source, string target) boolean (
   return false
 )
 def copyStoredProjectJsonToPath(object project, string outputPath) boolean (
-  return false
+  return fs.writeFile(outputPath, "old project").isOk()
 )
 def copyProjectWorkspaceToPath(object project, string outputPath) boolean (
   return false
@@ -269,6 +282,16 @@ snapshotProjectEvidence("source")
 object evidence = loadEvidenceMeta("source")
 testing.assert(saves == 5 and evidence.evidenceJsonKey == "project-json/4" and stored["project-json/4"] == true, "report evidence keeps its project file when the project is saved meanwhile")
 testing.assert(filesOf("source") and stored["project-workspaces/4"] != true, "and the project itself moves on")
+
+object old = loadProject("source").project.assert(object)
+old.jsonKey = "projects/source.json"
+stored["projects/source.json"] = true
+void addProject(old)
+copyId = "first"
+testing.assert(copySource().ok == true and filesOf("first"), "a project with an old file name is copied")
+firstCopySaves = true
+copyId = "second"
+testing.assert(copySource().ok == true and filesOf("second"), "a second copy keeps the shared project file when the first copy is saved meanwhile")
 
 void fs.remove(projectsDir ++ "source.json")
 testing.assert(forkProjectFor({id: "source"}, "kid", "s1", mistwarpBenefitsForUserId("s1"), "Copy", "", true).code == "project_changed", "a source deleted meanwhile is not copied")
