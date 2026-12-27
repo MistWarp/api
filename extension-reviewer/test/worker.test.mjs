@@ -13,7 +13,8 @@ const setup = ({queue = [REVIEW], reviewOne, budgetUsd = 25, claimStatus = 200} 
     const lines = [];
     const clock = {time: 1000};
     const worker = createWorker({
-        api: 'https://api.example/v1', key: 'secret', budgetUsd, reviewOne, ledger: createLedger({now: () => clock.time}), log: line => lines.push(line),
+        api: 'https://api.example/v1', key: 'secret', budgetUsd, reviewOne, ledger: createLedger({now: () => clock.time}), now: () => clock.time,
+        log: line => lines.push(line),
         fetchJson: async (url, {headers, body}) => {
             sent.push({url, key: headers['X-Extension-Reviewer-Key'], body: JSON.parse(body)});
             const claiming = url.endsWith('/extension-reviews');
@@ -67,4 +68,16 @@ test('spending survives a restart', () => {
     createLedger({path}).add('u_1', 3);
     assert.equal(createLedger({path}).spent(), 3);
     assert.equal(createLedger({path}).spent('u_2'), 0);
+});
+
+test('a closed usage limit holds the queue until it resets', async () => {
+    const {worker, sent, clock} = setup({queue: [REVIEW, REVIEW], reviewOne: async () => (
+        {outcome: 'later', reason: 'The usage limit is reached', costUsd: 0, closedUntil: 5000}
+    )});
+    assert.equal(await worker.takeOne(), 'later');
+    assert.equal(sent[1].body.closedUntil, undefined);
+    assert.equal(await worker.takeOne(), 'over budget');
+    assert.equal(sent.length, 2);
+    clock.time = 5000;
+    assert.equal(await worker.takeOne(), 'later');
 });

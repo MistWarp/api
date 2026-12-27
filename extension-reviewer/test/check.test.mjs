@@ -57,3 +57,12 @@ test('files that cannot work are denied without paying for a review', async () =
     assert.match((await check({source: 'let a = ;', listing: LISTING}, never)).reason, /not valid JavaScript/);
     assert.match((await check({source: SOURCE, listing: {...LISTING, id: 'other'}}, never)).reason, /uses the ID clock, but you entered other/);
 });
+
+test('a closed account leaves the review waiting and never hides a denial', async () => {
+    const closed = {ok: false, spent: false, closedUntil: 5000, reason: 'closed', findings: undefined, costUsd: 0};
+    const waiting = await check({source: SOURCE, listing: LISTING}, reviews({blind: closed}));
+    assert.equal(waiting.outcome, 'later');
+    assert.equal(waiting.closedUntil, 5000);
+    const denied = await check({source: SOURCE, listing: LISTING}, reviews({judge: {verdict: 'deny', noteToAuthor: 'No'}, blind: closed}));
+    assert.equal(denied.outcome, 'denied');
+});

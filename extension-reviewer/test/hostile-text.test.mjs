@@ -45,6 +45,27 @@ test('text in a submission never makes the reviewer read a file on its machine',
     assert.ok(bodies.every(body => !body.includes('the-secret-value')));
 });
 
+test('a sign-in the API refuses is not held against the submission', async () => {
+    const seen = [];
+    const server = createServer((request, response) => {
+        seen.push(request.headers.authorization);
+        response.writeHead(401, {'content-type': 'application/json'});
+        response.end(JSON.stringify({type: 'error', error: {type: 'authentication_error', message: 'invalid token'}}));
+    });
+    await new Promise(resolve => {
+        server.listen(0, '127.0.0.1', resolve);
+    });
+    const before = {...process.env};
+    delete process.env.ANTHROPIC_API_KEY;
+    Object.assign(process.env, {ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, CLAUDE_CODE_OAUTH_TOKEN: 'test'});
+    const result = await ask({system: 'Test', schema: {type: 'object', properties: {}}, effort: 'low', prompt: 'Hello'});
+    process.env = before;
+    server.close();
+    assert.ok(seen.includes('Bearer test'));
+    assert.equal(result.spent, false);
+    assert.ok(result.closedUntil > Date.now());
+});
+
 test('every way to write a note is screened and kept from the blind review', () => {
     const encoded = Buffer.from(NOTE).toString('base64');
     for (const inside of [

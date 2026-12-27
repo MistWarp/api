@@ -9,7 +9,9 @@ const MODEL = 'claude-opus-5-6';
 const SPENT = ['error_max_budget_usd', 'error_max_turns', 'error_max_structured_output_retries'];
 
 const REFUSED = /too long|usage policy|exceeds? (?:the )?(?:context|limit)/i;
-const KEPT_ENV = ['PATH', 'HOME', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'];
+const KEPT_ENV = ['PATH', 'HOME', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL'];
+const ACCOUNT_ERRORS = ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required', 'billing_error', 'rate_limit'];
+const CLOSED_FOR = 30 * 60 * 1000;
 
 const emptyFolder = mkdtempSync(join(tmpdir(), 'extension-review-'));
 const environment = () => ({
@@ -52,10 +54,22 @@ const once = async function* (content) {
     yield {type: 'user', message: {role: 'user', content}, parent_tool_use_id: null};
 };
 
+const closedLimit = message => {
+    if (message.type === 'rate_limit_event' && message.rate_limit_info.status === 'rejected') {
+        return {resetsAt: message.rate_limit_info.resetsAt};
+    }
+    if (message.type === 'system' && message.subtype === 'api_retry' && message.usage_limit) {
+        return {resetsAt: message.usage_limit.resets_at, waiting: true};
+    }
+    if (message.type === 'assistant' && ACCOUNT_ERRORS.includes(message.error)) return {};
+    return null;
+};
+
 const ask = async ({system, prompt, schema, effort, code = null, fence = null, budget = 2}) => {
     const tools = code === null ? [] : codeTools(code, fence);
     const names = tools.map(entry => `mcp__submission__${entry.name}`);
     let final = null;
+    let closedUntil = 0;
     try {
         for await (const message of query({
             prompt: once(prompt),
@@ -81,18 +95,22 @@ const ask = async ({system, prompt, schema, effort, code = null, fence = null, b
                 const extra = message.tools.filter(name => !names.includes(name) && name !== 'StructuredOutput');
                 if (extra.length) throw new Error(`Unexpected tools: ${extra.join(', ')}`);
             }
+            const limit = closedLimit(message);
+            if (limit) closedUntil = Math.max(closedUntil, limit.resetsAt ? limit.resetsAt * 1000 : Date.now() + CLOSED_FOR);
+            if (limit?.waiting) break;
             if (message.type === 'result') final = message;
         }
     } catch (error) {
-        if (!final) return {ok: false, spent: false, reason: error.message, costUsd: 0};
+        if (!final) return {ok: false, spent: false, closedUntil, reason: error.message, costUsd: 0};
     }
-    if (!final) return {ok: false, spent: false, reason: 'No result', costUsd: 0};
+    if (!final) return {ok: false, spent: false, closedUntil, reason: closedUntil ? 'Claude is unavailable: usage limit reached' : 'No result', costUsd: 0};
     const stats = {costUsd: final.total_cost_usd, seconds: Math.round(final.duration_ms / 1000), turns: final.num_turns};
     if (final.subtype !== 'success' || !final.structured_output) {
         const refused = final.stop_reason === 'refusal' || REFUSED.test(final.result || '');
         return {
-            ok: false, spent: refused || SPENT.includes(final.subtype),
-            reason: `${final.subtype} ${final.stop_reason || ''}`.trim(), ...stats
+            ok: false, closedUntil, spent: !closedUntil && (refused || SPENT.includes(final.subtype)),
+            reason: closedUntil ? `Claude is unavailable: ${final.result || final.subtype}` : `${final.subtype} ${final.stop_reason || ''}`.trim(),
+            ...stats
         };
     }
     return {ok: true, ...final.structured_output, ...stats};

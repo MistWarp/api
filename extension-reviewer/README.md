@@ -5,5 +5,7 @@ Reviews extensions people send to the MistWarp store, and publishes or denies th
 ```sh
 npm ci
 npm test
-EXTENSION_REVIEWER_KEY=... ANTHROPIC_API_KEY=... npm start
+EXTENSION_REVIEWER_KEY=... CLAUDE_CODE_OAUTH_TOKEN=... npm start
 ```
+
+`claude setup-token` makes the token, which lasts a year. An `ANTHROPIC_API_KEY` works in its place. When the plan's usage limit is reached, waiting extensions stay in the queue until it resets.
