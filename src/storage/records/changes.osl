@@ -1,0 +1,114 @@
+export {
+  changeProject,
+  changeTrashedProject,
+  projectFields,
+  saveProjectChanges
+}
+
+def projectFields(object project) object (
+  object fields = {}
+  array names = project.getKeys()
+  for i names.len (
+    string name = names[i].toStr()
+    fields[name] = json.stringify(project[name])
+  )
+  return fields
+)
+
+def changeProject(string id, def(object) boolean change) ProjectChange (
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  object loaded = loadProject(id)
+  if loaded.ok != true (
+    return missingProject(loaded)
+  )
+  return changeRecord(liveProjectPath(id), loaded.project.assert(object), change)
+)
+
+def changeTrashedProject(string id, def(object) boolean change) ProjectChange (
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  object loaded = loadTrashedProject(id)
+  if loaded.ok != true (
+    return missingProject(loaded)
+  )
+  return changeRecord(trashedProjectPath(id), loaded.project.assert(object), change)
+)
+
+def saveProjectChanges(object project, object fields) ProjectChange (
+  string id = project.id.toStr()
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  object loaded = loadProject(id)
+  if loaded.ok != true (
+    return missingProject(loaded)
+  )
+  object latest = loaded.project.assert(object)
+  if !mergeProjectChanges(latest, project, fields) (
+    return conflictingProject(latest)
+  )
+  if !writeFile(liveProjectPath(id), latest) (
+    return writtenProject(project, false)
+  )
+  replaceProjectFields(project, latest)
+  return writtenProject(project, true)
+)
+
+def changeRecord(string path, object project, def(object) boolean change) ProjectChange (
+  if !change(project) (
+    return unchangedProject(project)
+  )
+  return writtenProject(project, writeFile(path, project))
+)
+
+def mergeProjectChanges(object latest, object project, object fields) boolean (
+  object current = projectFields(latest)
+  object wanted = projectFields(project)
+  object names = {}
+  addFieldNames(names, wanted)
+  addFieldNames(names, fields)
+  array changed = names.getKeys()
+  for i changed.len (
+    string name = changed[i].toStr()
+    string value = (wanted[name] ?? "").toStr()
+    string before = (fields[name] ?? "").toStr()
+    string now = (current[name] ?? "").toStr()
+    if value == before or value == now (
+      continue
+    )
+    if name == "edited" (
+      latest.edited = max((latest.edited ?? 0).toNum(), (project.edited ?? 0).toNum())
+    ) else if now != before (
+      return false
+    ) else if value == "" (
+      latest.delete(name)
+    ) else (
+      latest[name] = project[name]
+    )
+  )
+  return true
+)
+
+def addFieldNames(object names, object fields) (
+  array keys = fields.getKeys()
+  for i keys.len (
+    names[keys[i].toStr()] = true
+  )
+)
+
+def replaceProjectFields(object project, object latest) (
+  array names = project.getKeys()
+  for i names.len (
+    string name = names[i].toStr()
+    if !latest.contains(name) (
+      project.delete(name)
+    )
+  )
+  array kept = latest.getKeys()
+  for i kept.len (
+    string name = kept[i].toStr()
+    project[name] = latest[name]
+  )
+)

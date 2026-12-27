@@ -36,7 +36,7 @@ def projectStorageKeyUsedByAnotherProject(string key, string excludedId, boolean
   if key == "" (
     return false
   )
-  array directories = [projectsDir, trashDir]
+  array directories = [projectsDir, trashDir, projectsDir]
   for d directories.len (
     string directory = directories[d].toStr()
     array files = fs.readDir(directory).unwrapOr([])
@@ -77,7 +77,7 @@ def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean wor
 )
 
 def cleanupReplacedProjectStorage(string id, string jsonKey, array workspaceKeys) (
-  string lockName = "project-history-" ++ id
+  string lockName = projectSaveLock(id)
   sync.lock(lockName)
   defer sync.unlock(lockName)
   if jsonKey != "" (
@@ -136,9 +136,15 @@ def ensureProjectWorkspaceSnapshots(object project) object (
   return {ok: true, project: project}
 )
 
+def hasStagedJson(object project) boolean (
+  return project.contains("pendingJson") and project.pendingJson == true
+)
+
 def maybeFlushProject(object project) (
-  string lockName = "project-history-" ++ project.id.toStr()
-  sync.lock(lockName)
+  string lockName = projectSaveLock(project.id.toStr())
+  if !hasStagedJson(project) or !sync.tryLock(lockName) (
+    return
+  )
   defer sync.unlock(lockName)
   auto latest = loadProject(project.id.toStr())
   if latest.ok (
@@ -147,7 +153,7 @@ def maybeFlushProject(object project) (
 )
 
 def flushProjectLocked(object project) (
-  if project.contains("pendingJson") and project.pendingJson == true (
+  if hasStagedJson(project) (
     if timestamp - projectStorageActivityAt(project) >= uploadDebounceMs (
       string path = stagingJsonPath(project.id.toStr())
       if fs.exists(path) (
@@ -159,10 +165,7 @@ def flushProjectLocked(object project) (
           )
         )
         if pushProjectJsonToR2(project, gzipPath) (
-          project.lastUploadAt = timestamp
-          project.pendingJson = false
-          project.jsonGzip = true
-          saveProject(project)
+          void changeProject(project.id.toStr(), markJsonStored)
         )
         if gzipPath != path (
           void fs.remove(gzipPath)
@@ -170,6 +173,13 @@ def flushProjectLocked(object project) (
       )
     )
   )
+)
+
+def markJsonStored(object project) boolean (
+  project.lastUploadAt = timestamp
+  project.pendingJson = false
+  project.jsonGzip = true
+  return true
 )
 
 def sweepStagedProjects() (

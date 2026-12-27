@@ -78,6 +78,7 @@ def handleUploadProjectLocked(*serve.Context c) (
     c.forbidden("not your project")
     return
   )
+  object loadedFields = projectFields(project)
   UploadRequest request = readUploadRequest(c)
   UploadHistory history = newUploadHistory(request, projectGitHead(project))
   if refused(c, liveContributorRefusal(request, canEditProject(project, c))) return
@@ -125,7 +126,7 @@ def handleUploadProjectLocked(*serve.Context c) (
     abandonUnpublishedUpload(c, project, rollback, archive)
     return
   )
-  if !saveProject(project) (
+  if !saveProjectChanges(project, loadedFields).saved (
     abandonUnsavedUpload(c, project, rollback, archive)
     return
   )
@@ -204,12 +205,15 @@ def handleSetThumbnail(*serve.Context c) (
     c.internalError("thumbnail save failed")
     return
   )
-  project.edited = timestamp
-  if !saveProject(project) (
-    c.internalError("failed to save the remix")
-    return
-  )
+  ProjectChange saved = changeProject(project.id.toStr(), markProjectEdited)
+  if refused(c, changeRefusal(saved)) return
+  project = saved.project
   upsertIndexEntry(project)
   thread.new(warmShareCard, project.id.toStr())
   c.json(200, {ok: true, thumbUrl: viewerThumbUrlFor(project)})
+)
+
+def markProjectEdited(object project) boolean (
+  project.edited = timestamp
+  return true
 )

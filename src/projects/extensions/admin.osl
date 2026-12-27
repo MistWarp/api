@@ -213,16 +213,32 @@ def handleAdminIndexProjectExtensions(*serve.Context c) (
   )
   array extensions = collected.extensions.assert(array)
   object sources = collected.sources.assert(object)
-  if !storeProjectExtensions(project.id.toStr(), storedProjectExtensions(project), extensions, sources) (
-    c.internalError("could not store extension sources")
-    return
-  )
-  project.extensions = extensions
-  project.extensionsIndexed = true
-  project.delete("pendingExtensionUrls")
-  if !saveProject(project) (
-    c.internalError("could not save project extension index")
-    return
-  )
+  Refusal unsaved = noRefusal()
+  runLocked(projectSaveLock(project.id.toStr()), def() -> (
+    unsaved = saveExtensionIndex(project, extensions, sources)
+  ))
+  if refused(c, unsaved) return
   c.json(200, {ok: true})
+)
+
+def saveExtensionIndex(object inspected, array extensions, object sources) Refusal (
+  string id = inspected.id.toStr()
+  object loaded = loadProject(id)
+  if loaded.ok != true (
+    return refuse(404, "project not found")
+  )
+  object project = loaded.project.assert(object)
+  if project.jsonKey.toStr() != inspected.jsonKey.toStr() or project.lastUploadAt.toNum() != inspected.lastUploadAt.toNum() (
+    return projectChangedRefusal()
+  )
+  if !storeProjectExtensions(id, storedProjectExtensions(project), extensions, sources) (
+    return refuse(500, "could not store extension sources")
+  )
+  ProjectChange indexed = changeProject(id, def(object latest) boolean -> (
+    latest.extensions = extensions
+    latest.extensionsIndexed = true
+    latest.delete("pendingExtensionUrls")
+    return true
+  ))
+  return if indexed.saved then noRefusal() else refuse(500, "could not save project extension index")
 )

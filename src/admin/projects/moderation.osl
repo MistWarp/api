@@ -4,8 +4,8 @@ export {
   hideProjectForModeration,
   moderationHoldResponse,
   moderationReason,
-  projectHiddenByModerator,
-  refuseIfHiddenByModerator
+  moderatorHoldRefusal,
+  projectHiddenByModerator
 }
 
 def moderationReason(object body) string (
@@ -35,12 +35,11 @@ def projectHiddenByModerator(object project) boolean (
   return projectModerationHold(project).len > 0
 )
 
-def refuseIfHiddenByModerator(object project,*serve.Context c) boolean (
+def moderatorHoldRefusal(object project) Refusal (
   if !projectHiddenByModerator(project) (
-    return false
+    return noRefusal()
   )
-  c.json(403, {ok: false, error: "A moderator hid this project, so it can't be shared until they restore it.", moderationHidden: true})
-  return true
+  return refuseWithBody(403, {ok: false, error: "A moderator hid this project, so it can't be shared until they restore it.", moderationHidden: true})
 )
 
 def moderationHoldResponse(object project,*serve.Context c) object (
@@ -66,11 +65,12 @@ def handleHideProject(*serve.Context c) (
     c.badRequest("reason is too long")
     return
   )
-  hideProjectForModeration(project, reason, contextString(c, "username"))
-  c.json(200, {ok: true, project: projectResponse(project, c)})
+  ProjectChange hidden = hideProjectForModeration(project.id.toStr(), reason, contextString(c, "username"))
+  if refused(c, changeRefusal(hidden)) return
+  c.json(200, {ok: true, project: projectResponse(hidden.project, c)})
 )
 
-def hideProjectForModeration(object project, string reason, string actor) (
+def holdForModeration(object project, string reason, string actor) (
   object previous = {shared: project.shared == true, visibility: projectVisibility(project)}
   object existing = projectModerationHold(project)
   if existing.contains("previous") (
@@ -78,22 +78,23 @@ def hideProjectForModeration(object project, string reason, string actor) (
   )
   project.moderationHidden = {reason: reason, by: actor, created: timestamp, previous: previous}
   makeProjectPrivate(project)
-  saveProject(project)
+)
+
+def hideProjectForModeration(string id, string reason, string actor) ProjectChange (
+  ProjectChange hidden = changeProject(id, def(object latest) boolean -> (
+    holdForModeration(latest, reason, actor)
+    return true
+  ))
+  if !hidden.saved return hidden
+  object project = hidden.project
   upsertIndexEntry(project)
   clearFeaturedProject(project)
   notifyContentOwner(project, actor, "project_hidden", {projectId: project.id, projectTitle: project.title, reason: reason})
+  return hidden
 )
 
-def handleRestoreHiddenProject(*serve.Context c) (
-  object project = loadModeratedProject(c)
-  if project.len == 0 (
-    return
-  )
+def liftModerationHold(object project) string (
   object hold = projectModerationHold(project)
-  if hold.len == 0 (
-    c.json(200, {ok: true, project: projectResponse(project, c)})
-    return
-  )
   object previous = (hold.previous ?? {}).assertElse(object, {})
   string visibility = (previous.visibility ?? "private").toStr()
   boolean everUploaded = project.lastUploadAt.toNum() > 0 or (project.contains("pendingJson") and project.pendingJson == true)
@@ -111,8 +112,24 @@ def handleRestoreHiddenProject(*serve.Context c) (
     project.shared = false
     project.visibility = "unlisted"
   )
-  saveProject(project)
-  upsertIndexEntry(project)
-  notifyContentOwner(project, contextString(c, "username"), "project_restored", {projectId: project.id, projectTitle: project.title, visibility: visibility})
+  return visibility
+)
+
+def handleRestoreHiddenProject(*serve.Context c) (
+  boolean lifting = false
+  string visibility = ""
+  ProjectChange restored = changeProject(c.param("id"), def(object project) boolean -> (
+    lifting = projectHiddenByModerator(project)
+    if lifting (
+      visibility = liftModerationHold(project)
+    )
+    return lifting
+  ))
+  if refused(c, changeRefusal(restored)) return
+  object project = restored.project
+  if lifting (
+    upsertIndexEntry(project)
+    notifyContentOwner(project, contextString(c, "username"), "project_restored", {projectId: project.id, projectTitle: project.title, visibility: visibility})
+  )
   c.json(200, {ok: true, project: projectResponse(project, c)})
 )

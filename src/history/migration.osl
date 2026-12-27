@@ -115,32 +115,32 @@ def generateProjectHistory(object project, string parentPath, string parentHead,
   )
   string workspaceKey = stored.key.toStr()
 
-  currentResult = loadProject(id)
-  if !currentResult.ok (
+  ProjectChange recorded = changeProject(id, def(object latest) boolean -> (
+    if projectHasWorkspace(latest) or projectHistorySourceVersion(latest) != sourceVersion (
+      return false
+    )
+    recordProjectHistory(latest, stored)
+    latest.gitHead = head
+    latest.gitBranch = "main"
+    latest.gitCommits = history.commits
+    latest.gitGraph = history.graph
+    if parentHead != "" (
+      latest.remixBaseCommit = parentHead
+    )
+    return true
+  ))
+  if !recorded.saved (
     removeProjectStorageKeyIfOrphaned(workspaceKey, id, true)
+  )
+  if recorded.missing (
     return {ok: false, error: "project disappeared during migration"}
   )
-  current = currentResult.project.assert(object)
-  if projectHasWorkspace(current) (
-    removeProjectStorageKeyIfOrphaned(workspaceKey, id, true)
-    return {ok: true, project: current, generated: false}
-  )
-  if projectHistorySourceVersion(current) != sourceVersion (
-    removeProjectStorageKeyIfOrphaned(workspaceKey, id, true)
-    return {ok: false, error: "project changed during migration; will retry later"}
-  )
-
-  recordProjectHistory(current, stored)
-  current.gitHead = head
-  current.gitBranch = "main"
-  current.gitCommits = history.commits
-  current.gitGraph = history.graph
-  if parentHead != "" (
-    current.remixBaseCommit = parentHead
-  )
-  if !saveProject(current) (
-    removeProjectStorageKeyIfOrphaned(workspaceKey, id, true)
+  if recorded.failed (
     return {ok: false, error: "could not save generated history"}
+  )
+  current = recorded.project
+  if !recorded.saved (
+    return if projectHasWorkspace(current) then {ok: true, project: current, generated: false} else {ok: false, error: "project changed during migration; will retry later"}
   )
   upsertIndexEntry(current)
   storageSettleProject(current)

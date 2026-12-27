@@ -52,76 +52,81 @@ def purgeUserFromProfiles(string key) (
   )
 )
 
+def removeUserFromProject(object project, string key) boolean (
+  boolean changed = false
+  array loves = project.loves.assert(array)
+  if stringArrayContainsUser(loves, key) (
+    project.loves = removeUserFromArray(loves, key)
+    changed = true
+  )
+  if project.contains("everLoved") and project.everLoved != null (
+    array everLoved = project.everLoved.assertElse(array, [])
+    if stringArrayContainsUser(everLoved, key) (
+      project.everLoved = removeUserFromArray(everLoved, key)
+      changed = true
+    )
+  )
+  if project.contains("brokenhearts") and project.brokenhearts != null (
+    array broken = project.brokenhearts.assert(array)
+    if stringArrayContainsUser(broken, key) (
+      project.brokenhearts = removeUserFromArray(broken, key)
+      changed = true
+    )
+  )
+  if project.contains("buyers") and project.buyers != null (
+    array buyers = project.buyers.assert(array)
+    array keptBuyers = []
+    for j buyers.len (
+      object buyer = buyers[j].assert(object)
+      if normalizeUsername(buyer.user.toStr()) != key (
+        keptBuyers.append(buyer)
+      ) else (
+        changed = true
+      )
+    )
+    project.buyers = keptBuyers
+  )
+  if project.contains("collaborators") and project.collaborators != null (
+    array collaborators = project.collaborators.assert(array)
+    array keptCollaborators = []
+    for j collaborators.len (
+      object collaborator = collaborators[j].assert(object)
+      if normalizeUsername(collaborator.username.toStr()) != key (
+        keptCollaborators.append(collaborator)
+      ) else (
+        changed = true
+      )
+    )
+    project.collaborators = keptCollaborators
+  )
+  if project.contains("mergedContributors") and project.mergedContributors != null (
+    array contributors = project.mergedContributors.assert(array)
+    array keptContributors = removeUserFromArray(contributors, key)
+    if keptContributors.len != contributors.len (
+      project.mergedContributors = keptContributors
+      changed = true
+    )
+  )
+  return changed
+)
+
 def purgeUserFromProjects(string key, string userId) (
+  def ownedByUser(object project) boolean (
+    return identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, key)
+  )
   array files = fs.readDir(projectsDir).unwrapOr([])
   for i files.len (
     string name = files[i].toStr()
     if name.endsWith(".json") (
-      auto res = loadProject(name.replace(".json", ""))
-      if res.ok (
-        object project = res.project.assert(object)
-        if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, key) (
-          purgeProject(project)
-          continue
-        )
-        boolean changed = false
-        array loves = project.loves.assert(array)
-        if stringArrayContainsUser(loves, key) (
-          project.loves = removeUserFromArray(loves, key)
-          changed = true
-        )
-        if project.contains("everLoved") and project.everLoved != null (
-          array everLoved = project.everLoved.assertElse(array, [])
-          if stringArrayContainsUser(everLoved, key) (
-            project.everLoved = removeUserFromArray(everLoved, key)
-            changed = true
-          )
-        )
-        if project.contains("brokenhearts") and project.brokenhearts != null (
-          array broken = project.brokenhearts.assert(array)
-          if stringArrayContainsUser(broken, key) (
-            project.brokenhearts = removeUserFromArray(broken, key)
-            changed = true
-          )
-        )
-        if project.contains("buyers") and project.buyers != null (
-          array buyers = project.buyers.assert(array)
-          array keptBuyers = []
-          for j buyers.len (
-            object buyer = buyers[j].assert(object)
-            if normalizeUsername(buyer.user.toStr()) != key (
-              keptBuyers.append(buyer)
-            ) else (
-              changed = true
-            )
-          )
-          project.buyers = keptBuyers
-        )
-        if project.contains("collaborators") and project.collaborators != null (
-          array collaborators = project.collaborators.assert(array)
-          array keptCollaborators = []
-          for j collaborators.len (
-            object collaborator = collaborators[j].assert(object)
-            if normalizeUsername(collaborator.username.toStr()) != key (
-              keptCollaborators.append(collaborator)
-            ) else (
-              changed = true
-            )
-          )
-          project.collaborators = keptCollaborators
-        )
-        if project.contains("mergedContributors") and project.mergedContributors != null (
-          array contributors = project.mergedContributors.assert(array)
-          array keptContributors = removeUserFromArray(contributors, key)
-          if keptContributors.len != contributors.len (
-            project.mergedContributors = keptContributors
-            changed = true
-          )
-        )
-        if changed (
-          saveProject(project)
-          upsertIndexEntry(project)
-        )
+      string id = name.replace(".json", "")
+      object loaded = loadProject(id)
+      if loaded.ok == true and ownedByUser(loaded.project.assert(object)) (
+        void purgeLiveProject(id, ownedByUser)
+        continue
+      )
+      ProjectChange cleaned = changeProject(id, def(object project) boolean -> removeUserFromProject(project, key))
+      if cleaned.saved (
+        upsertIndexEntry(cleaned.project)
       )
     )
   )
@@ -129,13 +134,7 @@ def purgeUserFromProjects(string key, string userId) (
   for i trashFiles.len (
     string name = trashFiles[i].toStr()
     if name.endsWith(".json") (
-      auto res = readFile(trashDir ++ name)
-      if res.ok (
-        object project = res.data.assert(object)
-        if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, key) (
-          purgeProject(project)
-        )
-      )
+      void purgeTrashedProject(name.replace(".json", ""), ownedByUser)
     )
   )
 )

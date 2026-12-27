@@ -76,6 +76,17 @@ def handleListClassGroups(*serve.Context c) (
   c.json(200, {ok: true, groups: rows, liveCollaboration: classroomPlanFor(classDoc.ownerId.toStr()).liveCollaboration})
 )
 
+def setProjectTeam(string id, array team) ProjectChange (
+  ProjectChange change = changeProject(id, def(object project) boolean -> (
+    project.collaborators = team
+    return true
+  ))
+  if change.saved (
+    upsertIndexEntry(change.project)
+  )
+  return change
+)
+
 def handleCreateClassGroup(*serve.Context c) (
   object classDoc = taughtClassOrFail(c)
   if classDoc.len == 0 (
@@ -145,9 +156,7 @@ def handleCreateClassGroup(*serve.Context c) (
       team.append({username: student.username, userId: student["_id"], role: "editor", share: 0})
     )
   )
-  project.collaborators = team
-  saveProject(project)
-  upsertIndexEntry(project)
+  void setProjectTeam(project.id.toStr(), team)
   string groupId = "grp" ++ randomString(10)
   object group = {
     _id: groupId,
@@ -198,10 +207,7 @@ def handleDeleteClassGroup(*serve.Context c) (
   )
   auto loaded = loadProject(group.projectId.toStr())
   if loaded.ok (
-    object project = loaded.project.assert(object)
-    project.collaborators = []
-    saveProject(project)
-    upsertIndexEntry(project)
+    void setProjectTeam(group.projectId.toStr(), [])
   )
   array submissions = submissionDocs.where("groupId", "==", group["_id"].toStr()).all()
   string ownerId = ""

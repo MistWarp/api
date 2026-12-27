@@ -1,0 +1,43 @@
+export {
+  moveProjectToTrash,
+  restoreTrashedProject
+}
+
+def moveProjectToTrash(string id, def(object) boolean change) ProjectChange (
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  object loaded = loadProject(id)
+  if loaded.ok != true (
+    return missingProject(loaded)
+  )
+  return moveRecord(liveProjectPath(id), trashedProjectPath(id), loaded.project.assert(object), change)
+)
+
+def restoreTrashedProject(string id, def(object) boolean change) ProjectChange (
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  object loaded = loadTrashedProject(id)
+  if loaded.ok != true (
+    return missingProject(loaded)
+  )
+  if fs.exists(liveProjectPath(id)) (
+    return conflictingProject(loaded.project.assert(object))
+  )
+  return moveRecord(trashedProjectPath(id), liveProjectPath(id), loaded.project.assert(object), change)
+)
+
+def moveRecord(string source, string target, object project, def(object) boolean change) ProjectChange (
+  if !change(project) (
+    return unchangedProject(project)
+  )
+  if !writeFile(target, project) (
+    return writtenProject(project, false)
+  )
+  if fs.remove(source).isErr() (
+    void fs.remove(target)
+    return writtenProject(project, false)
+  )
+  return writtenProject(project, true)
+)

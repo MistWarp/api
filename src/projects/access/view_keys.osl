@@ -1,0 +1,52 @@
+export {
+  bannedKeyMatches,
+  ensureViewKey
+}
+
+def viewKeysOutdated(object project, boolean ownerBanned) boolean (
+  return (project.shared != true and projectViewKey(project) == "") or ownerBanned != (bannedViewKey(project) != "")
+)
+
+def updateViewKeys(object project, boolean ownerBanned) boolean (
+  if !viewKeysOutdated(project, ownerBanned) (
+    return false
+  )
+  if project.shared != true and projectViewKey(project) == "" (
+    project.viewKey = randomString(16)
+  )
+  if ownerBanned and bannedViewKey(project) == "" (
+    project.bannedViewKey = randomString(16)
+  ) else if !ownerBanned (
+    project.delete("bannedViewKey")
+  )
+  return true
+)
+
+def ensureViewKey(object project) (
+  boolean ownerBanned = projectOwnerBanned(project)
+  if !viewKeysOutdated(project, ownerBanned) (
+    return
+  )
+  ProjectChange change = changeProject(project.id.toStr(), def(object latest) boolean -> updateViewKeys(latest, ownerBanned))
+  object latest = change.project
+  if latest.len == 0 (
+    return
+  )
+  array names = ["viewKey", "bannedViewKey"]
+  for i names.len (
+    string name = names[i].toStr()
+    if latest.contains(name) (
+      project[name] = latest[name]
+    ) else (
+      project.delete(name)
+    )
+  )
+)
+
+def bannedViewKey(object project) string (
+  return (project.bannedViewKey ?? "").toStr()
+)
+
+def bannedKeyMatches(object project, string key) boolean (
+  return bannedViewKey(project) != "" and key == bannedViewKey(project)
+)

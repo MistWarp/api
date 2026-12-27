@@ -68,34 +68,36 @@ def backfillBuildKind(string id) string (
   )
   string kind = detectBuildKind(gzipPath)
   void fs.remove(gzipPath)
-  object outcome = {saved: "unread"}
+  string outcome = "unread"
   runLocked(projectSaveLock(id), def() -> (
-    outcome.saved = saveBuildKind(id, jsonKey, kind)
+    outcome = saveBuildKind(id, jsonKey, kind)
   ))
-  if outcome.saved != "saved" (
-    return outcome.saved.toStr()
+  if outcome != "saved" (
+    return outcome
   )
   return if kind == "" then "blocks" else "detected"
 )
 
 def saveBuildKind(string id, string jsonKey, string kind) string (
-  auto loaded = loadProject(id)
-  if !loaded.ok (
+  string outcome = "saved"
+  ProjectChange change = changeProject(id, def(object project) boolean -> (
+    if project.contains("builtWith") (
+      outcome = "skipped"
+    ) else if (project.jsonKey ?? "").toStr() != jsonKey (
+      outcome = "changed"
+    ) else (
+      project.builtWith = kind
+    )
+    return outcome == "saved"
+  ))
+  if change.missing (
     return "changed"
   )
-  object project = loaded.project.assert(object)
-  if project.contains("builtWith") (
-    return "skipped"
-  )
-  if (project.jsonKey ?? "").toStr() != jsonKey (
-    return "changed"
-  )
-  project.builtWith = kind
-  if !saveProject(project) (
+  if change.failed (
     return "unread"
   )
-  if kind != "" (
-    upsertIndexEntry(project)
+  if change.saved and kind != "" (
+    upsertIndexEntry(change.project)
   )
-  return "saved"
+  return outcome
 )

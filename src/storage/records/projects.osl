@@ -1,17 +1,30 @@
 export {
+  addProject,
   deleteProjectFile,
+  deleteTrashedProjectFile,
   loadProject,
-  saveProject
+  loadTrashedProject
 }
+
+def liveProjectPath(string id) string (
+  return projectsDir ++ id ++ ".json"
+)
+
+def trashedProjectPath(string id) string (
+  return trashDir ++ id ++ ".json"
+)
+
+def projectRecordLock(string id) string (
+  return "project-record-" ++ id
+)
 
 def loadProject(string id) object (
   if !isSafePathPart(id) (
     return {ok: false, error: "invalid project id"}
   )
-  auto res = readFile(projectsDir ++ id ++ ".json")
+  auto res = readFile(liveProjectPath(id))
   if !res.ok (
-    string projectPath = projectsDir ++ id ++ ".json"
-    boolean missing = storagefs.Missing(projectPath)
+    boolean missing = storagefs.Missing(liveProjectPath(id))
     return {ok: false, error: if missing then "project not found" else "project read failed", missing: missing, retryable:!missing}
   )
   object project = res.data.assert(object)
@@ -24,20 +37,45 @@ def loadProject(string id) object (
   return {ok: true, project: project}
 )
 
-def saveProject(object project) boolean (
+def loadTrashedProject(string id) object (
+  if !isSafePathPart(id) (
+    return {ok: false, error: "invalid project id"}
+  )
+  auto res = readFile(trashedProjectPath(id))
+  if !res.ok (
+    return {ok: false, error: "trashed project not found"}
+  )
+  return {ok: true, project: res.data.assert(object)}
+)
+
+def addProject(object project) boolean (
   string id = project.id.toStr()
   if !isSafePathPart(id) (
     return false
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
-  boolean saved = writeFile(projectsDir ++ id ++ ".json", project)
-  return saved
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  if fs.exists(liveProjectPath(id)) (
+    return false
+  )
+  return writeFile(liveProjectPath(id), project)
 )
 
 def deleteProjectFile(string id) boolean (
+  return deleteRecord(id, liveProjectPath(id))
+)
+
+def deleteTrashedProjectFile(string id) boolean (
+  return deleteRecord(id, trashedProjectPath(id))
+)
+
+def deleteRecord(string id, string path) boolean (
   if !isSafePathPart(id) (
     return false
   )
-  return fs.remove(projectsDir ++ id ++ ".json").isOk()
+  sync.lock(projectRecordLock(id))
+  defer sync.unlock(projectRecordLock(id))
+  return fs.remove(path).isOk()
 )

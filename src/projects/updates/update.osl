@@ -55,6 +55,7 @@ def saveProjectUpdate(*serve.Context c, object body, UpdateLookups lookups, Upda
     return
   )
   object project = loaded.project.assert(object)
+  object loadedFields = projectFields(project)
   outcome.previousTeam = project.collaborators.assertElse(array, [])
   Refusal refusal = applyProjectUpdate(c, project, body, lookups, outcome.transfer)
   if lookups.missed or isRefused(refusal) (
@@ -62,8 +63,10 @@ def saveProjectUpdate(*serve.Context c, object body, UpdateLookups lookups, Upda
     return
   )
   project.edited = timestamp
-  if !saveProject(project) (
-    outcome.refusal = refuse(500, "could not save project access")
+  ProjectChange saved = saveProjectChanges(project, loadedFields)
+  if !saved.saved (
+    lookups.missed = saved.conflict
+    outcome.refusal = if saved.missing then changeRefusal(saved) else refuse(500, "could not save project access")
     return
   )
   upsertIndexEntry(project)

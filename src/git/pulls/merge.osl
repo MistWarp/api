@@ -78,16 +78,7 @@ def handleMergePull(*serve.Context c) (
     target = merged.target.assert(object)
     string previousJsonKey = merged.previousJsonKey.toStr()
     array previousWorkspaceKeys = merged.previousWorkspaceKeys.assert(array)
-    if previousJsonKey != target.jsonKey.toStr() (
-      removeProjectStorageKeyIfOrphaned(previousJsonKey, target.id.toStr(), false)
-    )
-    array keptWorkspaceKeys = projectWorkspaceKeys(target)
-    for i previousWorkspaceKeys.len (
-      string previousWorkspaceKey = previousWorkspaceKeys[i].toStr()
-      if !keptWorkspaceKeys.contains(previousWorkspaceKey) (
-        removeProjectStorageKeyIfOrphaned(previousWorkspaceKey, target.id.toStr(), true)
-      )
-    )
+    cleanupReplacedProjectStorage(target.id.toStr(), previousJsonKey, previousWorkspaceKeys)
     c.json(200, {ok: true, merged: true, fastForward: true, pull: pullResponse(pullDocument(target.id.toStr(), pull.index.toStr())), head: projectGitHead(target)})
     return
   )
@@ -182,6 +173,7 @@ def fastForwardPullLocked(*serve.Context c, object pull, object target, object s
     return {ok: false}
   )
   target = latestTargetResult.project.assert(object)
+  object targetFields = projectFields(target)
   source = latestSourceResult.project.assert(object)
   if projectUncommittedSummary(target).len > 0 or projectUncommittedSummary(source).len > 0 (
     c.json(409, {ok: false, error: "Commit the changes saved in this project before merging this pull request.", code: "uncommitted_changes"})
@@ -277,7 +269,7 @@ def fastForwardPullLocked(*serve.Context c, object pull, object target, object s
     target.extensions = []
   )
   target.extensionsIndexed = source.contains("extensionsIndexed") and source.extensionsIndexed == true
-  if !storeProjectExtensions(target.id.toStr(), previousExtensions, storedProjectExtensions(target), {}) or !saveProject(target) (
+  if !storeProjectExtensions(target.id.toStr(), previousExtensions, storedProjectExtensions(target), {}) or !saveProjectChanges(target, targetFields).saved (
     removeProjectStorageKeyIfOrphaned(mergeArchiveKey, target.id.toStr(), true)
     c.internalError("could not save the merged project")
     return {ok: false}
@@ -311,6 +303,16 @@ def markPullMergedLocked(object project, string pullIndex, string mergedHead) ob
   return pull
 )
 
+def countAcceptedPull(object project, string contributor) boolean (
+  project.acceptedChanges = (project.acceptedChanges ?? 0).toNum() + 1
+  array mergedContributors = (project.mergedContributors ?? []).assertElse(array, [])
+  if contributor != "" and !mergedContributors.contains(contributor) (
+    mergedContributors.append(contributor)
+  )
+  project.mergedContributors = mergedContributors
+  return true
+)
+
 def completeNativePull(object project, string pullIndex, string expectedHead, string mergedHead, boolean canMerge) boolean (
   if !canMerge or expectedHead == "" (
     return false
@@ -320,22 +322,11 @@ def completeNativePull(object project, string pullIndex, string expectedHead, st
     return false
   )
 
-  number acceptedChanges = 0
-  if project.contains("acceptedChanges") and project.acceptedChanges != null (
-    acceptedChanges = project.acceptedChanges.toNum()
-  )
-  project.acceptedChanges = acceptedChanges + 1
-  array mergedContributors = []
-  if project.contains("mergedContributors") and project.mergedContributors != null (
-    mergedContributors = project.mergedContributors.assert(array)
-  )
   string contributor = pull.sourceOwner.toStr()
-  if contributor != "" and !mergedContributors.contains(contributor) (
-    mergedContributors.append(contributor)
+  ProjectChange counted = changeProject(project.id.toStr(), def(object latest) boolean -> countAcceptedPull(latest, contributor))
+  if counted.saved (
+    upsertIndexEntry(counted.project)
   )
-  project.mergedContributors = mergedContributors
-  saveProject(project)
-  upsertIndexEntry(project)
   object mergedNotice = {projectId: project.id, projectTitle: project.title, pull: pull.index}
   object sourceLoad = loadProject((pull.sourceProjectId ?? "").toStr())
   if sourceLoad.ok and identityMatches((pull.sourceOwnerId ?? "").toStr(), pull.sourceOwner.toStr(), (sourceLoad.project.ownerId ?? "").toStr(), (sourceLoad.project.owner ?? "").toStr()) (

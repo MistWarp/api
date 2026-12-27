@@ -25,6 +25,7 @@ import zipfile
 import zlib
 
 from smoke_history_references import history_reference_checks
+from smoke_record_races import record_race_checks
 
 PROJECT_JSON = {
     "targets": [{
@@ -72,6 +73,8 @@ CHECK_STEPS.add("player sound checks")
 CHECK_STEPS.add("history reference checks")
 CHECK_STEPS.add("history reference r2 checks")
 CHECK_STEPS.add("report evidence checks")
+CHECK_STEPS.add("record race checks")
+CHECK_STEPS.add("record race checks with full histories")
 VOLATILE_NAMES = {"token", "viewKey", "expires", "created", "edited", "firstSeen", "historyBytes"}
 UNORDERED = {"largest"}
 VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp"), ("comment", "id"), ("item", "id"), ("items", "id"), ("platform_data", "commentId")}
@@ -2128,6 +2131,8 @@ def run(binary, sb3, keep):
             "r2 checks": pool.submit(r2_checks, binary, keep),
             "history reference checks": pool.submit(history_reference_checks, sys.modules[__name__], binary, keep),
             "history reference r2 checks": pool.submit(history_reference_checks, sys.modules[__name__], binary, keep, True),
+            "record race checks": pool.submit(record_race_checks, sys.modules[__name__], binary, keep),
+            "record race checks with full histories": pool.submit(record_race_checks, sys.modules[__name__], binary, keep, False),
         }
         for name, job in separate.items():
             steps.append({"step": name, "status": 0, "body": job.result()})

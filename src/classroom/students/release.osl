@@ -117,61 +117,6 @@ def handleGetClaim(*serve.Context c) (
   })
 )
 
-def moveProjectOwner(object project, string username, string userId) (
-  project.owner = username
-  project.ownerId = userId
-  project.ownerType = ""
-  project.edited = timestamp
-  saveProject(project)
-  upsertIndexEntry(project)
-)
-
-def archiveSubmittedWork(object student, object classDoc) (
-  string teacherId = classDoc.ownerId.toStr()
-  string teacherName = usernameForId(teacherId)
-  if teacherName == "" (
-    teacherName = classDoc.owner.toStr()
-  )
-  array submissions = submissionDocs.where("studentId", "==", student["_id"].toStr()).all()
-  for i submissions.len (
-    object submission = submissions[i].assert(object)
-    string state = submission.state.toStr()
-    if (submission.groupId ?? "").toStr() == "" and (state == "turned_in" or state == "returned") (
-      auto loaded = loadProject(submission.projectId.toStr())
-      if loaded.ok and projectHasWorkspace(loaded.project.assert(object)) (
-        object project = loaded.project.assert(object)
-        object copy = forkProjectFor(project, teacherName, teacherId, mistwarpBenefitsForUserId(teacherId), (project.title.toStr() ++ " (" ++ student.displayName.toStr() ++ ")").trim(1, 100), "", false)
-        if copy.ok == true (
-          submission.projectId = copy.project.id
-        )
-      )
-      submission.archived = true
-      submission.studentName = student.displayName
-      putDocument(submissionDocs, submission["_id"].toStr(), submission)
-    )
-  )
-)
-
-def handOverGroupProject(object project, object student, string claimantName, string claimantId) boolean (
-  array team = project.collaborators.assertElse(array, [])
-  if team.len == 0 (
-    return false
-  )
-  object next = team[1].assert(object)
-  array rest = []
-  for i team.len (
-    if i > 1 (
-      rest.append(team[i])
-    )
-  )
-  if projectHasWorkspace(project) (
-    forkProjectFor(project, claimantName, claimantId, mistwarpBenefitsForUserId(claimantId), project.title.toStr(), "", false)
-  )
-  project.collaborators = rest
-  moveProjectOwner(project, next.username.toStr(), next.userId.toStr())
-  return true
-)
-
 def leaveClassGroups(object student) (
   string studentId = student["_id"].toStr()
   array groups = classroomGroupDocs.where("classId", "==", student.classId.toStr()).all()
@@ -229,29 +174,14 @@ def releaseStudentLocked(*serve.Context c, object student, object classDoc, stri
     return {ok: false}
   )
   archiveSubmittedWork(student, classDoc)
-  array moved = []
-  array entries = ownerIndexEntries(studentName, true)
-  for i entries.len (
-    auto loaded = loadProject(entries[i].assert(object).id.toStr())
-    if loaded.ok (
-      object project = loaded.project.assert(object)
-      if !handOverGroupProject(project, student, claimantName, claimantId) (
-        moveProjectOwner(project, claimantName, claimantId)
-        moved.append(project.id)
-      )
-    )
-  )
-  array trashed = trashedProjectsOwnedBy(studentId, studentName)
-  for i trashed.len (
-    object project = trashed[i].assert(object)
-    project.owner = claimantName
-    project.ownerId = claimantId
-    project.collaborators = []
-    writeFile(trashDir ++ project.id.toStr() ++ ".json", project)
+  object handed = handOverStudentProjects(studentId, studentName, claimantName, claimantId)
+  if handed.ok != true or studentOwnsProjects(studentId, studentName) (
+    c.internalError("Some projects could not be moved. Try again.")
+    return {ok: false}
   )
   leaveClassGroups(student)
   purgeUser(studentId, studentName)
   deleteDocumentsByField(classroomClaimDocs, "studentId", studentId)
   void studentDocs.deleteOne({_id: studentId})
-  return {ok: true, moved: moved, trashed: trashed}
+  return {ok: true, moved: handed.moved, trashed: handed.trashed}
 )

@@ -40,33 +40,34 @@ def vanityEntriesWhere(string op, string value) array (
   return found
 )
 
-def applyVanityLapseLocked(string id, string slug, string eligibility) string (
-  auto loaded = loadProject(id)
-  if !loaded.ok (
-    return if loaded.missing == true then "" else slug
-  )
-  object project = loaded.project.assert(object)
+def lapseVanitySlug(object project, string eligibility) boolean (
   string current = (project.vanitySlug ?? "").toStr()
   number lapsedAt = (project.vanityLapsedAt ?? 0).toNum()
   object after = vanityAfter(current, lapsedAt, eligibility, timestamp)
-  if after.slug.toStr() != current or after.lapsedAt.toNum() != lapsedAt (
-    project.vanitySlug = after.slug
-    if after.lapsedAt.toNum() > 0 (
-      project.vanityLapsedAt = after.lapsedAt
-    ) else (
-      project.delete("vanityLapsedAt")
-    )
-    saveProject(project)
-    upsertIndexEntry(project)
+  if after.slug.toStr() == current and after.lapsedAt.toNum() == lapsedAt (
+    return false
   )
-  return after.slug.toStr()
+  project.vanitySlug = after.slug
+  if after.lapsedAt.toNum() > 0 (
+    project.vanityLapsedAt = after.lapsedAt
+  ) else (
+    project.delete("vanityLapsedAt")
+  )
+  return true
 )
 
 def applyVanityLapse(string id, string slug, string eligibility) string (
-  string lockName = projectSaveLock(id)
-  sync.lock(lockName)
-  defer sync.unlock(lockName)
-  return applyVanityLapseLocked(id, slug, eligibility)
+  ProjectChange lapsed = changeProject(id, def(object project) boolean -> lapseVanitySlug(project, eligibility))
+  if lapsed.missing (
+    return ""
+  )
+  if lapsed.failed (
+    return slug
+  )
+  if lapsed.saved (
+    upsertIndexEntry(lapsed.project)
+  )
+  return (lapsed.project.vanitySlug ?? "").toStr()
 )
 
 def vanityLapseLoop() (
