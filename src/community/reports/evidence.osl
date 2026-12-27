@@ -18,32 +18,56 @@ def loadEvidenceMeta(string id) object (
   return res.data.assert(object)
 )
 
+def evidenceLock(string projectId) string (
+  return "report-evidence-" ++ projectId
+)
+
 def snapshotProjectEvidence(string projectId) (
   if !isSafePathPart(projectId) (
     return
   )
-  string dir = evidenceDirFor(projectId)
-  if fs.exists(dir ++ "meta.json") (
+  string lockName = evidenceLock(projectId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  if fs.exists(evidenceDirFor(projectId) ++ "meta.json") (
     return
   )
+  string problem = try(saveEvidenceCopy(projectId)).unwrapOr("the copy stopped with an error")
+  if problem != "" (
+    log "WARNING: report evidence for project " ++ projectId ++ ": " ++ problem
+  )
+)
+
+def saveEvidenceCopy(string projectId) string (
   auto res = loadProject(projectId)
   if !res.ok (
-    return
+    return "could not read the project"
   )
   object snapshot = ensureProjectJsonSnapshot(res.project.assert(object))
   if !snapshot.ok (
-    return
+    return "could not copy project.json"
   )
   object project = snapshot.project.assert(object)
+  project.delete("viewKey")
+  project.delete("bannedViewKey")
   project.evidenceKey = randomString(16)
   project.evidenceJsonKey = project.jsonKey
   project.snapshotAt = timestamp
-  writeFile(dir ++ "meta.json", project)
-
+  string dir = evidenceDirFor(projectId)
+  if !fs.mkdir(dir, {recursive: true}).isOk() (
+    return "could not create its folder"
+  )
+  if !writeFile(dir ++ "meta.json", project) (
+    return "could not write meta.json"
+  )
   string thumb = thumbnailPath(projectId)
   if fs.exists(thumb) (
-    void fs.writeFileBytes(dir ++ "thumbnail.png", fs.readFileBytes(thumb).unwrapOr("".as<byte[]>))
+    auto picture = fs.readFileBytes(thumb)
+    if picture.isErr() or !fs.writeFileBytes(dir ++ "thumbnail.png", picture.unwrap()).isOk() (
+      return "saved without its thumbnail"
+    )
   )
+  return ""
 )
 
 def projectHasOpenReports(string projectId) boolean (
@@ -86,6 +110,9 @@ def maybeClearProjectEvidence(string projectId) (
   if !isSafePathPart(projectId) (
     return
   )
+  string lockName = evidenceLock(projectId)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
   if !fs.exists(evidenceDirFor(projectId) ++ "meta.json") (
     return
   )
