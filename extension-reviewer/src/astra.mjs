@@ -1,0 +1,49 @@
+import {execFile} from 'node:child_process';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+const MODEL = 'gpt-6.3-astra';
+const disabled = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'image_generation',
+    'view_image', 'multi_agent', 'multi_agent_v2', 'memories', 'goals', 'js_repl', 'in_app_browser'];
+
+const run = (args, options, input = '') => new Promise((resolve, reject) => {
+    const child = execFile('codex', args, {...options, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024},
+        (error, stdout, stderr) => error ? reject(new Error('Codex failed')) : resolve({stdout, stderr}));
+    child.stdin.on('error', () => child.kill('SIGKILL'));
+    child.stdin.end(input);
+});
+
+const parse = stdout => {
+    const events = stdout.trim().split('\n').map(line => JSON.parse(line));
+    const [start, turn, reply, done] = events;
+    if (events.length !== 4 || start.type !== 'thread.started' || turn.type !== 'turn.started' ||
+        reply.type !== 'item.completed' || reply.item.type !== 'agent_message' || done.type !== 'turn.completed') {
+        throw new Error('Unexpected Codex events');
+    }
+    return JSON.parse(reply.item.text);
+};
+
+export const reviewWithAstra = async ({system, prompt, schema, effort}, execute = run) => {
+    const cwd = await mkdtemp(join(tmpdir(), 'astra-review-'));
+    const env = {PATH: process.env.PATH, HOME: cwd, CODEX_HOME: process.env.REVIEW_CODEX_HOME,
+        RUST_LOG: 'off', CODEX_SQLITE_HOME: cwd};
+    try {
+        if (!env.CODEX_HOME) throw new Error('No reviewer login configured');
+        const login = await execute(['login', 'status'], {cwd, env, timeout: 10000});
+        if ((login.stdout + login.stderr).trim() !== 'Logged in using ChatGPT') throw new Error('ChatGPT login required');
+        const instructions = join(cwd, 'instructions');
+        await writeFile(instructions, system);
+        await writeFile(join(cwd, 'schema.json'), JSON.stringify(schema));
+        const {stdout} = await execute(['-a', 'never', 'exec', '--model', MODEL, '--effort', effort,
+            '--ephemeral', '--ignore-user-config', '--ignore-rules', '--no-read-memories', '--no-subagents',
+            '--skip-git-repo-check', '--sandbox', 'read-only', '--web-search', 'disabled',
+            ...disabled.flatMap(name => ['--disable', name]),
+            '-c', 'forced_login_method="chatgpt"', '-c', 'history.persistence="none"',
+            '-c', 'project_doc_max_bytes=0', '-c', 'model_instructions_file=' + JSON.stringify(instructions),
+            '--output-schema', 'schema.json', '--json', '-'], {cwd, env, timeout: 300000}, prompt);
+        return parse(stdout);
+    } finally {
+        await rm(cwd, {recursive: true, force: true});
+    }
+};
