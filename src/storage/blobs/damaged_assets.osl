@@ -1,0 +1,59 @@
+export {
+  damagedAssets
+}
+
+string emptyFileHash = "d41d8cd98f00b204e9800998ecf8427e"
+
+*cache.Cache storedAssetSizesCache = cache.new({capacity: 1, ttl: 300000})
+
+def storedAssetSizes() object (
+  sync.lock("r2-storage-index")
+  defer sync.unlock("r2-storage-index")
+  if storedAssetSizesCache.has("sizes") (
+    return storedAssetSizesCache.get("sizes").assert(object)
+  )
+  auto loaded = readFile(r2StorageIndexFile)
+  if !loaded.ok or (loaded.data.assert(object).syncedAt ?? 0).toNum() <= 0 (
+    return {ok: false}
+  )
+  object objects = (loaded.data.assert(object).objects ?? {}).assertElse(object, {})
+  object sizes = {}
+  for key of objects (
+    if key.toStr().startsWith("assets/") (
+      sizes[key] = objects[key].assert(object).size
+    )
+  )
+  object found = {ok: true, sizes: sizes}
+  storedAssetSizesCache.set("sizes", found)
+  return found
+)
+
+def damagedAssets(array names, object known) object (
+  object damaged = {}
+  if r2Local (
+    return damaged
+  )
+  array unseen = []
+  for i names.len (
+    string name = names[i].toStr()
+    if known.contains(name) and md5PartOf(name) != emptyFileHash and fs.size(localBlobPath(assetObjectKey(name))).unwrapOr(0) == 0 (
+      unseen.append(name)
+    )
+  )
+  if unseen.len == 0 (
+    return damaged
+  )
+  object stored = storedAssetSizes()
+  if !stored.ok (
+    return damaged
+  )
+  object sizes = stored.sizes.assert(object)
+  for i unseen.len (
+    string name = unseen[i].toStr()
+    string key = assetObjectKey(name)
+    if !sizes.contains(key) or sizes[key].toNum() == 0 (
+      damaged[name] = true
+    )
+  )
+  return damaged
+)

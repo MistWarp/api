@@ -27,6 +27,10 @@ def recordR2Stored(object item) (
   sync.lock("r2-storage-index")
   defer sync.unlock("r2-storage-index")
   auto loaded = readFile(r2StorageIndexFile)
+  if !loaded.ok and !storagefs.Missing(r2StorageIndexFile) (
+    log "WARNING: the list of files in R2 can't be read, so " ++ item.key.toStr() ++ " was not added to it"
+    return
+  )
   object data = if loaded.ok then loaded.data.assertElse(object, {}) else {}
   if !data.contains("objects") (
     data.objects = {}
@@ -38,6 +42,7 @@ def recordR2Stored(object item) (
     storedAt: timestamp
   }
   writeFile(r2StorageIndexFile, data)
+  storedAssetSizesCache.delete("sizes")
 )
 
 def recordR2Removed(string key) (
@@ -51,6 +56,7 @@ def recordR2Removed(string key) (
       objects.delete(key)
       data.objects = objects
       writeFile(r2StorageIndexFile, data)
+      storedAssetSizesCache.delete("sizes")
     )
   )
 )
@@ -100,6 +106,7 @@ def saveR2InventoryLocked(object inventory, number scanStartedAt) boolean (
       inventoryObjects[key] = item
     )
   )
+  defer storedAssetSizesCache.delete("sizes")
   return writeFile(r2StorageIndexFile, {
     objects: inventoryObjects,
     syncedAt: inventory.syncedAt,
