@@ -20,18 +20,15 @@ export {
 auto shadowBansCache = cache.new({capacity: 2, ttl: 300000})
 
 def loadShadowBans() object (
-  auto res = readFile(shadowBansFile)
-  if !res.ok (
-    return {users: {}, projects: {}}
-  )
-  object data = res.data.assertElse(object, {})
-  data.users = (data.users ?? {}).assertElse(object, {})
-  data.projects = (data.projects ?? {}).assertElse(object, {})
-  return data
+  return readShadowBans().data.assert(object)
+)
+
+def readShadowBans() object (
+  return loadKept(shadowBansFile, {users: {}, projects: {}})
 )
 
 def saveShadowBans(object data) boolean (
-  boolean saved = writeFile(shadowBansFile, data)
+  boolean saved = saveKept(shadowBansFile, data, {users: {}, projects: {}}, false)
   shadowBansCache.delete("data")
   shadowBansCache.delete("set")
   return saved
@@ -41,9 +38,11 @@ def cachedShadowBans() object (
   if shadowBansCache.has("data") (
     return shadowBansCache.get("data").assert(object)
   )
-  object data = loadShadowBans()
-  shadowBansCache.set("data", data)
-  return data
+  object read = readShadowBans()
+  if read.known (
+    shadowBansCache.set("data", read.data.assert(object))
+  )
+  return read.data.assert(object)
 )
 
 def shadowBannedSet() object (
@@ -60,7 +59,9 @@ def shadowBannedSet() object (
     idsByKey[key] = (entry.userId ?? "").toStr()
   )
   object built = shadowBanSet(users, data.projects.assertElse(object, {}), idsByKey)
-  shadowBansCache.set("set", built)
+  if shadowBansCache.has("data") (
+    shadowBansCache.set("set", built)
+  )
   return built
 )
 
@@ -120,6 +121,9 @@ def commentsVisibleTo(array comments,*serve.Context c) array (
 )
 
 def renameShadowBannedUser(string oldKey, string newKey) (
+  if oldKey == newKey (
+    return
+  )
   sync.lock("shadowbans")
   defer sync.unlock("shadowbans")
   object data = loadShadowBans()
@@ -144,12 +148,12 @@ def removeShadowBannedUser(string key) boolean (
     data.users = users
     return saveShadowBans(data)
   )
-  return storedFileUsable(shadowBansFile)
+  return readShadowBans().known.assert(boolean)
 )
 
 def removeShadowBannedProject(string projectId) boolean (
   if !cachedShadowBans().projects.assertElse(object, {}).contains(projectId) (
-    return true
+    return readShadowBans().known.assert(boolean)
   )
   sync.lock("shadowbans")
   defer sync.unlock("shadowbans")
@@ -201,6 +205,10 @@ def handleLiftShadowBan(*serve.Context c) (
   object body = requestJSON(c)
   string name = (body.username ?? "").toStr()
   object entry = shadowBanEntryFor(name)
+  if entry.len == 0 and !readShadowBans().known (
+    c.internalError("could not read the shadow bans")
+    return
+  )
   if entry.len == 0 (
     c.notFound("that user is not shadow banned")
     return
@@ -213,7 +221,12 @@ def handleLiftShadowBan(*serve.Context c) (
 )
 
 def handleListShadowBans(*serve.Context c) (
-  object data = loadShadowBans()
+  object read = readShadowBans()
+  if !read.known (
+    c.internalError("could not read the shadow bans")
+    return
+  )
+  object data = read.data.assert(object)
   object users = data.users.assertElse(object, {})
   array userRows = []
   array userKeys = users.getKeys()

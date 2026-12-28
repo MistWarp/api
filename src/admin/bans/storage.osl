@@ -3,33 +3,37 @@ export {
   cachedBans,
   isBannedUser,
   loadBans,
+  readBans,
   saveBans
 }
 
 // osl-disable-next-line OSL-UNTYPED-GLOBAL
 auto bansCache = cache.new({capacity: 2, ttl: 300000})
 
+def readBans() object (
+  return loadKept(bansFile, {bans: {}})
+)
+
 def loadBans() object (
-  auto res = readFile(bansFile)
-  if !res.ok (
-    return {bans: {}}
-  )
-  return res.data.assert(object)
+  return readBans().data.assert(object)
 )
 
 def saveBans(object data) boolean (
+  boolean saved = saveKept(bansFile, data, {bans: {}}, true)
   bansCache.delete("bans")
   bansCache.delete("owners")
-  return replaceDamagedFile(bansFile, data)
+  return saved
 )
 
 def cachedBans() object (
   if bansCache.has("bans") (
     return bansCache.get("bans").assert(object)
   )
-  object data = loadBans()
-  bansCache.set("bans", data)
-  return data
+  object read = readBans()
+  if read.known (
+    bansCache.set("bans", read.data.assert(object))
+  )
+  return read.data.assert(object)
 )
 
 def bannedOwners() object (
@@ -43,6 +47,9 @@ def bannedOwners() object (
     return built
   )
   object bans = cachedBans().bans.assertElse(object, {})
+  if bans.len == 0 (
+    return {}
+  )
   object users = loadUserIds().users.assertElse(object, {})
   object idsByKey = {}
   array userIds = users.getKeys()
@@ -54,7 +61,9 @@ def bannedOwners() object (
     )
   )
   object banned = bannedOwnerSet(bans, idsByKey)
-  bansCache.set("owners", banned)
+  if bansCache.has("bans") (
+    bansCache.set("owners", banned)
+  )
   return banned
 )
 

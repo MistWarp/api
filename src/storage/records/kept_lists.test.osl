@@ -1,0 +1,112 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/storagefs"
+
+number names = 0
+def randomString(number length) string (
+  names += 1
+  return "n" ++ names.toStr()
+)
+
+string work = "/tmp/mistwarp-kept-lists-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+def parentDirOf(string path) string (
+  return path.trim(1, path.len - path.split("/")[path.split("/").len].len - 1)
+)
+
+import "./files.osl"
+import "./kept_lists.osl"
+
+string path = work ++ "list.json"
+string damaged = "{\"users\": {\"sam\""
+def noUsers() object (
+  return {users: {}}
+)
+def usersOf(object state) string (
+  array found = state.data.users.assert(object).getKeys()
+  found.sort()
+  return found.join(",")
+)
+def asides() number (
+  number count = 0
+  array files = fs.readDir(work).unwrapOr([])
+  for i files.len (
+    if files[i].toStr().contains(".damaged-") (
+      count += 1
+    )
+  )
+  return count
+)
+
+object first = loadKept(path, noUsers())
+testing.assert(first.known and usersOf(first) == "" and fs.readDir(work).unwrapOr([]).len == 0, "a list that was never used is known to be empty")
+testing.assert(saveKept(path, {users: {sam: 1}}, noUsers(), false) and usersOf(loadKept(path, noUsers())) == "sam", "a list saves")
+
+void fs.writeFile(path, damaged)
+object restored = loadKept(path, noUsers())
+testing.assert(restored.known and usersOf(restored) == "sam" and fs.readFile(path).unwrapOr("") == damaged, "a damaged list reads from its good copy and is left alone")
+restored.data.users.kit = 1
+testing.assert(saveKept(path, restored.data, noUsers(), false) and usersOf(loadKept(path, noUsers())) == "kit,sam", "the next change repairs the list with nothing lost")
+testing.assert(asides() == 1, "the damaged list is kept aside")
+
+void fs.remove(path)
+testing.assert(usersOf(loadKept(path, noUsers())) == "kit,sam", "a list that went missing reads from its good copy")
+testing.assert(saveKept(path, loadKept(path, noUsers()).data, noUsers(), false), "a missing list is made again")
+
+void fs.writeFile(path, "{\"users\": [1]}")
+testing.assert(usersOf(loadKept(path, noUsers())) == "kit,sam", "a list of the wrong shape counts as damaged")
+testing.assert(saveKept(path, loadKept(path, noUsers()).data, noUsers(), false) and asides() == 2, "a list of the wrong shape is kept aside too")
+
+void fs.writeFile(path, "{}")
+testing.assert(usersOf(loadKept(path, noUsers())) == "kit,sam", "a file with none of the list is damaged, not an empty list")
+testing.assert(saveKept(path, loadKept(path, noUsers()).data, noUsers(), false) and asides() == 3, "it is kept aside")
+
+thread.sleep(20)
+void fs.writeFile(path, "{\"users\": {\"ann\": 1}}")
+testing.assert(usersOf(loadKept(path, noUsers())) == "ann", "a list changed by hand is used")
+void fs.writeFile(path, "")
+testing.assert(usersOf(loadKept(path, noUsers())) == "ann", "the good copy follows a change made by hand, and an emptied file is not an empty list")
+
+void fs.remove(keptCopyPath(path))
+void fs.writeFile(path, damaged)
+unknownLists.clear()
+testing.assert(!loadKept(path, noUsers()).known and unknownLists.has(path), "without a good copy a damaged list is unknown, not empty")
+testing.assert(!saveKept(path, {users: {bob: 1}}, noUsers(), false) and fs.readFile(path).unwrapOr("") == damaged, "an unknown list is not saved over")
+testing.assert(saveKept(path, {users: {bob: 1}}, noUsers(), true) and usersOf(loadKept(path, noUsers())) == "bob" and asides() == 4, "a list that must keep working starts again beside the damaged one")
+
+string good = fs.readFile(path).unwrapOr("")
+void fs.remove(keptCopyPath(path))
+void fs.writeFile(path, damaged)
+unknownLists.clear()
+object guessed = loadKept(path, noUsers()).data.assert(object)
+void fs.writeFile(path, good)
+guessed.users.new = 1
+testing.assert(!saveKept(path, guessed, noUsers(), true) and usersOf(loadKept(path, noUsers())) == "bob", "a change made while the list was unknown can't replace it once it reads again")
+thread.sleep(20)
+void fs.writeFile(keptCopyPath(path), "{\"users\"")
+void fs.writeFile(path, "[1]")
+unknownLists.clear()
+object again = loadKept(path, noUsers())
+number before = damagedCopies(path).len
+testing.assert(!again.known and saveKept(path, {users: {bob: 1}, madeFromUnknown: true}, noUsers(), true) and damagedCopies(path).len == before + 2, "starting again keeps both damaged files aside")
+testing.assert(!fs.readFile(path).unwrapOr("").contains("madeFromUnknown") and usersOf(loadKept(path, noUsers())) == "bob", "the mark is not saved")
+array extra = damagedCopies(path)
+for i 2 (
+  void fs.remove(extra[extra.len - i + 1].toStr())
+)
+
+string moved = work ++ "moved.json"
+void saveKept(moved, {users: {old: 1}}, noUsers(), false)
+void fs.writeFile(path, damaged)
+moveKept(path, moved)
+testing.assert(usersOf(loadKept(moved, noUsers())) == "bob" and loadKept(path, noUsers()).known and usersOf(loadKept(path, noUsers())) == "", "a list moves with its good copy")
+testing.assert(damagedCopies(moved).len == 4 and damagedCopies(path).len == 0, "damaged copies move with their list")
+removeKept(moved)
+testing.assert(asides() == 0, "removing a list removes its damaged copies")
+testing.assert(storagefs.Missing(moved) and storagefs.Missing(keptCopyPath(moved)), "removing a list removes its good copy")
+
+void fs.remove(work)
