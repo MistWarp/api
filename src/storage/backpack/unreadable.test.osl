@@ -2,6 +2,7 @@ import "std:testing"
 import "std:cache"
 import "std:fs"
 import "std:json"
+import "std:regex"
 import "std:sync"
 import "go:mistwarp.local/storagefs"
 
@@ -16,28 +17,28 @@ void fs.mkdir(work, {recursive: true})
 string backpackDir = work
 array removedKeys = []
 
-def backpackTotalBytes(array items) number (
-  return items.len
-)
-def backpackItemBytes(object item) number (
-  return 1
-)
-def backpackWithout(array items, array ids) object (
-  return {kept: [], removed: items}
-)
 def publicUrl(string key) string (
   return key
 )
+boolean removing = true
+number tries = 0
+string stuck = ""
 def r2Remove(string key) boolean (
-  removedKeys.append(key)
-  return true
+  tries += 1
+  boolean gone = removing and (stuck == "" or !key.contains(stuck))
+  if gone (
+    removedKeys.append(key)
+  )
+  return gone
 )
 def storageSettleSoon(string userId) (
   return
 )
 
 import "../records/files.osl"
+import "./policy.osl"
 import "./storage.osl"
+import "./removals.osl"
 
 def textOf(string path) string (
   return fs.readFile(path).unwrapOr("")
@@ -47,5 +48,96 @@ string backpack = backpackIndexPath("u1")
 void fs.writeFile(backpack, "{\"items\": [{\"id\": \"b1\"")
 testing.assert(!saveBackpackItems("u1", [{id: "b2"}] ++ loadBackpackItems("u1")) and textOf(backpack).contains("b1"), "a new item does not replace a damaged backpack")
 testing.assert(deleteBackpackItems("u1", ["b1"]).deleted == 0 and removedKeys.len == 0 and textOf(backpack).contains("b1"), "deleting from a damaged backpack removes nothing")
+
+def itemOf(string id) object (
+  string folder = "backpack/" ++ (id * 32)
+  return {id: id, bodyKey: folder ++ "/body.svg", thumbnailKey: folder ++ "/thumbnail.png"}
+)
+def notes() array (
+  return fs.readDir(backpackRemovalsDir()).unwrapOr([])
+)
+
+testing.assert(saveBackpackItems("u2", [itemOf("a"), itemOf("b"), itemOf("c")]), "a backpack is saved")
+testing.assert(deleteBackpackItems("u2", ["a"]).deleted == 1 and removedKeys.len == 2 and notes().len == 0 and loadBackpackItems("u2").len == 2, "deleting an item removes its files and leaves no note: " ++ removedKeys.join(","))
+removing = false
+testing.assert(deleteBackpackItems("u2", ["b"]).deleted == 1 and notes().len == 1 and removedKeys.len == 2, "files that could not be removed are remembered")
+retryBackpackRemovals()
+testing.assert(notes().len == 1, "and stay remembered until they are gone")
+removing = true
+retryBackpackRemovals()
+testing.assert(notes().len == 0 and removedKeys.len == 4, "then they are removed later")
+
+purgeBackpackForUser("u2")
+testing.assert(notes().len == 0 and removedKeys.len == 6 and storagefs.Missing(backpackIndexPath("u2")), "a deleted account's files are removed")
+purgeBackpackForUser("u2")
+testing.assert(notes().len == 0 and removedKeys.len == 6, "deleting it again does nothing")
+
+string whole = json.stringify({items: [itemOf("d")]})
+void fs.writeFile(backpackIndexPath("u3"), whole.trim(1, whole.len - 3))
+purgeBackpackForUser("u3")
+testing.assert(notes().len == 1 and removedKeys.len == 6 and storagefs.Missing(backpackIndexPath("u3")), "a damaged backpack's list is kept, and nothing is removed by guessing")
+testing.assert(saveBackpackItems("u3", [itemOf("e")]) and loadBackpackItems("u3").len == 1, "someone who comes back starts with a new backpack")
+void fs.writeFile(backpackRemovalsDir() ++ notes()[1].toStr(), whole)
+retryBackpackRemovals()
+testing.assert(notes().len == 0 and removedKeys.len == 8 and removedKeys[7].toStr().contains("dddd") and loadBackpackItems("u3").len == 1, "once the list is repaired its files go, and the new backpack stays")
+
+string stale = newRemovalNote("u3")
+void writeFile(stale, {items: [itemOf("e")]})
+retryBackpackRemovals()
+testing.assert(notes().len == 0 and removedKeys.len == 8, "files still in a backpack are never removed")
+void writeFile(newRemovalNote("u3"), {items: [{id: "x", bodyKey: "assets/shared.png"}]})
+retryBackpackRemovals()
+testing.assert(notes().len == 1 and removedKeys.len == 8, "files that are not backpack files are never removed")
+void fs.remove(backpackRemovalsDir())
+void writeFile(newRemovalNote("u3"), {items: [itemOf("f")]})
+void fs.writeFile(backpackIndexPath("u3"), "{\"items\"")
+retryBackpackRemovals()
+testing.assert(notes().len == 1 and removedKeys.len == 8, "nothing is removed while the current backpack can't be read")
+
+void fs.remove(backpackRemovalsDir())
+array many = []
+for i 9 (
+  many.append(itemOf(i.toStr()))
+)
+testing.assert(saveBackpackItems("u4", many) and saveBackpackItems("u5", [itemOf("7"), itemOf("8")]), "two more backpacks are saved")
+removing = false
+tries = 0
+purgeBackpackForUser("u4")
+testing.assert(tries == 3 and notes().len == 1, "removing stops after a few failures in a row: " ++ tries.toStr())
+purgeBackpackForUser("u5")
+tries = 0
+retryBackpackRemovals()
+testing.assert(tries == 3 and notes().len == 2, "and so does each retry, across everyone's lists: " ++ tries.toStr())
+removing = true
+retryBackpackRemovals()
+testing.assert(notes().len == 0 and removedKeys.len == 30, "then everything goes: " ++ removedKeys.len.toStr())
+
+testing.assert(saveBackpackItems("u7", [itemOf("1"), itemOf("2"), itemOf("3"), itemOf("4")]), "a backpack is saved")
+stuck = "backpack/22"
+tries = 0
+purgeBackpackForUser("u7")
+testing.assert(tries == 8 and removedKeys.len == 36 and notes().len == 1, "a file that won't go does not stop the others")
+tries = 0
+retryBackpackRemovals()
+testing.assert(tries == 2 and notes().len == 1, "and only that one is tried again: " ++ tries.toStr())
+stuck = "backpack/1"
+testing.assert(saveBackpackItems("u7", [itemOf("1"), itemOf("2"), itemOf("1"), itemOf("4"), itemOf("1")]), "a backpack is saved")
+tries = 0
+purgeBackpackForUser("u7")
+testing.assert(tries == 10, "failures that are not in a row do not stop it: " ++ tries.toStr())
+stuck = ""
+retryBackpackRemovals()
+testing.assert(notes().len == 0, "then the rest goes")
+
+void fs.remove(backpackRemovalsDir())
+number before = removedKeys.len
+void fs.writeFile(work ++ "removed", "in the way")
+testing.assert(saveBackpackItems("u6", [itemOf("6")]), "a backpack is saved")
+removing = false
+purgeBackpackForUser("u6")
+testing.assert(loadBackpackItems("u6").len == 1, "a list that can't be set aside stays while its files do")
+removing = true
+purgeBackpackForUser("u6")
+testing.assert(removedKeys.len == before + 2 and storagefs.Missing(backpackIndexPath("u6")), "and its files are removed straight from it")
 
 void fs.remove(work)
