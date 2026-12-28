@@ -107,6 +107,9 @@ def roturPaymentPaid(string requestId, string reference) boolean (
 )
 
 def startPurchase(string prefix, object entry, string payer, string payee, array splits, number amount, string note, string returnUrl) object (
+  if !storedFileUsable(purchaseKeysFile) or !profileUsable(payer) (
+    return {ok: false, error: "MistWarp can't take payments right now. Try again in a few minutes."}
+  )
   array shares = splitsWithoutPayer(splits, payer)
   entry.splits = shares
   string lock = "purchase-start:" ++ prefix ++ json.stringify(entry)
@@ -130,18 +133,21 @@ def startPurchase(string prefix, object entry, string payer, string payee, array
   entry.approveUrl = request.approveUrl
   entry.expiresAt = request.expiresAt
   entry.at = timestamp
-  storePurchaseKeyLocked(key, entry)
+  if !storePurchaseKeyLocked(key, entry) (
+    return {ok: false, error: "could not save the purchase"}
+  )
   return {ok: true, key: key, requestId: request.id, approveUrl: request.approveUrl, splits: shares}
 )
 
-def storePurchaseKeyLocked(string key, object entry) (
+def storePurchaseKeyLocked(string key, object entry) boolean (
   sync.lock("purchase-keys")
   defer sync.unlock("purchase-keys")
   object store = prunePurchaseKeys(loadPurchaseKeys())
   object keys = store.keys
   keys[key] = entry
   store.keys = keys
-  savePurchaseKeys(store)
+  boolean saved = savePurchaseKeys(store)
+  return saved
 )
 
 def paidPurchase(string key) object (

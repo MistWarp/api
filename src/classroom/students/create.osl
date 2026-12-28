@@ -2,19 +2,23 @@ export {
   handleCreateStudents
 }
 
-def registerStudentIdentity(string userId, string username) (
-  saveStudentIdentityLocked(userId, username)
+def registerStudentIdentity(string userId, string username) boolean (
+  if !saveStudentIdentityLocked(userId, username) (
+    return false
+  )
   userIdsCache.set(userId, username)
   userIdsCache.set("username:" ++ normalizeUsername(username), userId)
+  return true
 )
 
-def saveStudentIdentityLocked(string userId, string username) (
+def saveStudentIdentityLocked(string userId, string username) boolean (
   sync.lock("user-ids")
   defer sync.unlock("user-ids")
   object data = loadUserIds()
   object users = data.users
   users[userId] = username
-  saveUserIds(data)
+  boolean saved = saveUserIds(data)
+  return saved
 )
 
 def uniqueStudentUsername(string handle, string slug) string (
@@ -67,6 +71,10 @@ def createStudentsLocked(*serve.Context c, object classDoc, array cleaned, strin
   string lockName = classroomPlanLock(ownerId)
   sync.lock(lockName)
   defer sync.unlock(lockName)
+  if !storedFileUsable(userIdsFile) (
+    c.internalError("could not create the students")
+    return {ok: false}
+  )
   object plan = classroomPlanFor(ownerId)
   number seatsUsed = studentsForPlanOwner(ownerId).len
   if seatsUsed + cleaned.len > plan.seats.toNum() (
@@ -98,7 +106,10 @@ def createStudentsLocked(*serve.Context c, object classDoc, array cleaned, strin
       lastLoginAt: 0
     }
     object credentials = issueStudentCredentials(student, loginMode)
-    registerStudentIdentity(studentId, username)
+    if !registerStudentIdentity(studentId, username) (
+      c.internalError("could not create the students")
+      return {ok: false}
+    )
     void studentDocs.insertOne(student)
     created.append({id: studentId, displayName: displayName, username: username, credentials: credentials})
   )

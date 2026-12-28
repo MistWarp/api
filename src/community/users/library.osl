@@ -39,8 +39,7 @@ def addToLibrary(string userLower, string projectId) boolean (
   if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
     profile.hiddenLibraryProjects = removeString(profile.hiddenLibraryProjects.assert(array), projectId)
   )
-  saveProfile(profile)
-  return true
+  return saveProfile(profile)
 )
 
 def bumpProjectSaves(string projectId, number delta) number (
@@ -63,6 +62,10 @@ def handleSaveProject(*serve.Context c) (
     return
   )
   boolean added = addToLibrary(normalizeUsername(contextString(c, "username")), project.id.toStr())
+  if !added and !isInLibrary(normalizeUsername(contextString(c, "username")), project.id.toStr()) (
+    c.internalError("could not save to your library")
+    return
+  )
   number saves = projectSaves(project)
   if added (
     saves = bumpProjectSaves(project.id.toStr(), 1)
@@ -75,6 +78,10 @@ def handleSaveProject(*serve.Context c) (
 def handleUnsaveProject(*serve.Context c) (
   string me = normalizeUsername(contextString(c, "username"))
   object profile = loadProfile(me)
+  if !profileUsable(me) (
+    c.internalError("could not update your library")
+    return
+  )
   array lib = []
   if profile.contains("library") and profile.library != null (
     lib = profile.library.assert(array)
@@ -91,7 +98,10 @@ def handleUnsaveProject(*serve.Context c) (
     if profile.contains("hiddenLibraryProjects") and profile.hiddenLibraryProjects != null (
       profile.hiddenLibraryProjects = removeString(profile.hiddenLibraryProjects.assert(array), pid)
     )
-    saveProfile(profile)
+    if !saveProfile(profile) (
+      c.internalError("could not update your library")
+      return
+    )
     saves = bumpProjectSaves(pid,-1)
   )
   siteBroadcastStats(pid, contextString(c, "username"), {saved: false})
@@ -197,6 +207,9 @@ def handleSetLibraryProjectVisibility(*serve.Context c) (
     hidden.append(projectId)
   )
   profile.hiddenLibraryProjects = hidden
-  saveProfile(profile)
+  if !saveProfile(profile) (
+    c.internalError("could not update your library")
+    return
+  )
   c.json(200, {ok: true, projectId: projectId, public: libraryPublic})
 )

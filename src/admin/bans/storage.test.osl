@@ -1,0 +1,39 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "go:mistwarp.local/storagefs"
+
+number names = 0
+def randomString(number length) string (
+  names += 1
+  return "n" ++ names.toStr()
+)
+
+string work = "/tmp/mistwarp-bans-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+string bansFile = work ++ "bans.json"
+
+def normalizeUsername(string username) string (
+  return username.toLower().strip()
+)
+def loadUserIds() object (
+  return {users: {}}
+)
+def bannedOwnerSet(object bans, object idsByKey) object (
+  return {}
+)
+
+import "../../storage/records/files.osl"
+import "./storage.osl"
+
+testing.assert(saveBans({bans: {sam: {reason: "x"}}}) and isBannedUser("Sam"), "a ban is saved")
+void fs.writeFile(bansFile, "{\"bans\": {\"sam\"")
+object data = bansForUpdate()
+data.bans.kit = {reason: "y"}
+testing.assert(saveBans(data) and isBannedUser("kit"), "bans still work after the list is damaged")
+array files = fs.readDir(work).unwrapOr([])
+testing.assert(files.len == 2 and files.join(" ").contains("bans.json.damaged-"), "the damaged ban list is kept beside the new one: " ++ files.join(" "))
+
+void fs.remove(work)

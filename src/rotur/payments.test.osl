@@ -17,9 +17,21 @@ def readFile(string path) object (
   return {ok: true, data: json.parse(fs.readFile(path), {type: "object"}).unwrap()}
 )
 
+boolean saving = true
 def writeFile(string path, object data) boolean (
+  if !saving (
+    return false
+  )
   void fs.writeFile(path, json.stringify(data))
   return true
+)
+
+boolean usable = true
+def storedFileUsable(string path) boolean (
+  return usable
+)
+def profileUsable(string username) boolean (
+  return username != "damaged"
 )
 
 def loadPurchaseKeys() object (
@@ -119,6 +131,15 @@ requests[sale.requestId].status = "declined"
 object afterDecline = startPurchase("mwbuy_", {projectId: "p1", buyer: "sam", price: 10}, "sam", "kit", [{username: "kit", basis_points: 9000}, {username: "mist", basis_points: 1000}], 10, "A game", "")
 testing.assert(afterDecline.ok and afterDecline.key != sale.key and afterDecline.requestId != sale.requestId, "a declined request gets a new one")
 requests[sale.requestId].status = "pending"
+number callsBefore = calls.len
+usable = false
+testing.assert(!startPurchase("mwbuy_", {projectId: "p9", buyer: "sam", price: 7}, "sam", "kit", [], 7, "A game", "").ok, "no purchase starts while purchases can't be read")
+usable = true
+testing.assert(!startPurchase("mwbuy_", {projectId: "p9", buyer: "damaged", price: 7}, "damaged", "kit", [], 7, "A game", "").ok and calls.len == callsBefore, "nobody is asked to pay when the purchase can't be recorded")
+saving = false
+object unsaved = startPurchase("mwbuy_", {projectId: "p9", buyer: "sam", price: 7}, "sam", "kit", [], 7, "A game", "")
+testing.assert(!unsaved.ok and !unsaved.contains("approveUrl"), "a purchase that could not be stored is not offered for payment")
+saving = true
 object otherPrice = startPurchase("mwbuy_", {projectId: "p1", buyer: "sam", price: 12}, "sam", "kit", [], 12, "A game", "")
 testing.assert(otherPrice.ok and otherPrice.key != sale.key, "a different price is a different purchase")
 object store = loadPurchaseKeys()

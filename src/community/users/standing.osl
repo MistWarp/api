@@ -105,11 +105,11 @@ def standingInfo(string username) object (
   return {level: level, recoverAt: recoverAt, history: history}
 )
 
+def validStanding(string level) boolean (
+  return level == "good" or level == "warning" or level == "suspended" or level == "banned"
+)
+
 def setStanding(string username, string level, string reason, string actor) boolean (
-  boolean valid = level == "good" or level == "warning" or level == "suspended" or level == "banned"
-  if !valid (
-    return false
-  )
   object profile = loadProfile(username)
   string prev = "good"
   if profile.contains("standing") and profile.standing != null (
@@ -136,13 +136,14 @@ def setStanding(string username, string level, string reason, string actor) bool
     )
   )
   profile.standingHistory = nextHistory
-  saveProfile(profile)
+  boolean saved = saveProfile(profile)
   if level == "banned" (
-    banUser(username, reason, actor)
-  ) else (
-    if isBannedUser(username) (
-      unbanUser(username)
-    )
+    saved = banUser(username, reason, actor) and saved
+  ) else if isBannedUser(username) (
+    saved = unbanUser(username) and saved
+  )
+  if !saved (
+    return false
   )
   addNotification(username, actor, "standing", {level: level, reason: reason})
   return true
@@ -174,8 +175,12 @@ def handleSetStanding(*serve.Context c) (
     c.badRequest("cannot moderate an admin")
     return
   )
-  if !setStanding(name, level, reason, contextString(c, "username")) (
+  if !validStanding(level) (
     c.badRequest("invalid standing level")
+    return
+  )
+  if !setStanding(name, level, reason, contextString(c, "username")) (
+    c.internalError("could not save the standing")
     return
   )
   c.json(200, {ok: true, standing: standingInfo(name)})
@@ -204,6 +209,9 @@ def handleAdminUpdateProfile(*serve.Context c) (
   if body.contains("featuredProject") (
     profile.featuredProject = body.featuredProject.toStr()
   )
-  saveProfile(profile)
+  if !saveProfile(profile) (
+    c.internalError("could not save the profile")
+    return
+  )
   c.json(200, {ok: true})
 )
