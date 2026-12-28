@@ -36,6 +36,14 @@ for i folders.len (
 array removed = []
 array forgotten = []
 boolean indexWritable = true
+array keptNames = []
+boolean keptReadable = true
+def addKeptAssets(object used) boolean (
+  for i keptNames.len (
+    used[keptNames[i].toStr()] = true
+  )
+  return keptReadable
+)
 object playerCopies = {}
 
 def nativeResult(string encoded) object (
@@ -248,6 +256,21 @@ finishLeavingAssets(["project-json/a.json.gz"])
 lateCopy.wait()
 testing.assert(lateProject.ok == true and lateProject.project.jsonKey == "project-json/b.json.gz" and held("project-json/b.json.gz") and held("project-workspaces/b.mwp"), "and then copies the files the project has now")
 releaseAssetHold("late")
+
+def waitingAssets() array (
+  return (readFile(cleanupFile).data ?? {assets: []}).assert(object).assets.assert(array)
+)
+removed = []
+keptNames = ["old.svg"]
+deleteUnusedAssets(["old.svg"], [])
+testing.assert(removed.len == 0 and waitingAssets() == ["old.svg"], "an asset of a kept version waits")
+keptReadable = false
+keptNames = []
+retryAssetCleanup()
+testing.assert(removed.len == 0 and waitingAssets() == ["old.svg"], "and while a kept version can't be read")
+keptReadable = true
+retryAssetCleanup()
+testing.assert(removed == ["old.svg"] and waitingAssets().len == 0, "and leaves after it")
 
 testDb.close()
 void fs.remove(work)

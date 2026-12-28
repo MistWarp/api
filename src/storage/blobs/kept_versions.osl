@@ -1,0 +1,269 @@
+export {
+  addKeptAssets,
+  keepReplacedVersion,
+  keptAssetsOf,
+  keptVersionUse,
+  releaseKeptVersions,
+  takeKeptVersion,
+  versionRecord
+}
+
+def keptVersionPath(string id) string (
+  return keptVersionsDir ++ id ++ ".json"
+)
+
+def versionRecord(object project) object (
+  return {
+    id: project.id,
+    jsonKey: (project.jsonKey ?? "").toStr(),
+    workspaceLayers: projectWorkspaceKeys(project),
+    assets: (project.assets ?? []).assertElse(array, []),
+    historyAssets: projectHistoryAssets(project)
+  }
+)
+
+def versionKeys(object project) array (
+  array keys = []
+  if (project.jsonKey ?? "").toStr() != "" (
+    keys.append(project.jsonKey.toStr())
+  )
+  array workspaceKeys = projectWorkspaceKeys(project)
+  for i workspaceKeys.len (
+    keys.append(workspaceKeys[i].toStr())
+  )
+  return keys
+)
+
+def uploadLists() object (
+  object queue = readR2UploadQueue()
+  auto listed = readFile(r2StorageIndexFile)
+  if !queue.ok or (!listed.ok and !storagefs.Missing(r2StorageIndexFile)) (
+    return {ok: false}
+  )
+  object waiting = {}
+  array items = queue.items.assert(array)
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if (item.uploaded ?? false) != true (
+      waiting[(item.key ?? "").toStr()] = true
+    )
+  )
+  object stored = if listed.ok then (listed.data.assert(object).objects ?? {}).assertElse(object, {}) else {}
+  return {ok: true, waiting: waiting, stored: stored}
+)
+
+def listedInR2(object lists, string key) boolean (
+  object stored = lists.stored
+  return stored.contains(key) and (stored[key].assertElse(object, {}).size ?? 0).toNum() > 0
+)
+
+def versionStored(object project, object lists) string (
+  if !lists.ok (
+    return "unknown"
+  )
+  object waiting = lists.waiting
+  boolean queuedAgain = false
+  array keys = versionKeys(project)
+  for i keys.len (
+    string key = keys[i].toStr()
+    if !listedInR2(lists, key) or (waiting.contains(key) and key.startsWith("projects/")) (
+      return "no"
+    )
+    queuedAgain = queuedAgain or waiting.contains(key)
+  )
+  array assets = projectStoredAssets(project)
+  for i assets.len (
+    string key = assetObjectKey(assets[i].toStr())
+    if waiting.contains(key) (
+      if !listedInR2(lists, key) (
+        return "no"
+      )
+      queuedAgain = true
+    )
+  )
+  if keys.len == 0 (
+    return "no"
+  )
+  return if queuedAgain then "queued again" else "yes"
+)
+
+def keepReplacedVersion(object previous, object next) (
+  if r2Local or versionKeys(previous) == versionKeys(next) (
+    return
+  )
+  string id = previous.id.toStr()
+  string stored = versionStored(previous, uploadLists())
+  boolean kept = fs.exists(keptVersionPath(id))
+  if stored == "no" or (stored != "yes" and kept) (
+    return
+  )
+  if kept (
+    object older = versionKeyKinds(keptVersion(id))
+    for key of older (
+      cleanUpStorageKeyLater(key, older[key] == true)
+    )
+  )
+  if !writeFile(keptVersionPath(id), previous) (
+    log "WARNING: could not keep the previous version of " ++ id
+  )
+)
+
+def keptRecords() object (
+  if storagefs.Missing(keptVersionsDir) (
+    return {ok: true, records: []}
+  )
+  object listed = recordsIn(keptVersionsDir)
+  if !listed.ok (
+    return {ok: false, unreadable: keptVersionsDir}
+  )
+  array files = listed.files.assert(array)
+  array records = []
+  for i files.len (
+    string path = keptVersionsDir ++ files[i].toStr()
+    if path.endsWith(".json") (
+      auto loaded = readFile(path)
+      if unreadableRecord(loaded, path) (
+        return {ok: false, unreadable: path}
+      )
+      if loaded.ok (
+        records.append(loaded.data)
+      )
+    )
+  )
+  return {ok: true, records: records}
+)
+
+def keptVersionUse(string key) object (
+  object kept = keptRecords()
+  if !kept.ok (
+    return {used: false, unreadable: kept.unreadable}
+  )
+  array records = kept.records.assert(array)
+  for i records.len (
+    if versionKeys(records[i].assert(object)).contains(key) (
+      return {used: true, unreadable: "", kept: true}
+    )
+  )
+  return {used: false, unreadable: ""}
+)
+
+def addKeptAssets(object used) boolean (
+  object kept = keptRecords()
+  if !kept.ok (
+    return false
+  )
+  array records = kept.records.assert(array)
+  for i records.len (
+    array assets = projectStoredAssets(records[i].assert(object))
+    for a assets.len (
+      used[assets[a].toStr()] = true
+    )
+  )
+  return true
+)
+
+def keptVersion(string id) object (
+  auto loaded = readFile(keptVersionPath(id))
+  return if loaded.ok then loaded.data.assert(object) else {}
+)
+
+def keptAssetsOf(string id) array (
+  return projectStoredAssets(keptVersion(id))
+)
+
+def versionKeyKinds(object version) object (
+  object keys = {}
+  if (version.jsonKey ?? "").toStr() != "" (
+    keys[version.jsonKey.toStr()] = false
+  )
+  array workspaceKeys = projectWorkspaceKeys(version)
+  for i workspaceKeys.len (
+    keys[workspaceKeys[i].toStr()] = true
+  )
+  return keys
+)
+
+def takeKeptVersion(string id) object (
+  object version = keptVersion(id)
+  void fs.remove(keptVersionPath(id))
+  return versionKeyKinds(version)
+)
+
+def currentVersion(string id) object (
+  array directories = [projectsDir, trashDir, projectsDir]
+  for i directories.len (
+    string path = directories[i].toStr() ++ id ++ ".json"
+    auto loaded = readFile(path)
+    if unreadableRecord(loaded, path) (
+      return {ok: false, gone: false}
+    )
+    if loaded.ok (
+      return {ok: true, keys: versionKeys(loaded.data.assert(object)), project: loaded.data}
+    )
+  )
+  return {ok: false, gone: true}
+)
+
+def currentStored(object current, object budget) boolean (
+  string stored = versionStored(current.project.assert(object), budget.lists.assert(object))
+  if stored != "yes" and stored != "queued again" (
+    return false
+  )
+  array keys = current.keys.assert(array)
+  for i keys.len (
+    string key = keys[i].toStr()
+    number size = r2StoredSize(key)
+    if size < -1 (
+      budget.failures = budget.failures.toNum() + 1
+      return false
+    )
+    if size <= 0 (
+      log "WARNING: kept the previous version of a project because R2 has no copy of " ++ key
+      if storagefs.Missing(localBlobPath(key)) (
+        recordR2Removed(key)
+      )
+      return false
+    )
+  )
+  budget.failures = 0
+  return true
+)
+
+def releaseKeptVersion(string id, object budget) (
+  object current = currentVersion(id)
+  if (current.ok and !currentStored(current, budget)) or (!current.ok and current.gone != true) (
+    return
+  )
+  string lockName = projectSaveLock(id)
+  if !sync.tryLock(lockName) (
+    return
+  )
+  defer sync.unlock(lockName)
+  object latest = currentVersion(id)
+  if latest.ok != current.ok or (latest.ok and latest.keys != current.keys) or (!latest.ok and latest.gone != true) (
+    return
+  )
+  array assets = projectHistoryAssets(keptVersion(id))
+  object keys = takeKeptVersion(id)
+  for key of keys (
+    void removeProjectStorageKeyIfOrphaned(key, "", keys[key] == true)
+  )
+  deleteUnusedAssets(historyOnlyAssets(assets, if latest.ok then projectStoredAssets(latest.project.assert(object)) else []), [])
+)
+
+def releaseKeptVersions() (
+  if r2Local (
+    return
+  )
+  array files = fs.readDir(keptVersionsDir).unwrapOr([])
+  if files.len == 0 (
+    return
+  )
+  object budget = {failures: 0, lists: uploadLists()}
+  for i files.len (
+    string file = files[i].toStr()
+    if file.endsWith(".json") and budget.failures.toNum() < 3 (
+      releaseKeptVersion(file.replace(".json", ""), budget)
+    )
+  )
+)
