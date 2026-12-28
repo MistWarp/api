@@ -1,0 +1,125 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "../requests/lock.osl"
+
+string work = "/tmp/mistwarp-purge-test-" ++ timestamp.toStr() ++ "/"
+string projectsDir = work ++ "projects/"
+string trashDir = work ++ "trash/"
+string commentsDir = work ++ "comments/"
+void fs.mkdir(projectsDir, {recursive: true})
+void fs.mkdir(trashDir, {recursive: true})
+*db.DB testDb = db.open(work ++ "community.db")
+*db.Collection releaseDocs = testDb.collection("releases")
+
+object stored = {}
+boolean copyEndsDuringPurge = false
+
+def randomString(number length) string (
+  return "r" ++ length.toStr()
+)
+def recordAt(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  return {ok: true, project: json.parse(fs.readFile(path).unwrapOr("{}"), {type: "object"}).unwrap()}
+)
+def loadProject(string id) object (
+  return recordAt(projectsDir ++ id ++ ".json")
+)
+def loadTrashedProject(string id) object (
+  return recordAt(trashDir ++ id ++ ".json")
+)
+def deleteProjectFile(string id) (
+  void fs.remove(projectsDir ++ id ++ ".json")
+)
+def deleteTrashedProjectFile(string id) boolean (
+  return fs.remove(trashDir ++ id ++ ".json").isOk()
+)
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
+  if !claimStorageKey(key, workspace) (
+    return false
+  )
+  defer finishLeavingAssets([key])
+  if excludedId == "gone" or !loadTrashedProject("gone").ok.assert(boolean) (
+    stored.delete(key)
+  )
+  return true
+)
+def deleteUnusedAssets(array candidates, array leavingIds) (
+  if copyEndsDuringPurge (
+    releaseAssetHold("copying")
+  )
+)
+def projectWorkspaceKeys(object project) array (
+  return [project.workspaceKey]
+)
+def projectStoredAssets(object project) array (
+  return []
+)
+def historyOnlyAssets(array assets, array kept) array (
+  return []
+)
+def releaseAssets(object release) object (
+  return {assets: []}
+)
+def storedProjectExtensions(object project) array (
+  return []
+)
+def removeProjectExtensionUsage(string id, array extensions) (
+  return
+)
+def removeFromIndex(string id) (
+  return
+)
+def stagingJsonPath(string id) string (
+  return work ++ id ++ ".staged"
+)
+def removeThumbnail(string id) (
+  return
+)
+def purgeGameDataForProject(string id) (
+  return
+)
+def storageSettleProject(object project) (
+  return
+)
+def deleteProjectCommunityRecords(string id) (
+  return
+)
+def removeProjectFromSpaces(string id) (
+  return
+)
+
+import "../../storage/history_assets/holds.osl"
+import "./purge.osl"
+
+def trashProject() (
+  stored = {json: true, history: true}
+  void fs.writeFile(trashDir ++ "gone.json", json.stringify({id: "gone", jsonKey: "json", workspaceKey: "history"}))
+)
+def purge() boolean (
+  return purgeTrashedProject("gone", def(object project) boolean -> (
+    return true
+  ))
+)
+
+trashProject()
+testing.assert(purge() and stored.len == 0, "a permanently deleted project takes its files with it")
+
+trashProject()
+holdAssets("copying", ["json", "history"])
+testing.assert(purge() and stored.len == 2, "files being copied outlive the project")
+releaseAssetHold("copying")
+testing.assert(stored.len == 0, "and leave when the copy ends")
+
+trashProject()
+holdAssets("copying", ["json", "history"])
+copyEndsDuringPurge = true
+testing.assert(purge() and stored.len == 0, "files leave when the copy ends before the trash record is deleted")
+
+testDb.close()
+void fs.remove(work)

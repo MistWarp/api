@@ -70,10 +70,18 @@ def projectStorageKeyUsedByAnotherProject(string key, string excludedId, boolean
   return false
 )
 
-def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) (
-  if key != "" and !projectStorageKeyUsedByAnotherProject(key, excludedId, workspace) (
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
+  if key == "" (
+    return true
+  )
+  if !claimStorageKey(key, workspace) (
+    return false
+  )
+  defer finishLeavingAssets([key])
+  if !projectStorageKeyUsedByAnotherProject(key, excludedId, workspace) (
     r2Remove(key)
   )
+  return true
 )
 
 def cleanupReplacedProjectStorage(string id, string jsonKey, array workspaceKeys) (
@@ -88,7 +96,7 @@ def cleanupReplacedProjectStorage(string id, string jsonKey, array workspaceKeys
   )
 )
 
-def ensureProjectJsonSnapshot(object project) object (
+def ensureProjectJsonSnapshot(object project, string assetHold) object (
   if project.jsonKey.toStr().startsWith("project-json/") and (!project.contains("pendingJson") or project.pendingJson != true) (
     return {ok: true, project: project}
   )
@@ -99,6 +107,7 @@ def ensureProjectJsonSnapshot(object project) object (
   )
   byte[] snapshotBody = fs.readFileBytes(tempPath).unwrapOr("".as<byte[]>)
   string key = projectJsonSnapshotKey(contentHash(snapshotBody))
+  holdAssets(assetHold, [key])
   if !stageR2Blob(key, snapshotBody, "application/json", "gzip") (
     void fs.remove(tempPath)
     return {ok: false}
@@ -110,7 +119,7 @@ def ensureProjectJsonSnapshot(object project) object (
   return {ok: true, project: project}
 )
 
-def ensureProjectWorkspaceSnapshots(object project) object (
+def ensureProjectWorkspaceSnapshots(object project, string assetHold) object (
   if project.contains("workspaceLayers") and project.workspaceLayers != null and project.workspaceLayers.assertElse(array, []).len > 0 (
     return {ok: true, project: project}
   )
@@ -125,6 +134,7 @@ def ensureProjectWorkspaceSnapshots(object project) object (
   )
   byte[] workspaceBody = fs.readFileBytes(tempPath).unwrapOr("".as<byte[]>)
   string key = projectWorkspaceSnapshotKey(contentHash(workspaceBody))
+  holdAssets(assetHold, [key])
   if !stageR2Blob(key, workspaceBody, "application/x-mistwarp-project", "") (
     void fs.remove(tempPath)
     return {ok: false}

@@ -1,0 +1,68 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/gitinspection"
+import "../blobs/addressing.osl"
+
+string tmpDir = "/tmp/mistwarp-archives-test-" ++ timestamp.toStr() ++ "/"
+boolean historyAssetReferences = false
+void fs.mkdir(tmpDir, {recursive: true})
+*db.DB testDb = db.open(tmpDir ++ "community.db")
+*db.Collection assetBlobDocs = testDb.collection("asset_blobs")
+array deleted = []
+boolean heldWhileStoring = false
+
+def randomString(number length) string (
+  return "r" ++ length.toStr()
+)
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
+  if !claimStorageKey(key, workspace) (
+    return false
+  )
+  deleted.append(key)
+  finishLeavingAssets([key])
+  return true
+)
+def stageR2Blob(string key, byte[] body, string contentType, string contentEncoding) boolean (
+  heldWhileStoring = !removeProjectStorageKeyIfOrphaned(key, "", true)
+  return true
+)
+def loadProject(string id) object (
+  return {ok: false}
+)
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+def localBlobPath(string key) string (
+  return tmpDir ++ key
+)
+def copyStorageKeyToPath(string key, string outputPath) boolean (
+  return false
+)
+def copyFileReplacing(string source, string target) boolean (
+  return false
+)
+def workspaceCachePath(object project) string (
+  return tmpDir ++ "cache.mwp"
+)
+def putDocument(*db.Collection docs, string id, object doc) boolean (
+  return true
+)
+def loadAssetsIndex() object (
+  return {assets: {}}
+)
+
+import "./holds.osl"
+import "./archives.osl"
+
+object history = storeHistoryArchive("history".as<byte[]>, "saving", "")
+testing.assert(history.ok == true and heldWhileStoring, "a history is held before it is stored")
+testing.assert(!removeProjectStorageKeyIfOrphaned(history.key.toStr(), "", true) and deleted.len == 0, "and stays until its record is saved")
+releaseAssetHold("saving")
+testing.assert(deleted == [history.key], "a history nothing recorded leaves with the hold")
+
+testDb.close()
+void fs.remove(tmpDir)

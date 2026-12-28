@@ -5,9 +5,11 @@ import "std:regex"
 import "../requests/refusal.osl"
 import "./policy.osl"
 import "std:fs"
+import "std:sync"
 import "std:thread"
 import "../../storage/blobs/addressing.osl"
 import "../../storage/records/revision.osl"
+import "../../storage/history_assets/holds.osl"
 import "./publish.osl"
 
 class UploadArchive (
@@ -28,8 +30,26 @@ def projectJsonKey(string id) string (
   return "projects/" ++ id ++ ".json"
 )
 array removedKeys = []
-def removeProjectStorageKeyIfOrphaned(string key, string id, boolean workspace) (
-  removedKeys.append(key)
+string recordedKey = ""
+object storedFiles = {}
+def removeProjectStorageKeyIfOrphaned(string key, string id, boolean workspace) boolean (
+  if !claimStorageKey(key, workspace) (
+    return false
+  )
+  defer finishLeavingAssets([key])
+  boolean orphaned = recordedKey != key
+  thread.sleep(200)
+  if orphaned (
+    removedKeys.append(key)
+    storedFiles.delete(key)
+  )
+  return true
+)
+def randomString(number length) string (
+  return "hold"
+)
+def loadProject(string id) object (
+  return {ok: false}
 )
 def roturStorageFullResponse(*serve.Context c, object refusal) (
   return
@@ -41,6 +61,7 @@ def storageDetails(string username) object (
   return {}
 )
 def stageR2Blob(string key, any body, string contentType, string contentEncoding) boolean (
+  storedFiles[key] = true
   return true
 )
 def storageHoldRelease(string userId, object hold) (
@@ -116,3 +137,31 @@ testing.assert(!isRefused(storeUploadExtensions(uploaded, collected, rollback)) 
 extensionStoreWorks = false
 Refusal failedExtensions = storeUploadExtensions(uploaded, collected, rollback)
 testing.assert(failedExtensions.status == 500 and removedKeys == ["new"], "failing to store extensions removes the new history and keeps the old")
+
+string gzipPath = tmpDir ++ "mistwarp-publish-test-" ++ timestamp.toStr() ++ ".json.gz"
+void fs.writeFile(gzipPath, "same project")
+object undone = {id: "p1"}
+testing.assert(publishProjectJson(undone, {gzipPath: gzipPath}, "first save"), "project.json is stored")
+string undoneKey = undone.jsonKey.toStr()
+testing.assert(!removeProjectStorageKeyIfOrphaned(undoneKey, "", false) and storedFiles[undoneKey] == true, "a stored project.json stays until its record is saved")
+recordedKey = undoneKey
+releaseAssetHold("first save")
+testing.assert(storedFiles[undoneKey] == true, "a recorded project.json is kept when the save ends")
+
+holdAssets("copying", [undoneKey])
+recordedKey = "project-json/next"
+void removeProjectStorageKeyIfOrphaned(undoneKey, "", false)
+*sync.WaitGroup copyEnded = sync.waitGroup()
+def endCopy() (
+  releaseAssetHold("copying")
+  copyEnded.done()
+)
+copyEnded.add()
+thread.new(endCopy)
+thread.sleep(50)
+testing.assert(publishProjectJson(undone, {gzipPath: gzipPath}, "undo"), "the undone project.json is stored again")
+recordedKey = undoneKey
+releaseAssetHold("undo")
+copyEnded.wait()
+testing.assert(storedFiles[undoneKey] == true, "saving the same project again while its old file leaves keeps the file")
+void fs.remove(gzipPath)

@@ -18,10 +18,10 @@ class Races(References):
             self.server.call("POST", "/v1/agreement/accept", who, {})
         self.sound = sound("race")
 
-    def prepare_commit(self, project_id, who, content, extensions=None):
+    def prepare_commit(self, project_id, who, content, extensions=None, sounds=()):
         history = self.history(project_id, who)
         head = history.commit(history.tree_with(history.tree_of(history.head()), "race.txt", content), [history.head()], "Race")
-        project = self.sb3([self.sound[0]]) if extensions is None else extensions
+        project = self.sb3([name for name, _ in sounds or [self.sound]], sounds) if extensions is None else extensions
         fields = {"git": json.dumps(history.metadata(head, True))}
         if extensions is not None:
             fields["extensions"] = json.dumps({BLOCKED_URL: "class Race {}"})
@@ -260,6 +260,40 @@ def trash_races(run, checks, rounds=8):
     checks["a project is live or in the trash, not both"] = doubled == 0
 
 
+def merge_round(run, number):
+    server, owner = run.server, ("wes", "sam", "bob")[number % 3]
+    original = run.create(owner, "Original %d" % number, [run.sound])
+    server.call("POST", "/v1/projects/%s/publish" % original, owner, {})
+    remix = server.call("POST", "/v1/projects/%s/remix" % original, "alice", {})[1]["id"]
+    first = run.prepare_commit(remix, "alice", b"first", sounds=[sound("first %d" % number)])
+    started = time.time()
+    first()
+    usual = time.time() - started
+    pull = server.call("POST", "/v1/projects/%s/pulls" % original, "alice", {"sourceProjectId": remix, "title": "Race", "body": ""})[1]["pull"]["index"]
+    later = run.prepare_commit(remix, "alice", b"later", sounds=[sound("later %d" % number)])
+    merged = {}
+    merge = threading.Thread(target=lambda: merged.update(body=server.call("POST", "/v1/projects/%s/pulls/%s/merge" % (original, pull), owner, {}, timeout=60)[1]))
+    save = threading.Thread(target=later)
+    save.start()
+    time.sleep(max(0, usual - number % 14 * 0.01))
+    merge.start()
+    merge.join()
+    save.join()
+    return original, remix, merged["body"].get("fastForward") is True
+
+
+def copy_races(run, checks, rounds=28):
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(lambda number: merge_round(run, number), range(rounds)))
+    time.sleep(1)
+    records = [run.record(project_id) for original, remix, _ in results for project_id in (original, remix)]
+    checks["some pulls merge while the remix is saved"] = any(merged for _, _, merged in results)
+    checks["a merged project keeps its files when the remix is saved"] = all(run.kept(record, record["gitHead"]) for record in records)
+    wanted = {record[key] for record in records for key in ("jsonKey", "workspaceKey")}
+    stored = {folder + "/" + name for folder in ("project-json", "project-workspaces") for name in os.listdir(run.path("blobs", folder))}
+    checks["the files the remix replaced are gone"] = stored == wanted
+
+
 def record_race_checks(smoke, binary, keep, references=True):
     run = Races(smoke, binary, keep, references)
     checks = {}
@@ -268,6 +302,16 @@ def record_race_checks(smoke, binary, keep, references=True):
         deletions_during_saves(run, checks)
         stale_writes(run, checks)
         trash_races(run, checks)
+    finally:
+        run.server.stop()
+    return checks
+
+
+def copy_race_checks(smoke, binary, keep, references=True):
+    run = Races(smoke, binary, keep, references)
+    checks = {}
+    try:
+        copy_races(run, checks)
     finally:
         run.server.stop()
     return checks

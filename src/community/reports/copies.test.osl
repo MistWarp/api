@@ -1,0 +1,300 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:serve"
+import "std:sync"
+import "std:thread"
+import "std:zip"
+import "../../projects/requests/refusal.osl"
+import "../../projects/requests/lock.osl"
+import "../../projects/updates/lookups.osl"
+import "../../storage/blobs/addressing.osl"
+
+string work = "/tmp/mistwarp-copies-test-" ++ timestamp.toStr() ++ "/"
+string tmpDir = work ++ "tmp/"
+string projectsDir = work ++ "projects/"
+string trashDir = work ++ "trash/"
+string stagingDir = work ++ "staging/"
+string reportEvidenceDir = work ++ "evidence/"
+string appURL = "http://test"
+number maxProjectJsonBytes = 1000
+number maxStoredProjectJsonBytes = 1000
+number uploadDebounceMs = 1000
+boolean historyAssetReferences = false
+array folders = [tmpDir, projectsDir, trashDir, stagingDir, reportEvidenceDir]
+for i folders.len (
+  void fs.mkdir(folders[i].toStr(), {recursive: true})
+)
+*db.DB testDb = db.open(work ++ "community.db")
+*db.Collection projectSearchDocs = testDb.collection("project_search")
+*db.Collection releaseDocs = testDb.collection("releases")
+
+object stored = {}
+string saveDuring = ""
+number saves = 0
+
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  return {ok: true, data: json.parse(fs.readFile(path).unwrapOr("{}"), {type: "object"}).unwrap()}
+)
+def writeFile(string path, object data) boolean (
+  return fs.writeFile(path, json.stringify(data)).isOk()
+)
+boolean sourceRead = false
+def loadProject(string id) object (
+  sourceRead = true
+  auto res = readFile(projectsDir ++ id ++ ".json")
+  return if res.ok then {ok: true, project: res.data} else {ok: false, missing: true}
+)
+def addProject(object project) boolean (
+  return writeFile(projectsDir ++ project.id.toStr() ++ ".json", project)
+)
+def saveSource() (
+  object before = loadProject("source")
+  saves += 1
+  string turn = saves.toStr()
+  object project = {id: "source", owner: "sam", title: "Source", assets: ["a.svg"], gitBranch: "main", gitHead: "head" ++ turn, jsonKey: "project-json/" ++ turn, workspaceKey: "project-workspaces/" ++ turn, workspaceLayers: ["project-workspaces/" ++ turn], storedJsonBytes: 5}
+  stored[project.jsonKey.toStr()] = true
+  stored[project.workspaceKey.toStr()] = true
+  void addProject(project)
+  if before.ok == true (
+    cleanupReplacedProjectStorage("source", before.project.jsonKey.toStr(), [before.project.workspaceKey])
+  )
+)
+def saveIfDuring(string moment) (
+  if saveDuring == moment (
+    saveDuring = ""
+    saveSource()
+  )
+)
+def r2Remove(string key) boolean (
+  stored.delete(key)
+  return true
+)
+def randomString(number length) string (
+  if sourceRead (
+    saveIfDuring("evidence")
+  )
+  return "r" ++ length.toStr()
+)
+def ownedProjectSlotCount(string userId, string username) number (
+  saveIfDuring("fork start")
+  return 0
+)
+def writeForkHistoryArchive(object project, string branch, string forkId, string outputPath) object (
+  if stored[project.workspaceKey.toStr()] != true (
+    return {ok: false}
+  )
+  void fs.writeFile(outputPath, "history")
+  return {ok: true, manifest: {head: project.gitHead, branch: branch, commits: [], graph: {}}}
+)
+boolean firstCopySaves = false
+def saveFirstCopy() (
+  object first = loadProject("first").project.assert(object)
+  string replaced = first.jsonKey.toStr()
+  first.jsonKey = "project-json/first"
+  void addProject(first)
+  cleanupReplacedProjectStorage("first", replaced, [])
+)
+def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object (
+  saveIfDuring("fork end")
+  if firstCopySaves (
+    saveFirstCopy()
+  )
+  stored["project-workspaces/fork"] = true
+  return {ok: true, key: "project-workspaces/fork", bytes: body.len, assets: []}
+)
+def recordProjectHistory(object project, object history) (
+  project.workspaceKey = history.key
+)
+def projectHasWorkspace(object project) boolean (
+  return true
+)
+def projectSizeBytes(object project) number (
+  return 1
+)
+def projectStorageActivityAt(object project) number (
+  return 0
+)
+def usesRoturStorage(string userId) boolean (
+  return false
+)
+def ownerStorageBytes(string username) number (
+  return 0
+)
+def storageAllowance(number limit, number used, number currentBytes) number (
+  return limit - used
+)
+def loadAssetsIndex() object (
+  return {assets: {}}
+)
+def projectStorageSummary(object project, object assetSizes) object (
+  return {}
+)
+def noStorageHold() object (
+  return {ok: true, reservations: []}
+)
+def storageHold(string userId, object changes, boolean enforce) object (
+  return {ok: true, reservations: []}
+)
+def storageHoldRelease(string userId, object hold) (
+  return
+)
+def storageSettle(string userId, object hold) (
+  return
+)
+def storageDetails(string username) object (
+  return {remaining: 0}
+)
+def storageFullResponse(*serve.Context c, object details, number neededBytes) (
+  c.json(413, {ok: false})
+)
+def roturStorageFullResponse(*serve.Context c, object refusal) (
+  c.json(413, {ok: false})
+)
+def storedProjectExtensions(object project) array (
+  return []
+)
+def storeProjectExtensions(string projectId, array previousExtensions, array extensions, object sources) boolean (
+  return true
+)
+def upsertIndexEntry(object project) boolean (
+  return true
+)
+string copyId = "copy"
+def generateId() string (
+  return copyId
+)
+def contextString(*serve.Context c, string key) string (
+  return ""
+)
+def contextBool(*serve.Context c, string key) boolean (
+  return false
+)
+def mistwarpBenefitsForUserId(string userId) object (
+  return {maxProjects: 100, storageBytes: 1000}
+)
+def mistwarpBenefitsForTier(string tier) object (
+  return {}
+)
+def discoverUserIdentityOutcome(string username) object (
+  return {}
+)
+def userIdForUsername(string username) string (
+  return ""
+)
+def vanityEligibility(object project) string (
+  return "unknown"
+)
+def orgAccess(string name, string expectedOrgId, *serve.Context c) string (
+  return "no"
+)
+def roturOrgSnapshot(string name) object (
+  return {}
+)
+def projectJsonIsGzip(object project) boolean (
+  return true
+)
+def isOrgOwned(object value) boolean (
+  return false
+)
+def isSafePathPart(string value) boolean (
+  return value != ""
+)
+def isValidMd5Ext(string name) boolean (
+  return true
+)
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+def serveBlobKey(*serve.Context c, string key) (
+  c.notFound(key)
+)
+def serveProjectJsonStorageKey(*serve.Context c, string key, boolean gzip) (
+  c.notFound(key)
+)
+def thumbnailPath(string id) string (
+  return work ++ id ++ ".png"
+)
+def loadReports() array (
+  return []
+)
+def deleteUnusedAssets(array candidates, array leavingIds) (
+  return
+)
+def stagingJsonPath(string id) string (
+  return stagingDir ++ id ++ ".json"
+)
+def r2PutEncoded(string key, byte[] body, string contentType, string contentEncoding) boolean (
+  return false
+)
+def stageR2Blob(string key, byte[] body, string contentType, string contentEncoding) boolean (
+  stored[key] = true
+  return true
+)
+def copyFileReplacing(string source, string target) boolean (
+  return false
+)
+def copyStoredProjectJsonToPath(object project, string outputPath) boolean (
+  return fs.writeFile(outputPath, "old project").isOk()
+)
+def copyProjectWorkspaceToPath(object project, string outputPath) boolean (
+  return false
+)
+def changeProject(string id, def(object) boolean change) ProjectChange (
+  return missingProject({missing: true})
+)
+
+import "../../projects/disclosure/disclosure.osl"
+import "../../storage/records/project_change.osl"
+import "../../storage/history_assets/holds.osl"
+import "./evidence.osl"
+import "../../projects/pages/snapshots.osl"
+import "../../projects/remixes/fork.osl"
+
+def copySource() object (
+  return forkProjectFor(loadProject("source").project.assert(object), "kid", "s1", mistwarpBenefitsForUserId("s1"), "Copy", "", true)
+)
+def filesOf(string id) boolean (
+  object project = loadProject(id).project.assert(object)
+  return stored[project.jsonKey.toStr()] == true and stored[project.workspaceKey.toStr()] == true
+)
+
+saveSource()
+saveSource()
+testing.assert(stored.len == 2 and filesOf("source"), "a save removes the files it replaced")
+
+saveDuring = "fork end"
+object copied = copySource()
+testing.assert(copied.ok == true and saves == 3 and filesOf("copy") and filesOf("source"), "a classroom copy keeps its project file when the source is saved before the copy is")
+testing.assert(stored["project-workspaces/2"] != true, "the replaced history leaves once the copy no longer reads it")
+
+saveDuring = "fork start"
+copied = copySource()
+testing.assert(copied.ok == true and saves == 4 and filesOf("copy") and copied.project.jsonKey == "project-json/3", "a source saved while its history is read is still copied")
+
+saveDuring = "evidence"
+sourceRead = false
+snapshotProjectEvidence("source")
+object evidence = loadEvidenceMeta("source")
+testing.assert(saves == 5 and evidence.evidenceJsonKey == "project-json/4" and stored["project-json/4"] == true, "report evidence keeps its project file when the project is saved meanwhile")
+testing.assert(filesOf("source") and stored["project-workspaces/4"] != true, "and the project itself moves on")
+
+object old = loadProject("source").project.assert(object)
+old.jsonKey = "projects/source.json"
+stored["projects/source.json"] = true
+void addProject(old)
+copyId = "first"
+testing.assert(copySource().ok == true and filesOf("first"), "a project with an old file name is copied")
+firstCopySaves = true
+copyId = "second"
+testing.assert(copySource().ok == true and filesOf("second"), "a second copy keeps the shared project file when the first copy is saved meanwhile")
+
+void fs.remove(projectsDir ++ "source.json")
+testing.assert(forkProjectFor({id: "source"}, "kid", "s1", mistwarpBenefitsForUserId("s1"), "Copy", "", true).code == "project_changed", "a source deleted meanwhile is not copied")
+
+testDb.close()
+void fs.remove(work)
