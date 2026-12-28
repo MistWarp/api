@@ -1,7 +1,6 @@
 export {
   handleBootstrapProjectHistory,
   handleCheckProjectAssets,
-  handleSetThumbnail,
   handleUploadProject
 }
 
@@ -66,12 +65,13 @@ def remixSyncAccessRefusal(*serve.Context c, object project, UploadRequest reque
 
 def handleUploadProject(*serve.Context c) (
   warmProjectOrgAccess(c.param("id"), c)
+  number seconds = existingAnimationSeconds(c)
   runLocked(projectSaveLock(c.param("id")), def() -> (
-    handleUploadProjectLocked(c)
+    handleUploadProjectLocked(c, seconds)
   ))
 )
 
-def handleUploadProjectLocked(*serve.Context c) (
+def handleUploadProjectLocked(*serve.Context c, number seconds) (
   object? loaded = loadRequestedProject(c)
   if loaded == null return
   object project = loaded
@@ -135,10 +135,7 @@ def handleUploadProjectLocked(*serve.Context c) (
     discardSavedUploadPart(token.toStr())
   )
   forgetHistoryReplacement(request.replaceApproval)
-  string poster = thumbnailPath(project.id.toStr())
-  if !fs.exists(poster ++ ".gif") or !thumbnails.CanPlay(poster, animationSeconds(project)) (
-    saveUploadThumbnail(c, project.id.toStr())
-  )
+  updateUploadThumbnail(c, project.id.toStr(), seconds)
   recordCreatingDay(contextString(c, "username"))
   settleSavedUpload(project, rollback, uploader)
   archive.discard()
@@ -181,72 +178,4 @@ def handleBootstrapProjectHistory(*serve.Context c) (
     head: projectGitHead(project), branch: project.gitBranch,
     remixBaseCommit: project.remixBaseCommit
   })
-)
-
-def handleSetThumbnail(*serve.Context c) (
-  warmProjectOrgAccess(c.param("id"), c)
-  auto res = loadProject(c.param("id"))
-  if !res.ok (
-    c.notFound("project not found")
-    return
-  )
-  object project = res.project.assert(object)
-  if !canEditProject(project, c) (
-    c.forbidden("not your project")
-    return
-  )
-
-  auto thumbResult = c.formFile("thumbnail")
-  if thumbResult.isErr() (
-    c.badRequest("missing thumbnail file")
-    return
-  )
-  object thumb = thumbResult.unwrap()
-  if thumb.size.toNum() > maxThumbBytes (
-    c.badRequest("thumbnail too large")
-    return
-  )
-  string path = thumbnailPath(project.id.toStr())
-  byte[] data = thumb.data.assert(byte[])
-  number seconds = if thumbnails.IsGIF(data) then animationSeconds(project) else 0
-  runLocked(projectSaveLock(project.id.toStr()), def() -> (
-    saveProjectThumbnail(c, project.owner.toStr(), path, data, seconds)
-  ))
-)
-
-def saveProjectThumbnail(*serve.Context c, string owner, string path, byte[] data, number seconds) (
-  object? loaded = loadRequestedProject(c)
-  if loaded == null return
-  object project = loaded
-  if project.owner.toStr() != owner or !canEditProject(project, c) (
-    c.forbidden("not your project")
-    return
-  )
-  if thumbnails.UnsupportedMotion(data) (
-    c.badRequest("Use GIF for an animated thumbnail.")
-    return
-  )
-  if thumbnails.IsGIF(data) (
-    string outcome = thumbnails.SaveGIF(path, data, seconds)
-    if outcome != "" (
-      c.badRequest(outcome)
-      return
-    )
-  ) else if fs.writeFileBytes(path, data).isOk() (
-    void fs.remove(path ++ ".gif")
-  ) else (
-    c.internalError("thumbnail save failed")
-    return
-  )
-  ProjectChange saved = changeProject(project.id.toStr(), markProjectEdited)
-  if refused(c, changeRefusal(saved)) return
-  project = saved.project
-  upsertIndexEntry(project)
-  thread.new(warmShareCard, project.id.toStr())
-  c.json(200, {ok: true, thumbUrl: viewerThumbUrlFor(project)})
-)
-
-def markProjectEdited(object project) boolean (
-  project.edited = timestamp
-  return true
 )
