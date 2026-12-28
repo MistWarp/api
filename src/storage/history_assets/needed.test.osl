@@ -12,6 +12,7 @@ import "../blobs/addressing.osl"
 import "../player_sounds/policy.osl"
 import "./holds.osl"
 import "./records.osl"
+import "./unfinished.osl"
 import "./needed.osl"
 
 string work = "/tmp/mistwarp-needed-test-" ++ timestamp.toStr() ++ "/"
@@ -59,10 +60,14 @@ def assetObjectKey(string name) string (
   return "assets/" ++ name
 )
 boolean removable = true
+string stopAt = ""
 def isSafeBlobKey(string key) boolean (
   return key != "assets/unsafe"
 )
 def r2Remove(string key) boolean (
+  if stopAt != "" and key.endsWith(stopAt) (
+    throw "the server stopped"
+  )
   if !removable (
     return false
   )
@@ -83,12 +88,22 @@ def loadPlayerSounds() object (
   )
   return {copies: playerCopies}
 )
-def forgetPlayerSounds(array assets) (
+boolean soundsWritable = true
+def forgetPlayerSounds(array assets) boolean (
+  if !soundsWritable (
+    return false
+  )
   for i assets.len (
     playerCopies.delete(assets[i].toStr().replace(".wav", ""))
   )
+  return true
 )
+string unreadableOnce = ""
 def readFile(string path) object (
+  if path == unreadableOnce (
+    unreadableOnce = ""
+    return {ok: false}
+  )
   if !fs.exists(path) (
     return {ok: false}
   )
@@ -98,7 +113,12 @@ def readFile(string path) object (
 def writeFile(string path, object data) boolean (
   return fs.writeFile(path, json.stringify(data)).isOk()
 )
+number refusals = 0
 def replaceDamagedFile(string path, object data) boolean (
+  if refusals > 0 (
+    refusals -= 1
+    return false
+  )
   return writeFile(path, data)
 )
 array removedKeys = []
@@ -287,8 +307,31 @@ testing.assert(deletedFrom(sharedCopy, []).len == 0 and waitingAssets().len == 2
 soundsReadable = true
 retryAssetCleanup()
 testing.assert(removed == ["old.svg"] and waitingAssets().len == 0, "then only what no sound uses leaves")
-void writeFile(projectsDir ++ "p5.json", {id: "p5", historyAssets: ["c" * 32 ++ ".ogg"]})
+void writeFile(projectsDir ++ "p5.json", {id: "p5", jsonKey: "older", assets: [], historyAssets: ["c" * 32 ++ ".ogg"]})
 testing.equal(deletedFrom(["c" * 32 ++ ".ogg"], []), [], "a replaced copy an older version uses stays")
+testing.assert(!fs.exists(cleanupFile), "because every record was read, not because one could not be")
+
+playerCopies = {"song": "copy"}
+soundsWritable = false
+testing.equal(deletedFrom(["song.wav"], []), [], "a sound stays while the list of copies can't be saved")
+testing.assert(playerCopies.len == 1 and waitingAssets().len == 2, "with its copy, and both are remembered")
+soundsWritable = true
+stopAt = "copy.ogg"
+testing.assert(try(retryAssetCleanup()).isErr() and playerCopies.len == 0, "a copy leaves the list before any file goes")
+array left = waitingAssets()
+testing.assert(left.contains("copy.ogg") and !held("copy.ogg"), "a file is remembered until it is gone, even if the server stops")
+stopAt = ""
+removed = []
+retryAssetCleanup()
+testing.assert(removed.contains("copy.ogg") and !fs.exists(cleanupFile), "and goes with the next cleanup")
+testing.equal(deletedFrom(["live.svg"], []), [], "a file still in use stays")
+testing.assert(!fs.exists(cleanupFile), "and is not remembered")
+refusals = 1
+cleanUpLater(["later.svg"])
+testing.equal(waitingAssets(), ["later.svg"], "a file is noted even if the first save is refused")
+unreadableOnce = cleanupFile
+testing.equal(claimUnusedAssets(["live.svg"], [], {}), [], "a file in use is not claimed")
+testing.equal(waitingAssets(), ["later.svg"], "files that were not checked stay noted")
 
 testDb.close()
 void fs.remove(work)
