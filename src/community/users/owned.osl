@@ -5,25 +5,8 @@ export {
 }
 
 def sortProjectsByEditedDesc(array items) array (
-  array sorted = []
-  for i items.len (
-    object current = items[i].assert(object)
-    number currentEdited = current.edited.toNum()
-    boolean inserted = false
-    array next = []
-    for j sorted.len (
-      object other = sorted[j].assert(object)
-      if !inserted and currentEdited > other.edited.toNum() (
-        next.append(current)
-        inserted = true
-      )
-      next.append(other)
-    )
-    if !inserted (
-      next.append(current)
-    )
-    sorted = next
-  )
+  array sorted = items
+  sorted.sortBy("edited", "descending")
   return sorted
 )
 
@@ -39,7 +22,9 @@ def ownerIndexEntries(string owner, boolean includeUnshared) array (
       string pid = entry.id.toStr()
       if !seen.contains(pid) (
         seen[pid] = true
-        stored.append(entry)
+        if entry.shared == true or includeUnshared (
+          stored.append(entry)
+        )
       )
     )
   )
@@ -59,23 +44,51 @@ def ownerIndexEntries(string owner, boolean includeUnshared) array (
       )
       if !seen.contains(pid) (
         seen[pid] = true
-        stored.append(entry)
+        if entry.shared == true or includeUnshared (
+          stored.append(entry)
+        )
       )
     )
   )
-  array sorted = sortProjectsByEditedDesc(stored)
-  array entries = []
-  for i sorted.len (
-    object entry = sorted[i].assert(object)
-    if entry.shared == true or includeUnshared (
-      entries.append(entry)
-    )
-  )
-  return entries
+  return sortProjectsByEditedDesc(stored)
 )
 
 def ownerIndexCount(string owner, boolean includeUnshared) number (
-  return ownerIndexEntries(owner, includeUnshared).len
+  string ownerKey = normalizeUsername(owner)
+  string ownerId = userIdForUsername(owner)
+  string[boolean] seen = {}
+  number total = 0
+  if ownerId != "" (
+    array idMatches = docsByField(communityDb, "project_search", "ownerId", ownerId, "", -1)
+    for i idMatches.len (
+      object entry = idMatches[i].assert(object)
+      string pid = entry.id.toStr()
+      if !seen.contains(pid) (
+        seen[pid] = true
+        if entry.shared == true or includeUnshared (
+          total += 1
+        )
+      )
+    )
+  )
+  if ownerKey != "" (
+    array keyMatches = docsByField(communityDb, "project_search", "ownerKey", ownerKey, "", -1)
+    for i keyMatches.len (
+      object entry = keyMatches[i].assert(object)
+      string pid = entry.id.toStr()
+      boolean orgEntry = (entry.ownerType ?? "").toStr() == "org"
+      if orgEntry and (ownerId == "" or (entry.ownerId ?? "").toStr() != ownerId) (
+        continue
+      )
+      if !seen.contains(pid) (
+        seen[pid] = true
+        if entry.shared == true or includeUnshared (
+          total += 1
+        )
+      )
+    )
+  )
+  return total
 )
 
 def ownerIndexPage(string owner, boolean includeUnshared, number offset, number limit) array (

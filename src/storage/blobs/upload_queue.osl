@@ -271,18 +271,45 @@ def flushR2UploadQueue() (
   replaceFile(r2UploadQueueFile, {items: remaining ++ postponed})
 )
 
-def removeQueuedR2UploadLocked(string key) boolean (
+def unUploadedQueuedKeysLocked(array items) string[boolean] (
+  string[boolean] pending = {}
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if (item.uploaded ?? false) != true (
+      pending[(item.key ?? "").toStr()] = true
+    )
+  )
+  return pending
+)
+
+def removeQueuedR2UploadsLocked(string[boolean] drop) boolean (
+  if drop.len == 0 (
+    return true
+  )
   object queueResult = readR2UploadQueue()
   if !queueResult.ok (
     return false
   )
   array items = queueResult.items.assert(array)
   array remaining = []
+  boolean changed = false
   for i items.len (
     object item = items[i].assertElse(object, {})
-    if item.key.toStr() != key (
+    if drop.contains((item.key ?? "").toStr()) (
+      changed = true
+    ) else (
       remaining.append(item)
     )
   )
+  if !changed (
+    return true
+  )
+  pendingR2UploadKeysCache.delete("keys")
   return replaceFile(r2UploadQueueFile, {items: remaining})
+)
+
+def removeQueuedR2UploadLocked(string key) boolean (
+  string[boolean] drop = {}
+  drop[key] = true
+  return removeQueuedR2UploadsLocked(drop)
 )

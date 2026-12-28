@@ -45,20 +45,54 @@ def recordR2Stored(object item) (
   storedAssetSizesCache.delete("sizes")
 )
 
-def recordR2Removed(string key) (
+def recordR2RemovedBatch(array keys) (
+  if keys.len == 0 (
+    return
+  )
   sync.lock("r2-storage-index")
   defer sync.unlock("r2-storage-index")
   auto loaded = readFile(r2StorageIndexFile)
-  if loaded.ok (
-    object data = loaded.data.assertElse(object, {})
-    if data.contains("objects") (
-      object objects = data.objects.assertElse(object, {})
+  if !loaded.ok (
+    return
+  )
+  object data = loaded.data.assertElse(object, {})
+  if !data.contains("objects") (
+    return
+  )
+  object objects = data.objects.assertElse(object, {})
+  boolean changed = false
+  for i keys.len (
+    string key = keys[i].toStr()
+    if objects.contains(key) (
       objects.delete(key)
-      data.objects = objects
-      replaceFile(r2StorageIndexFile, data)
-      storedAssetSizesCache.delete("sizes")
+      changed = true
     )
   )
+  if changed (
+    data.objects = objects
+    replaceFile(r2StorageIndexFile, data)
+    storedAssetSizesCache.delete("sizes")
+  )
+)
+
+def recordR2Removed(string key) (
+  recordR2RemovedBatch([key])
+)
+
+def r2StoredObjectsSnapshot() string[boolean] (
+  sync.lock("r2-storage-index")
+  defer sync.unlock("r2-storage-index")
+  string[boolean] keys = {}
+  auto loaded = readFile(r2StorageIndexFile)
+  if !loaded.ok (
+    return keys
+  )
+  object objects = (loaded.data.assertElse(object, {}).objects ?? {}).assertElse(object, {})
+  array names = objects.getKeys()
+  for i names.len (
+    keys[names[i].toStr()] = true
+  )
+  return keys
 )
 
 def r2StoredSize(string key) number (

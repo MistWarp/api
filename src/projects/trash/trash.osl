@@ -64,7 +64,6 @@ def canManageTrashedProject(object project,*serve.Context c) boolean (
 )
 
 def handleGetMyTrash(*serve.Context c) (
-  purgeExpiredTrash()
   array projects = []
   string userId = contextString(c, "userId")
   string username = contextString(c, "username")
@@ -72,18 +71,21 @@ def handleGetMyTrash(*serve.Context c) (
   for i files.len (
     string file = files[i].toStr()
     if file.endsWith(".json") (
-      auto res = readFile(trashDir ++ file)
-      if res.ok (
-        object project = res.data.assert(object)
-        string ownerId = (project.ownerId ?? "").toStr()
-        if identityMatches(ownerId, project.owner.toStr(), userId, username) or orgContentPublisherAccess(project, c) == "yes" (
+      object meta = trashedProjectMeta(file)
+      if meta.len > 0 (
+        if meta.purgeAt.toNum() > 0 and meta.purgeAt.toNum() <= timestamp (
+          void purgeTrashedProject(meta.id.toStr(), recoveryEnded)
+          continue
+        )
+        string ownerId = (meta.ownerId ?? "").toStr()
+        if identityMatches(ownerId, meta.owner.toStr(), userId, username) or orgContentPublisherAccess(meta, c) == "yes" (
           projects.append({
-            id: project.id,
-            title: project.title,
-            deletedAt: project.deletedAt,
-            purgeAt: project.purgeAt,
-            recoveryDays: project.recoveryDays,
-            thumbUrl: keyedThumbUrlFor(project)
+            id: meta.id,
+            title: meta.title,
+            deletedAt: meta.deletedAt,
+            purgeAt: meta.purgeAt,
+            recoveryDays: meta.recoveryDays,
+            thumbUrl: keyedThumbUrlFor(meta)
           })
         )
       )

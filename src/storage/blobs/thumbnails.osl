@@ -133,14 +133,53 @@ def keyedThumbUrlFor(object project) string (
   return appURL ++ "/thumbnails/" ++ id ++ ".png?v=" ++ project.edited.toStr() ++ motionFlag(id) ++ "&k=" ++ thumbnailKey(thumbnailSecret, id, projectViewKey(project))
 )
 
+*cache.Cache thumbViewKeyCache = cache.new({capacity: 100000, ttl: 600000})
+
+def cachedProjectViewKey(string id) string (
+  string path = projectsDir ++ id ++ ".json"
+  if !fs.exists(path) (
+    thumbViewKeyCache.delete(path)
+    return ""
+  )
+  object stat = fs.stat(path)
+  string stamp = (stat.modTime ?? 0).toStr() ++ ":" ++ (stat.size ?? 0).toStr()
+  if thumbViewKeyCache.has(path) (
+    object cached = thumbViewKeyCache.get(path).assertElse(object, {})
+    if (cached.stamp ?? "").toStr() == stamp (
+      return (cached.viewKey ?? "").toStr()
+    )
+  )
+  auto loaded = loadProject(id)
+  if !loaded.ok (
+    return ""
+  )
+  string vk = projectViewKey(loaded.project.assert(object))
+  thumbViewKeyCache.set(path, {stamp: stamp, viewKey: vk})
+  return vk
+)
+
 def viewerThumbEntries(array entries) array (
   array out = []
   for i entries.len (
     object entry = entries[i].assertElse(object, {})
-    auto loaded = {ok: false}
-    if !thumbnailIsPublic(projectVisibility(entry), false) (
-      loaded = loadProject(entry.id.toStr())
+    if thumbnailIsPublic(projectVisibility(entry), false) (
+      out.append(entry)
+      continue
     )
+    string id = (entry.id ?? "").toStr()
+    if fs.exists(thumbnailPath(id)) (
+      string vk = cachedProjectViewKey(id)
+      if vk != "" (
+        object keyed = entry.clone()
+        keyed.thumbUrl = appURL ++ "/thumbnails/" ++ id ++ ".png?v=" ++ (entry.edited ?? 0).toStr() ++ motionFlag(id) ++ "&k=" ++ thumbnailKey(thumbnailSecret, id, vk)
+        out.append(keyed)
+        continue
+      )
+    ) else if (entry.remixParent ?? "").toStr() == "" (
+      out.append(entry)
+      continue
+    )
+    auto loaded = loadProject(id)
     if loaded.ok (
       object keyed = entry.clone()
       keyed.thumbUrl = viewerThumbUrlFor(loaded.project.assert(object))

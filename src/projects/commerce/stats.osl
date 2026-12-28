@@ -38,10 +38,45 @@ def mergeDayHistory(object into, object from) (
   )
 )
 
+*cache.Cache projectStatsSummaryCache = cache.new({capacity: 100000, ttl: 600000})
+
+def projectStatsSummary(string id) object (
+  string path = projectsDir ++ id ++ ".json"
+  if !fs.exists(path) (
+    projectStatsSummaryCache.delete(path)
+    return {}
+  )
+  object stat = fs.stat(path)
+  string stamp = (stat.modTime ?? 0).toStr() ++ ":" ++ (stat.size ?? 0).toStr()
+  if projectStatsSummaryCache.has(path) (
+    object cached = projectStatsSummaryCache.get(path).assertElse(object, {})
+    if (cached.stamp ?? "").toStr() == stamp (
+      return cached
+    )
+  )
+  auto res = loadProject(id)
+  if !res.ok (
+    return {}
+  )
+  object p = res.project.assert(object)
+  object summary = {
+    stamp: stamp,
+    isPublic: projectVisibility(p) == "public",
+    views: p.views.toNum(),
+    hearts: p.loves.assert(array).len,
+    revenue: projectRevenue(p),
+    buyers: projectBuyers(p).len,
+    viewHistory: if p.contains("viewHistory") and p.viewHistory != null then p.viewHistory.assert(object) else {},
+    saleHistory: if p.contains("saleHistory") and p.saleHistory != null then p.saleHistory.assert(object) else {}
+  }
+  projectStatsSummaryCache.set(path, summary)
+  return summary
+)
+
 def handleGetMyStats(*serve.Context c) (
   string owner = normalizeUsername(contextString(c, "username"))
   number analyticsDays = mistwarpBenefitsForUserId(contextString(c, "userId")).analyticsDays.toNum()
-  array projects = projectSearchDocs.where("ownerKey", "==", owner).all()
+  array projects = docsByField(communityDb, "project_search", "ownerKey", owner, "", -1)
   number today = (timestamp / 86400000).toInt()
 
   number totalViews = 0
@@ -55,22 +90,23 @@ def handleGetMyStats(*serve.Context c) (
 
   for i projects.len (
     object entry = projects[i].assert(object)
-    auto res = loadProject(entry.id.toStr())
-    if res.ok (
-      object p = res.project.assert(object)
+    object s = projectStatsSummary(entry.id.toStr())
+    if s.len > 0 (
       projectCount += 1
-      if projectVisibility(p) == "public" (
+      if s.isPublic == true (
         sharedCount += 1
       )
-      totalViews += p.views.toNum()
-      totalHearts += p.loves.assert(array).len
-      totalRevenue += projectRevenue(p)
-      totalBuyers += projectBuyers(p).len
-      if p.contains("viewHistory") and p.viewHistory != null (
-        mergeDayHistory(viewHistory, p.viewHistory.assert(object))
+      totalViews += s.views.toNum()
+      totalHearts += s.hearts.toNum()
+      totalRevenue += s.revenue.toNum()
+      totalBuyers += s.buyers.toNum()
+      object vh = s.viewHistory.assertElse(object, {})
+      if vh.len > 0 (
+        mergeDayHistory(viewHistory, vh)
       )
-      if p.contains("saleHistory") and p.saleHistory != null (
-        mergeDayHistory(saleHistory, p.saleHistory.assert(object))
+      object sh = s.saleHistory.assertElse(object, {})
+      if sh.len > 0 (
+        mergeDayHistory(saleHistory, sh)
       )
     )
   )
