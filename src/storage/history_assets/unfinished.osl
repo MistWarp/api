@@ -1,5 +1,6 @@
 export {
-  cleanUpLater
+  cleanUpLater,
+  finishCleanup
 }
 
 string unfinishedAssetCleanupFile = "data/unfinished-asset-cleanup.json"
@@ -12,7 +13,7 @@ def unfinishedAssetCleanup() array (
   return (loaded.data.assert(object).assets ?? []).assertElse(array, [])
 )
 
-def noteCleanupLocked(array names) (
+def noteCleanupLocked(array names) boolean (
   for attempt 2 (
     object waiting = {}
     boolean added = false
@@ -25,10 +26,11 @@ def noteCleanupLocked(array names) (
       waiting[names[i].toStr()] = true
     )
     if !added or replaceDamagedFile(unfinishedAssetCleanupFile, {assets: waiting.getKeys()}) (
-      return
+      return true
     )
   )
   log "WARNING: could not note " ++ names.len.toStr() ++ " assets to clean up later"
+  return false
 )
 
 def settleCleanupLocked(array checked, array waiting) (
@@ -44,16 +46,16 @@ def settleCleanupLocked(array checked, array waiting) (
     )
   )
   if left.len > 0 and !replaceDamagedFile(unfinishedAssetCleanupFile, {assets: left}) (
-    noteCleanupLocked(left)
+    void noteCleanupLocked(left)
   ) else if left.len == 0 and noted.len > 0 (
     void fs.remove(unfinishedAssetCleanupFile)
   )
 )
 
-def cleanUpLater(array names) (
+def cleanUpLater(array names) boolean (
   sync.lock("asset-references")
   defer sync.unlock("asset-references")
-  noteCleanupLocked(names)
+  return noteCleanupLocked(names)
 )
 
 def finishCleanup(array finished) (

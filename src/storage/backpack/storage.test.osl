@@ -28,7 +28,11 @@ def readFile(string path) object (
   )
   return {ok: false}
 )
+string refusedSave = ""
 def writeFile(string path, object data) boolean (
+  if refusedSave != "" and path.contains(refusedSave) (
+    return false
+  )
   written[path] = data
   return true
 )
@@ -59,7 +63,13 @@ def usesRoturStorage(string userId) boolean (
 def storageDetails(string username) object (
   return {used: 0, pending: 0, limit: 1000000}
 )
+string refusedPut = ""
+array putKeys = []
 def r2Put(string key, any body, string contentType) boolean (
+  if refusedPut != "" and key.contains(refusedPut) (
+    return false
+  )
+  putKeys.append(key)
   return true
 )
 
@@ -75,11 +85,13 @@ def paginate(array items, number offset, number limit) array (
 def publicUrl(string key) string (
   return ""
 )
+array removedKeys = []
 def r2Remove(string key) boolean (
-  return false
+  removedKeys.append(key)
+  return true
 )
 def randomString(number length) string (
-  return ""
+  return "r" * length
 )
 def requestJSON(*serve.Context c) object (
   return {}
@@ -159,5 +171,23 @@ testing.assert(lockIsFree("upload-quota-sam") and lockIsFree(backpackLock), "the
 failing = false
 number addedStatus = requests.post(base ++ "/backpack", formOptions).unwrapOr({status: 0}).status.toNum()
 testing.assert(addedStatus == 200 and loadBackpackItems("u_sam").len == 1 and lockIsFree("upload-quota-sam") and lockIsFree(backpackLock), "items can be added again after a failure")
+
+def addFails() boolean (
+  removedKeys = []
+  putKeys = []
+  number status = requests.post(base ++ "/backpack", formOptions).unwrapOr({status: 0}).status.toNum()
+  return status == 500 and loadBackpackItems("u_sam").len == 1 and lockIsFree(backpackLock)
+)
+string body = "backpack/" ++ ("r" * 32) ++ "/body.svg"
+written = {}
+void saveBackpackItems("u_sam", [{id: "b1", type: "costume", name: "Cat", bodyKey: "backpack/x/body.svg", bodyBytes: 5, thumbnailKey: "", thumbnailBytes: 0}])
+refusedPut = "body"
+testing.assert(addFails() and putKeys.len == 0 and removedKeys == [body], "a file that may have been stored is removed: " ++ removedKeys.join(", "))
+refusedPut = ""
+refusedSave = backpackUserKey("u_sam") ++ ".json"
+testing.assert(addFails() and putKeys == [body] and removedKeys == [body], "an item that can't be listed takes its files with it")
+refusedSave = "removed/"
+testing.assert(addFails() and putKeys.len == 0, "nothing is stored before it is noted")
+refusedSave = ""
 
 void fs.remove(backpackDir)
