@@ -97,16 +97,58 @@ func centralDirectoryIsConsistent(data []byte, maxFiles uint64) (uint64, bool) {
 	return entries, position == directoryEnd && counted == entries
 }
 
-func ValidateZipArchive(data []byte, maxCompressedBytes, maxExpandedBytes, maxFiles float64, readContents bool) bool {
-	if len(data) < 22 || int64(len(data)) > int64(maxCompressedBytes) {
-		return false
+func centralDirectoryIsConsistentAt(reader io.ReaderAt, totalSize int64, maxFiles uint64) (uint64, bool) {
+	if totalSize < 22 {
+		return 0, false
 	}
-	entries, ok := centralDirectoryIsConsistent(data, uint64(maxFiles))
-	if !ok {
-		return false
+	tailSize := min(totalSize, int64(22+65535))
+	tailOffset := totalSize - tailSize
+	tail := make([]byte, tailSize)
+	if _, err := reader.ReadAt(tail, tailOffset); err != nil {
+		return 0, false
 	}
-	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil || len(reader.File) != int(entries) {
+	eocd := -1
+	for offset := len(tail) - 22; offset >= 0; offset-- {
+		if tail[offset] == 0x50 && tail[offset+1] == 0x4b && tail[offset+2] == 0x05 && tail[offset+3] == 0x06 && offset+22+int(read16(tail, offset+20)) == len(tail) {
+			eocd = offset
+			break
+		}
+	}
+	if eocd < 0 || read16(tail, eocd+4) != 0 || read16(tail, eocd+6) != 0 {
+		return 0, false
+	}
+	entries := read16(tail, eocd+10)
+	if entries == 0 || entries == 65535 || read16(tail, eocd+8) != entries || entries > maxFiles {
+		return 0, false
+	}
+	directorySize := read32(tail, eocd+12)
+	directoryOffset := read32(tail, eocd+16)
+	eocdAbs := uint64(tailOffset) + uint64(eocd)
+	if directoryOffset+directorySize != eocdAbs || directoryOffset > uint64(totalSize) || directorySize > uint64(totalSize) {
+		return 0, false
+	}
+	directory := make([]byte, directorySize)
+	if _, err := reader.ReadAt(directory, int64(directoryOffset)); err != nil {
+		return 0, false
+	}
+	position := 0
+	directoryEnd := len(directory)
+	counted := uint64(0)
+	for position < directoryEnd {
+		if position+46 > directoryEnd || directory[position] != 0x50 || directory[position+1] != 0x4b || directory[position+2] != 0x01 || directory[position+3] != 0x02 {
+			return 0, false
+		}
+		position += 46 + int(read16(directory, position+28)) + int(read16(directory, position+30)) + int(read16(directory, position+32))
+		counted++
+		if position > directoryEnd || counted > maxFiles {
+			return 0, false
+		}
+	}
+	return entries, position == directoryEnd && counted == entries
+}
+
+func validateZipReader(reader *zip.Reader, entries uint64, maxExpandedBytes float64, readContents bool) bool {
+	if len(reader.File) != int(entries) {
 		return false
 	}
 	tracker := newEntryTracker()
@@ -151,6 +193,42 @@ func ValidateZipArchive(data []byte, maxCompressedBytes, maxExpandedBytes, maxFi
 		actualBytes += uint64(copied)
 	}
 	return !readContents || actualBytes == declaredBytes
+}
+
+func ValidateZipArchive(data []byte, maxCompressedBytes, maxExpandedBytes, maxFiles float64, readContents bool) bool {
+	if len(data) < 22 || int64(len(data)) > int64(maxCompressedBytes) {
+		return false
+	}
+	entries, ok := centralDirectoryIsConsistent(data, uint64(maxFiles))
+	if !ok {
+		return false
+	}
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return false
+	}
+	return validateZipReader(reader, entries, maxExpandedBytes, readContents)
+}
+
+func ValidateZipFile(path string, maxCompressedBytes, maxExpandedBytes, maxFiles float64, readContents bool) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() < 22 || info.Size() > int64(maxCompressedBytes) {
+		return false
+	}
+	entries, ok := centralDirectoryIsConsistentAt(file, info.Size(), uint64(maxFiles))
+	if !ok {
+		return false
+	}
+	reader, err := zip.NewReader(file, info.Size())
+	if err != nil {
+		return false
+	}
+	return validateZipReader(reader, entries, maxExpandedBytes, readContents)
 }
 
 type archiveMerger struct {

@@ -13,11 +13,11 @@ def projectOwnerId(object project) string (
 )
 
 def storedProjectSummary(string path, object assetSizes) object (
-  if !fs.exists(path) (
+  string stamp = storagefs.FileStamp(path)
+  if stamp == "" (
+    projectStorageSummaries.delete(path)
     return {}
   )
-  object stat = fs.stat(path)
-  string stamp = (stat.modTime ?? 0).toStr() ++ ":" ++ (stat.size ?? 0).toStr()
   if projectStorageSummaries.has(path) (
     object cached = projectStorageSummaries.get(path).assertElse(object, {})
     if (cached.stamp ?? "").toStr() == stamp (
@@ -51,8 +51,7 @@ def storedFor(object stored, string userId, string username) boolean (
   return username != "" and normalizeUsername((stored.owner ?? "").toStr()) == normalizeUsername(username)
 )
 
-def addReleaseBlobs(string projectId, object summary) object (
-  array releases = releaseDocs.where("projectId", "==", projectId).all()
+def addReleaseListBlobs(array releases, object summary) object (
   for i releases.len (
     object release = releases[i].assertElse(object, {})
     string key = (release.jsonKey ?? "").toStr()
@@ -66,6 +65,28 @@ def addReleaseBlobs(string projectId, object summary) object (
     )
   )
   return summary
+)
+
+def addReleaseBlobs(string projectId, object summary) object (
+  return addReleaseListBlobs(releaseDocs.where("projectId", "==", projectId).all(), summary)
+)
+
+def releasesByProjectMap() object (
+  object grouped = {}
+  array all = releaseDocs.all()
+  for i all.len (
+    object release = all[i].assertElse(object, {})
+    string pid = (release.projectId ?? "").toStr()
+    if pid != "" (
+      if !grouped.contains(pid) (
+        grouped[pid] = []
+      )
+      array list = grouped[pid].assert(array)
+      list.append(release)
+      grouped[pid] = list
+    )
+  )
+  return grouped
 )
 
 def releaseJsonBytes(object release, object summary) number (
@@ -115,9 +136,14 @@ def ownerStorageTotals(string userId, object changes) object (
   for id of swapped (
     byId[id] = swapped[id]
   )
+  object releasesMap = releasesByProjectMap()
   array summaries = []
   for id of byId (
-    summaries.append(addReleaseBlobs(id, byId[id].assertElse(object, {})))
+    object summary = byId[id].assertElse(object, {})
+    if releasesMap.contains(id) (
+      summary = addReleaseListBlobs(releasesMap[id].assert(array), summary)
+    )
+    summaries.append(summary)
   )
   array backpack = loadBackpackItems(userId)
   backpack ++= (changes.backpack ?? []).assertElse(array, [])

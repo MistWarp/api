@@ -107,23 +107,40 @@ def handleGetSpace(*serve.Context c) (
 
 def handleMySpaces(*serve.Context c) (
   string userKey = normalizeUsername(contextString(c, "username"))
-  array memberships = spaceMemberDocs.where("userKey", "==", userKey).all()
+  string userId = contextString(c, "userId")
   array stored = []
   object seen = {}
-  for i memberships.len (
-    object membership = memberships[i].assert(object)
-    object space = (spaceDocs.findById(membership.spaceId.toStr()).unwrap() ?? {})
-    if space.len > 0 (
-      seen[space["_id"].toStr()] = true
-      stored.append(space)
+  if contextBool(c, "isAdmin") (
+    stored = spaceDocs.all()
+  ) else (
+    array memberships = spaceMemberDocs.where("userKey", "==", userKey).all()
+    for i memberships.len (
+      object membership = memberships[i].assert(object)
+      object space = (spaceDocs.findById(membership.spaceId.toStr()).unwrap() ?? {})
+      if space.len > 0 (
+        string spaceId = space["_id"].toStr()
+        if !seen.contains(spaceId) (
+          seen[spaceId] = true
+          stored.append(space)
+        )
+      )
     )
-  )
-  array orgSpaces = docsByField(communityDb, "spaces", "ownerType", "org", "", -1)
-  for i orgSpaces.len (
-    object space = orgSpaces[i].assert(object)
-    string spaceId = space["_id"].toStr()
-    if !seen.contains(spaceId) (
-      if isSpaceOwner(space, c) (
+    if userId != "" (
+      array ownedById = docsByField(communityDb, "spaces", "ownerId", userId, "", -1)
+      for i ownedById.len (
+        object space = ownedById[i].assert(object)
+        string spaceId = space["_id"].toStr()
+        if !seen.contains(spaceId) and isSpaceOwner(space, c) (
+          seen[spaceId] = true
+          stored.append(space)
+        )
+      )
+    )
+    array orgSpaces = docsByField(communityDb, "spaces", "ownerType", "org", "", -1)
+    for i orgSpaces.len (
+      object space = orgSpaces[i].assert(object)
+      string spaceId = space["_id"].toStr()
+      if !seen.contains(spaceId) and isSpaceOwner(space, c) (
         seen[spaceId] = true
         stored.append(space)
       )

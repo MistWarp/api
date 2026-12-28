@@ -5,8 +5,8 @@ export {
   projectHasStoredContent
 }
 
-def writeGeneratedHistoryArchive(string projectJsonPath, string assetsPath, string outputPath, string projectId, string owner, number createdAt, string parentArchivePath, string parentHead, string parentId) string (
-  return gitinspection.GenerateHistoryArchiveJSON(projectJsonPath, assetsPath, outputPath, projectId, owner, createdAt, parentArchivePath, parentHead, parentId)
+def writeGeneratedHistoryArchiveWithDirs(string projectJsonPath, array assetNames, string assetDirs, string outputPath, string projectId, string owner, number createdAt, string parentArchivePath, string parentHead, string parentId) string (
+  return gitinspection.GenerateHistoryArchiveWithDirsJSON(projectJsonPath, json.stringify(assetNames), assetDirs, outputPath, projectId, owner, createdAt, parentArchivePath, parentHead, parentId)
 )
 
 def projectHasStoredContent(object project) boolean (
@@ -20,33 +20,6 @@ def projectHistorySourceVersion(object project) string (
   return project.jsonKey.toStr() ++ "\n" ++ project.lastUploadAt.toStr() ++ "\n" ++ project.pendingJson.toStr() ++ "\n" ++ project.remixParent.toStr() ++ "\n" ++ project.remixBaseCommit.toStr() ++ "\n" ++ project.edited.toStr() ++ "\n" ++ json.stringify(assets)
 )
 
-def copyHistoryProjectJsonToPath(object project, string outputPath) boolean (
-  if project.contains("pendingJson") and project.pendingJson == true (
-    return copyStoredProjectJsonToPath(project, outputPath)
-  )
-  string cacheDir = tmpDir ++ "history-migration-json/"
-  string cachePath = cacheDir ++ project.jsonKey.toStr().hashSHA256() ++ ".json.gz"
-  string lockName = "history-migration-json-" ++ project.jsonKey.toStr().hashSHA256()
-  sync.lock(lockName)
-  defer sync.unlock(lockName)
-  void fs.mkdir(cacheDir, {recursive: true})
-  boolean ready = fs.exists(cachePath) or copyStoredProjectJsonToPath(project, cachePath)
-  boolean copied = ready and copyFileReplacing(cachePath, outputPath)
-  return copied
-)
-
-def copyHistoryAssetToPath(string name, string outputPath) boolean (
-  string cacheDir = tmpDir ++ "history-migration-assets/"
-  string cachePath = cacheDir ++ name
-  string lockName = "history-migration-asset-" ++ name
-  sync.lock(lockName)
-  defer sync.unlock(lockName)
-  void fs.mkdir(cacheDir, {recursive: true})
-  boolean ready = fs.exists(cachePath) or copyStorageKeyToPath(assetObjectKey(name), cachePath)
-  boolean copied = ready and copyFileReplacing(cachePath, outputPath)
-  return copied
-)
-
 def generateProjectHistory(object project, string parentPath, string parentHead, boolean allowMissingAssets) object (
   string id = project.id.toStr()
   string sourceVersion = projectHistorySourceVersion(project)
@@ -54,34 +27,55 @@ def generateProjectHistory(object project, string parentPath, string parentHead,
   string jsonPath = tmpDir ++ workId ++ ".json.gz"
   string assetsPath = tmpDir ++ workId ++ ".assets"
   string workspacePath = tmpDir ++ workId ++ ".mwp"
-  void fs.mkdir(assetsPath, {recursive: true})
-  if !copyHistoryProjectJsonToPath(project, jsonPath) (
-    void fs.remove(assetsPath)
+  if !copyStoredProjectJsonToPath(project, jsonPath) (
     return {ok: false, error: "could not read project JSON"}
   )
   array assets = if project.contains("assets") then project.assets.assertElse(array, []) else []
+  array validAssets = []
   boolean assetsReady = true
   number missingAssets = 0
+  boolean madeAssetsDir = false
   for i assets.len (
     string name = assets[i].toStr()
     if !isValidMd5Ext(name) (
       assetsReady = false
-    ) else if !copyHistoryAssetToPath(name, assetsPath ++ "/" ++ name) (
-      missingAssets += 1
+    ) else (
+      string localAsset = localBlobPath(assetObjectKey(name))
+      if localAsset != "" and fs.isFile(localAsset) (
+        validAssets.append(name)
+      ) else (
+        if !madeAssetsDir (
+          void fs.mkdir(assetsPath, {recursive: true})
+          madeAssetsDir = true
+        )
+        if copyStorageKeyToPath(assetObjectKey(name), assetsPath ++ "/" ++ name) (
+          validAssets.append(name)
+        ) else (
+          missingAssets += 1
+        )
+      )
     )
   )
   if !assetsReady or (missingAssets > 0 and !allowMissingAssets) (
     void fs.remove(jsonPath)
-    void fs.remove(assetsPath)
+    if madeAssetsDir (
+      void fs.remove(assetsPath)
+    )
     return {ok: false, error: "could not read project assets"}
   )
   if missingAssets > 0 (
     log "WARNING: salvaging MistWarp history for " ++ id ++ " without " ++ missingAssets.toStr() ++ " missing legacy assets"
   )
 
-  string generatedJson = writeGeneratedHistoryArchive(jsonPath, assetsPath, workspacePath, id, project.owner.toStr(), project.created.toNum(), parentPath, parentHead, (project.remixParent ?? "").toStr())
+  string assetDirs = localBlobPath("assets")
+  if madeAssetsDir (
+    assetDirs = if assetDirs == "" then assetsPath else assetDirs ++ "\n" ++ assetsPath
+  )
+  string generatedJson = writeGeneratedHistoryArchiveWithDirs(jsonPath, validAssets, assetDirs, workspacePath, id, project.owner.toStr(), project.created.toNum(), parentPath, parentHead, (project.remixParent ?? "").toStr())
   void fs.remove(jsonPath)
-  void fs.remove(assetsPath)
+  if madeAssetsDir (
+    void fs.remove(assetsPath)
+  )
   auto parsedGeneratedHistory = json.parse(generatedJson, {type: "object"})
   if parsedGeneratedHistory.isErr() or parsedGeneratedHistory.unwrap().assert(object).ok != true or !fs.exists(workspacePath) (
     void fs.remove(workspacePath)
@@ -105,11 +99,10 @@ def generateProjectHistory(object project, string parentPath, string parentHead,
     return {ok: false, error: "project changed during migration; will retry later"}
   )
 
-  byte[] workspace = fs.readFileBytes(workspacePath).unwrapOr("".as<byte[]>)
-  void fs.remove(workspacePath)
   string assetHold = newAssetHold()
   defer releaseAssetHold(assetHold)
-  object stored = storeHistoryArchive(workspace, assetHold, "")
+  object stored = storeGeneratedHistoryFile(workspacePath, assetHold)
+  void fs.remove(workspacePath)
   if !stored.ok (
     return {ok: false, error: "could not store generated history"}
   )

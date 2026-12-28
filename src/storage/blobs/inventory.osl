@@ -79,20 +79,20 @@ def recordR2Removed(string key) (
   recordR2RemovedBatch([key])
 )
 
-def r2StoredObjectsSnapshot() string[boolean] (
+def r2StoredObjectsSnapshot() object (
   sync.lock("r2-storage-index")
   defer sync.unlock("r2-storage-index")
-  string[boolean] keys = {}
   auto loaded = readFile(r2StorageIndexFile)
-  if !loaded.ok (
-    return keys
+  if !loaded.ok or (loaded.data.assertElse(object, {}).syncedAt ?? 0).toNum() <= 0 (
+    return {ok: false, keys: {}}
   )
+  string[boolean] keys = {}
   object objects = (loaded.data.assertElse(object, {}).objects ?? {}).assertElse(object, {})
   array names = objects.getKeys()
   for i names.len (
     keys[names[i].toStr()] = true
   )
-  return keys
+  return {ok: true, keys: keys}
 )
 
 def r2StoredSize(string key) number (

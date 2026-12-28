@@ -12,6 +12,15 @@ def noStorageHold() object (
   return {ok: true, reservations: []}
 )
 
+def reserveKindWorker(number idx, string userId, string kind, number bytes, object results, *sync.WaitGroup jobs) (
+  defer jobs.done()
+  string id = "hold-" ++ randomString(20) ++ "-" ++ kind
+  object held = ledgerReserve(userId, id, kind, bytes, 0)
+  sync.lock("storage-hold-results")
+  defer sync.unlock("storage-hold-results")
+  results[idx.toStr()] = {id: id, kind: kind, bytes: bytes, held: held}
+)
+
 def storageHold(string userId, object changes, boolean enforce) object (
   if !usesRoturStorage(userId) or !ledgerReady() (
     return noStorageHold()
@@ -26,18 +35,43 @@ def storageHold(string userId, object changes, boolean enforce) object (
   object totals = ownerStorageTotals(userId, changes)
   array grown = ledgerGrowth(listed.objects, totals)
   array reservations = []
-  for i grown.len (
-    string kind = grown[i].toStr()
+  if grown.len == 1 (
+    string kind = grown[1].toStr()
     string id = "hold-" ++ randomString(20) ++ "-" ++ kind
     number bytes = totals[kind].toNum()
     object held = ledgerReserve(userId, id, kind, bytes, 0)
     if held.ok (
       reservations.append({id: id, kind: kind, bytes: bytes})
     ) else if held.status == 413 and enforce (
+      return {ok: false, refusal: held}
+    )
+    return {ok: true, reservations: reservations}
+  )
+  if grown.len > 1 (
+    object results = {}
+    *sync.WaitGroup jobs = sync.waitGroup()
+    for i grown.len (
+      string kind = grown[i].toStr()
+      number bytes = totals[kind].toNum()
+      jobs.add()
+      thread.new(reserveKindWorker, i, userId, kind, bytes, results, jobs)
+    )
+    jobs.wait()
+    object refusal = {}
+    for i grown.len (
+      object entry = (results[i.toStr()] ?? {}).assertElse(object, {})
+      object held = (entry.held ?? {}).assertElse(object, {})
+      if held.ok == true (
+        reservations.append({id: entry.id, kind: entry.kind, bytes: entry.bytes})
+      ) else if held.status == 413 and enforce and refusal.len == 0 (
+        refusal = held
+      )
+    )
+    if refusal.len > 0 (
       for j reservations.len (
         ledgerRelease(userId, reservations[j].assertElse(object, {}).id.toStr())
       )
-      return {ok: false, refusal: held}
+      return {ok: false, refusal: refusal}
     )
   )
   return {ok: true, reservations: reservations}

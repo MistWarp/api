@@ -140,3 +140,60 @@ func TestSameContents(t *testing.T) {
 		t.Fatal("different files should not match")
 	}
 }
+
+func TestFileStampAndSHA256(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.json")
+	if FileStamp(missing) != "" || FileSHA256(missing) != "" {
+		t.Fatal("missing file must return empty stamp and hash")
+	}
+	target := filepath.Join(dir, "record.json")
+	if err := os.WriteFile(target, []byte(`{"v":10}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	firstStamp := FileStamp(target)
+	firstHash := FileSHA256(target)
+	if firstStamp == "" || len(firstHash) != 64 {
+		t.Fatalf("unexpected stamp=%q hash=%q", firstStamp, firstHash)
+	}
+	replacement := filepath.Join(dir, "record.json.tmp")
+	if err := os.WriteFile(replacement, []byte(`{"v":11}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, target); err != nil {
+		t.Fatal(err)
+	}
+	secondStamp := FileStamp(target)
+	if secondStamp == "" || secondStamp == firstStamp {
+		t.Fatalf("same-size atomic rename must change stamp: %q vs %q", firstStamp, secondStamp)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if FileStamp(target) != "" {
+		t.Fatal("deleted file must return empty stamp")
+	}
+}
+
+func TestValidateAndExtractZipFile(t *testing.T) {
+	dir := t.TempDir()
+	archiveBytes := zipBytes(t, map[string]string{
+		"project.json": `{"targets":[]}`,
+		"a.png":        "image-bytes",
+	})
+	zipPath := filepath.Join(dir, "upload.sb3")
+	if err := os.WriteFile(zipPath, archiveBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ValidateZipFile(zipPath, 1024*1024, 1024*1024, 10, false) {
+		t.Fatal("valid zip file should validate")
+	}
+	if ValidateZipFile(filepath.Join(dir, "nope.sb3"), 1024, 1024, 10, false) {
+		t.Fatal("missing zip file should fail")
+	}
+	outDir := filepath.Join(dir, "extracted")
+	raw := ExtractUploadFileJSON(zipPath, outDir, 1024*1024)
+	if !strings.Contains(raw, `"ok":true`) || !strings.Contains(raw, `"project.json"`) || !strings.Contains(raw, `"a.png"`) {
+		t.Fatalf("unexpected extract output: %s", raw)
+	}
+}

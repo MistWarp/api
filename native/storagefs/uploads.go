@@ -72,15 +72,10 @@ func extractFile(item *zip.File, path string) (extractedFile, bool) {
 	return extractedFile{Name: item.Name, Size: size, MD5: hex.EncodeToString(digest.Sum(nil))}, true
 }
 
-func ExtractUploadJSON(data []byte, outputDir string, maxExpandedBytes float64) string {
+func extractZipReader(reader *zip.Reader, outputDir string, maxExpandedBytes float64) extractedArchive {
 	result := extractedArchive{Files: []extractedFile{}}
-	encoded := func() string {
-		body, _ := json.Marshal(result)
-		return string(body)
-	}
-	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil || os.MkdirAll(outputDir, 0o755) != nil {
-		return encoded()
+	if os.MkdirAll(outputDir, 0o755) != nil {
+		return result
 	}
 	items := []*zip.File{}
 	var expanded uint64
@@ -89,16 +84,16 @@ func ExtractUploadJSON(data []byte, outputDir string, maxExpandedBytes float64) 
 			continue
 		}
 		if _, _, unsafe := unsafeEntryName(item.Name); unsafe || !storedFile(item) {
-			return encoded()
+			return result
 		}
 		if item.UncompressedSize64 > uint64(maxExpandedBytes)-expanded {
-			return encoded()
+			return result
 		}
 		expanded += item.UncompressedSize64
 		items = append(items, item)
 	}
 	files := make([]extractedFile, len(items))
-	result.OK = eachInParallel(len(items), max(1, runtime.NumCPU()/2), func(index int) bool {
+	result.OK = eachInParallel(len(items), max(1, runtime.NumCPU()), func(index int) bool {
 		file, ok := extractFile(items[index], filepath.Join(outputDir, items[index].Name))
 		files[index] = file
 		return ok
@@ -106,7 +101,28 @@ func ExtractUploadJSON(data []byte, outputDir string, maxExpandedBytes float64) 
 	if result.OK {
 		result.Files = files
 	}
-	return encoded()
+	return result
+}
+
+func ExtractUploadJSON(data []byte, outputDir string, maxExpandedBytes float64) string {
+	result := extractedArchive{Files: []extractedFile{}}
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err == nil {
+		result = extractZipReader(reader, outputDir, maxExpandedBytes)
+	}
+	body, _ := json.Marshal(result)
+	return string(body)
+}
+
+func ExtractUploadFileJSON(sourcePath, outputDir string, maxExpandedBytes float64) string {
+	result := extractedArchive{Files: []extractedFile{}}
+	reader, err := zip.OpenReader(sourcePath)
+	if err == nil {
+		defer reader.Close()
+		result = extractZipReader(&reader.Reader, outputDir, maxExpandedBytes)
+	}
+	body, _ := json.Marshal(result)
+	return string(body)
 }
 
 func syncFile(path string) bool {

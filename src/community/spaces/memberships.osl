@@ -105,6 +105,58 @@ def migrateSpaceMemberships() boolean (
   return putDocument(spaceMemberDocs, migrationId, {kind: "migration", completed: timestamp})
 )
 
+def removeProjectsFromSpaceLocked(string spaceId, array removedProjectIds) (
+  sync.lock(spaceWriteLock(spaceId))
+  defer sync.unlock(spaceWriteLock(spaceId))
+  object space = (spaceDocs.findById(spaceId).unwrap() ?? {})
+  if space.len == 0 (
+    return
+  )
+  array storedProjectIds = space.projects.assertElse(array, [])
+  array projectIds = []
+  boolean changed = false
+  for j storedProjectIds.len (
+    if removedProjectIds.contains(storedProjectIds[j].toStr()) (
+      changed = true
+    ) else (
+      projectIds.append(storedProjectIds[j])
+    )
+  )
+  if !changed (
+    return
+  )
+  space.projects = projectIds
+  array submissions = []
+  array storedSubmissions = challengeArray(space, "submissions")
+  for j storedSubmissions.len (
+    object submission = storedSubmissions[j].assert(object)
+    if !removedProjectIds.contains(submission.projectId.toStr()) (
+      submissions.append(submission)
+    )
+  )
+  space.submissions = submissions
+  array scores = []
+  array storedScores = challengeArray(space, "scores")
+  for j storedScores.len (
+    object score = storedScores[j].assert(object)
+    if !removedProjectIds.contains(score.projectId.toStr()) (
+      scores.append(score)
+    )
+  )
+  space.scores = scores
+  array votes = []
+  array storedVotes = challengeArray(space, "audienceVotes")
+  for j storedVotes.len (
+    object vote = storedVotes[j].assert(object)
+    if !removedProjectIds.contains(vote.projectId.toStr()) (
+      votes.append(vote)
+    )
+  )
+  space.audienceVotes = votes
+  space.edited = timestamp
+  putSpaceDocument(space)
+)
+
 def removeProjectsFromSpaces(array removedProjectIds) boolean (
   if removedProjectIds.len == 0 (
     return true
@@ -116,48 +168,9 @@ def removeProjectsFromSpaces(array removedProjectIds) boolean (
     spaces = spaceDocs.all()
   )
   for i spaces.len (
-    object space = spaces[i].assert(object)
-    array storedProjectIds = space.projects.assertElse(array, [])
-    array projectIds = []
-    boolean changed = false
-    for j storedProjectIds.len (
-      if removedProjectIds.contains(storedProjectIds[j].toStr()) (
-        changed = true
-      ) else (
-        projectIds.append(storedProjectIds[j])
-      )
-    )
-    if changed (
-      space.projects = projectIds
-      array submissions = []
-      array storedSubmissions = challengeArray(space, "submissions")
-      for j storedSubmissions.len (
-        object submission = storedSubmissions[j].assert(object)
-        if !removedProjectIds.contains(submission.projectId.toStr()) (
-          submissions.append(submission)
-        )
-      )
-      space.submissions = submissions
-      array scores = []
-      array storedScores = challengeArray(space, "scores")
-      for j storedScores.len (
-        object score = storedScores[j].assert(object)
-        if !removedProjectIds.contains(score.projectId.toStr()) (
-          scores.append(score)
-        )
-      )
-      space.scores = scores
-      array votes = []
-      array storedVotes = challengeArray(space, "audienceVotes")
-      for j storedVotes.len (
-        object vote = storedVotes[j].assert(object)
-        if !removedProjectIds.contains(vote.projectId.toStr()) (
-          votes.append(vote)
-        )
-      )
-      space.audienceVotes = votes
-      space.edited = timestamp
-      putSpaceDocument(space)
+    string spaceId = (spaces[i].assert(object)["_id"] ?? "").toStr()
+    if spaceId != "" (
+      removeProjectsFromSpaceLocked(spaceId, removedProjectIds)
     )
   )
   return true

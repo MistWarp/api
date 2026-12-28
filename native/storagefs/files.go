@@ -2,7 +2,10 @@ package storagefs
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -23,6 +26,31 @@ const (
 func Missing(path string) bool {
 	_, err := os.Stat(path)
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EINVAL)
+}
+
+func FileStamp(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	var ino uint64
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat != nil {
+		ino = stat.Ino
+	}
+	return fmt.Sprintf("%d:%d:%d", info.ModTime().UnixNano(), info.Size(), ino)
+}
+
+func FileSHA256(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
 }
 
 func Bytes(text string) []byte {

@@ -33,19 +33,28 @@ def r2Download(string key) object (
   return {ok: downloaded.isOk(), body: downloaded.unwrapOr("".as<byte[]>)}
 )
 
+def recordRemoteDeleteOk(string key, string[boolean] remoteOk) (
+  sync.lock("r2-batch-delete-result")
+  defer sync.unlock("r2-batch-delete-result")
+  remoteOk[key] = true
+)
+
+def r2DeleteOneRemote(string key) boolean (
+  auto deleted = r2Client.delete(key)
+  return deleted.isOk() or deleted.unwrapErr().kind == "NotFoundError"
+)
+
 def r2DeleteWorker(number workerIndex, number workerCount, array keys, string[boolean] remoteOk, *sync.WaitGroup jobs) (
+  defer jobs.done()
   for i keys.len (
     if ((i - 1) % workerCount) == workerIndex (
       string key = keys[i].toStr()
-      auto deleted = r2Client.delete(key)
-      if deleted.isOk() or deleted.unwrapErr().kind == "NotFoundError" (
-        sync.lock("r2-batch-delete-result")
-        remoteOk[key] = true
-        sync.unlock("r2-batch-delete-result")
+      auto outcome = try(r2DeleteOneRemote(key))
+      if outcome.isOk() and outcome.unwrap() == true (
+        recordRemoteDeleteOk(key, remoteOk)
       )
     )
   )
-  jobs.done()
 )
 
 def r2DeleteRemoteKeys(array keys) string[boolean] (
@@ -53,7 +62,7 @@ def r2DeleteRemoteKeys(array keys) string[boolean] (
   if keys.len == 0 (
     return remoteOk
   )
-  number workers = 16
+  number workers = 32
   if workers > keys.len (
     workers = keys.len
   )
@@ -79,43 +88,28 @@ def r2RemoveBatch(array keys) string[boolean] (
   if safeKeys.len == 0 (
     return {}
   )
-  sync.lock("r2-upload-queue")
-  defer sync.unlock("r2-upload-queue")
-  object queueResult = readR2UploadQueue()
-  if !queueResult.ok (
+  if !beginR2Deletes(safeKeys) (
     return {}
   )
-  array remoteKeys = []
-  string[boolean] localOnly = {}
-  if r2Local (
-    for i safeKeys.len (
-      localOnly[safeKeys[i].toStr()] = true
-    )
-  ) else (
-    string[boolean] pendingUpload = unUploadedQueuedKeysLocked(queueResult.items.assert(array))
-    string[boolean] storedInR2 = r2StoredObjectsSnapshot()
-    for i safeKeys.len (
-      string key = safeKeys[i].toStr()
-      if pendingUpload.contains(key) and !storedInR2.contains(key) (
-        localOnly[key] = true
-      ) else (
-        remoteKeys.append(key)
-      )
-    )
+  defer endR2Deletes(safeKeys)
+  string[boolean] remoteOk = {}
+  if !r2Local (
+    remoteOk = r2DeleteRemoteKeys(safeKeys)
   )
-  string[boolean] remoteOk = r2DeleteRemoteKeys(remoteKeys)
   array remoteRemoved = []
   string[boolean] dropQueue = {}
   for i safeKeys.len (
     string key = safeKeys[i].toStr()
-    if localOnly.contains(key) or remoteOk.contains(key) (
+    if r2Local or remoteOk.contains(key) (
       dropQueue[key] = true
-      if remoteOk.contains(key) (
+      if !r2Local and remoteOk.contains(key) (
         remoteRemoved.append(key)
       )
     )
   )
   recordR2RemovedBatch(remoteRemoved)
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
   if !removeQueuedR2UploadsLocked(dropQueue) (
     return {}
   )

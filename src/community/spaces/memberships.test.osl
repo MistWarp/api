@@ -1,0 +1,92 @@
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:testing"
+import "std:thread"
+import "../../core/lookups.osl"
+import "./memberships.osl"
+
+string testDir = "/tmp/mw-space-memberships-" ++ timestamp.toInt().toStr()
+void fs.mkdir(testDir, {recursive: true})
+*db.DB communityDb = db.open(testDir ++ "/community.db").unwrap()
+*db.Collection spaceDocs = communityDb.collection("spaces")
+*db.Collection spaceMemberDocs = communityDb.collection("space_members")
+
+def putDocument(*db.Collection collection, string id, object value) boolean (
+  value["_id"] = id
+  return collection.save(value).isOk()
+)
+
+def normalizeUsername(string value) string (
+  return value.toLower().strip()
+)
+
+def spaceManagers(object space) array (
+  return space.managers.assertElse(array, [])
+)
+
+def spaceCuratorInvites(object space) array (
+  return space.curatorInvites.assertElse(array, [])
+)
+
+def challengeArray(object space, string field) array (
+  return space[field].assertElse(array, [])
+)
+
+def spaceWriteLock(string id) string (
+  return "space-write-" ++ id
+)
+
+object seededSpace = {
+  _id: "space-concurrent",
+  owner: "alice",
+  ownerId: "u_alice",
+  ownerType: "",
+  kind: "challenge",
+  projects: ["p1", "p2", "p3", "p4", "p5"],
+  submissions: [
+    {projectId: "p1"},
+    {projectId: "p2"},
+    {projectId: "p3"},
+    {projectId: "p4"},
+    {projectId: "p5"}
+  ],
+  scores: [
+    {projectId: "p1", value: 1},
+    {projectId: "p2", value: 2},
+    {projectId: "p3", value: 3},
+    {projectId: "p4", value: 4},
+    {projectId: "p5", value: 5}
+  ],
+  audienceVotes: [
+    {projectId: "p1", user: "bob"},
+    {projectId: "p2", user: "bob"},
+    {projectId: "p3", user: "bob"},
+    {projectId: "p4", user: "bob"},
+    {projectId: "p5", user: "bob"}
+  ],
+  edited: 1
+}
+testing.assert(putSpaceDocument(seededSpace), "seeded space saves")
+
+*sync.WaitGroup jobs = sync.waitGroup()
+array targets = ["p1", "p2", "p3", "p4"]
+for i targets.len (
+  string pid = targets[i].toStr()
+  jobs.add(1)
+  thread.new(def() -> (
+    defer jobs.done()
+    void removeProjectFromSpaces(pid)
+  ))
+)
+jobs.wait()
+
+object after = (spaceDocs.findById("space-concurrent").unwrap() ?? {})
+testing.assert(after.projects == ["p5"], "concurrent project removals do not overwrite each other")
+testing.assert(after.submissions.len == 1 and after.submissions[1].projectId == "p5", "concurrent removals keep only surviving submission")
+testing.assert(after.scores.len == 1 and after.scores[1].projectId == "p5", "concurrent removals keep only surviving score")
+testing.assert(after.audienceVotes.len == 1 and after.audienceVotes[1].projectId == "p5", "concurrent removals keep only surviving vote")
+
+void communityDb.close()
+void fs.remove(testDir)

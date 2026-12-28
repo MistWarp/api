@@ -522,17 +522,70 @@ func ValidateHistoryArchiveJSON(basePath, incomingPath, outputPath, currentHead,
 	b, _ := json.Marshal(ValidateHistoryArchive(basePath, incomingPath, outputPath, currentHead, forkBase, clientJSON, identity...))
 	return string(b)
 }
-func GenerateHistoryArchiveJSON(projectJSONPath, assetsPath, outputPath, projectID, owner string, created float64, parentPath, parentHead string, parentID ...string) string {
-	temporary := outputPath + ".generated"
+func generateHistoryFromOptions(options rewrite.GeneratedHistoryOptions) string {
+	if options.ParentArchivePath == "" && options.ParentHead == "" {
+		head, manifest, err := rewrite.WriteGeneratedHistoryArchiveWithManifest(options)
+		if err != nil || head == "" {
+			return failure("could not generate history")
+		}
+		b, _ := json.Marshal(restoreResult{OK: true, Head: head, Manifest: manifest})
+		return string(b)
+	}
+	temporary := options.OutputPath + ".generated"
 	defer os.Remove(temporary)
-	if rewrite.WriteGeneratedHistoryArchiveJSON(projectJSONPath, assetsPath, temporary, projectID, owner, created, parentPath, parentHead) == "" {
+	staged := options
+	staged.OutputPath = temporary
+	if head, err := rewrite.WriteGeneratedHistoryArchive(staged); err != nil || head == "" {
 		return failure("could not generate history")
+	}
+	return ValidateHistoryArchiveJSON("", temporary, options.OutputPath, "", options.ParentHead, "", options.ProjectID, options.ParentID)
+}
+
+func GenerateHistoryArchiveJSON(projectJSONPath, assetsPath, outputPath, projectID, owner string, created float64, parentPath, parentHead string, parentID ...string) string {
+	parent := ""
+	if len(parentID) > 0 {
+		parent = parentID[0]
+	}
+	return generateHistoryFromOptions(rewrite.GeneratedHistoryOptions{
+		ProjectJSONPath:   projectJSONPath,
+		AssetsPath:        assetsPath,
+		OutputPath:        outputPath,
+		ProjectID:         projectID,
+		Owner:             owner,
+		CreatedAtMillis:   created,
+		ParentArchivePath: parentPath,
+		ParentHead:        parentHead,
+		ParentID:          parent,
+	})
+}
+
+func GenerateHistoryArchiveWithDirsJSON(projectJSONPath, assetNamesJSON, assetDirsText, outputPath, projectID, owner string, created float64, parentPath, parentHead string, parentID ...string) string {
+	var names []string
+	if assetNamesJSON != "" && json.Unmarshal([]byte(assetNamesJSON), &names) != nil {
+		return failure("invalid asset list")
+	}
+	dirs := []string{}
+	for _, dir := range strings.Split(assetDirsText, "\n") {
+		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			dirs = append(dirs, trimmed)
+		}
 	}
 	parent := ""
 	if len(parentID) > 0 {
 		parent = parentID[0]
 	}
-	return ValidateHistoryArchiveJSON("", temporary, outputPath, "", parentHead, "", projectID, parent)
+	return generateHistoryFromOptions(rewrite.GeneratedHistoryOptions{
+		ProjectJSONPath:   projectJSONPath,
+		AssetNames:        names,
+		AssetDirs:         dirs,
+		OutputPath:        outputPath,
+		ProjectID:         projectID,
+		Owner:             owner,
+		CreatedAtMillis:   created,
+		ParentArchivePath: parentPath,
+		ParentHead:        parentHead,
+		ParentID:          parent,
+	})
 }
 
 // ForkHistoryArchive resolves the requested branch from actual refs and emits
