@@ -1,4 +1,5 @@
 export {
+  copyAside,
   readFile,
   replaceDamagedFile,
   replaceFile,
@@ -65,6 +66,16 @@ def replaceFile(string path, object data) boolean (
   return true
 )
 
+def copyAside(string path) string (
+  auto bytes = fs.readFileBytes(path)
+  string copyPath = path ++ ".damaged-" ++ timestamp.toStr()
+  if bytes.isErr() or !fs.writeFileBytes(copyPath, bytes.unwrap()).isOk() (
+    void fs.remove(copyPath)
+    return ""
+  )
+  return copyPath
+)
+
 def replaceDamagedFile(string path, object data) boolean (
   if !saveRefused(path) (
     return replaceFile(path, data)
@@ -73,9 +84,11 @@ def replaceDamagedFile(string path, object data) boolean (
   if content.isErr() or !json.parse(content.unwrap(), {type: "object"}).isErr() (
     return false
   )
-  auto bytes = fs.readFileBytes(path)
-  string copyPath = path ++ ".damaged-" ++ timestamp.toStr()
-  if bytes.isErr() or !fs.writeFileBytes(copyPath, bytes.unwrap()).isOk() or !replaceFile(path, data) (
+  string copyPath = copyAside(path)
+  if copyPath == "" (
+    return false
+  )
+  if !replaceFile(path, data) (
     void fs.remove(copyPath)
     return false
   )

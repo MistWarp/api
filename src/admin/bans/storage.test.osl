@@ -13,6 +13,9 @@ def randomString(number length) string (
 
 string work = "/tmp/mistwarp-bans-test-" ++ timestamp.toStr() ++ "/"
 void fs.mkdir(work, {recursive: true})
+def parentDirOf(string path) string (
+  return path.trim(1, path.len - path.split("/")[path.split("/").len].len - 1)
+)
 string bansFile = work ++ "bans.json"
 
 def normalizeUsername(string username) string (
@@ -22,18 +25,34 @@ def loadUserIds() object (
   return {users: {}}
 )
 def bannedOwnerSet(object bans, object idsByKey) object (
-  return {}
+  return bans
 )
 
 import "../../storage/records/files.osl"
+import "../../storage/records/kept_lists.osl"
 import "./storage.osl"
 
+string damaged = "{\"bans\": {\"sam\""
+testing.assert(!isBannedUser("sam") and readBans().known, "nobody is banned before the first ban")
 testing.assert(saveBans({bans: {sam: {reason: "x"}}}) and isBannedUser("Sam"), "a ban is saved")
-void fs.writeFile(bansFile, "{\"bans\": {\"sam\"")
+void fs.writeFile(bansFile, damaged)
+bansCache.clear()
+testing.assert(isBannedUser("sam") and !isBannedUser("ann"), "a ban holds while the list is damaged, and nobody else is locked out")
 object data = bansForUpdate()
 data.bans.kit = {reason: "y"}
-testing.assert(saveBans(data) and isBannedUser("kit"), "bans still work after the list is damaged")
-array files = fs.readDir(work).unwrapOr([])
-testing.assert(files.len == 2 and files.join(" ").contains("bans.json.damaged-"), "the damaged ban list is kept beside the new one: " ++ files.join(" "))
+testing.assert(saveBans(data) and isBannedUser("kit") and isBannedUser("sam") and readFile(bansFile).ok, "a new ban repairs the list and keeps the old ones")
+
+void fs.remove(bansFile ++ ".good")
+void fs.writeFile(bansFile, damaged)
+bansCache.clear()
+testing.assert(!readBans().known and !isBannedUser("ann") and bannedOwners().len == 0 and !bansCache.has("bans") and !bansCache.has("owners"), "an unknown list locks nobody out and is not remembered")
+object guess = bansForUpdate()
+guess.bans.kit = {}
+void fs.writeFile(bansFile, "{\"bans\": {\"sam\": {}}}")
+testing.assert(!saveBans(guess) and isBannedUser("sam"), "a ban made while the list was unknown can't drop the others once it reads again")
+void fs.remove(bansFile ++ ".good")
+void fs.writeFile(bansFile, damaged)
+bansCache.clear()
+testing.assert(!readBans().known and saveBans({bans: {ann: {}}}) and isBannedUser("ann") and bannedOwners().len == 1, "bans work again from the next sync")
 
 void fs.remove(work)

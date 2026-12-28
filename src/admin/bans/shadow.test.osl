@@ -1,0 +1,89 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "std:serve"
+import "go:mistwarp.local/storagefs"
+
+number names = 0
+def randomString(number length) string (
+  names += 1
+  return "n" ++ names.toStr()
+)
+
+string work = "/tmp/mistwarp-shadow-bans-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+def parentDirOf(string path) string (
+  return path.trim(1, path.len - path.split("/")[path.split("/").len].len - 1)
+)
+string shadowBansFile = work ++ "shadowbans.json"
+
+def normalizeUsername(string username) string (
+  return username.toLower().strip()
+)
+def userIdForUsername(string username) string (
+  return ""
+)
+def shadowBanSet(object users, object projects, object idsByKey) object (
+  return users
+)
+def ownerInBannedSet(object banned, string username, string userId) boolean (
+  return banned.contains(normalizeUsername(username))
+)
+def authoredItemListed(object banned, string author, string authorId, string viewer, string viewerId, boolean admin) boolean (
+  return true
+)
+def commentsListed(array comments, object banned, string viewer, string viewerId, boolean admin) array (
+  return comments
+)
+def contextString(*serve.Context c, string key) string (
+  return ""
+)
+def contextBool(*serve.Context c, string key) boolean (
+  return true
+)
+def requestJSON(*serve.Context c) object (
+  return {}
+)
+def moderationReason(object body) string (
+  return ""
+)
+def isSafePathPart(string value) boolean (
+  return value != ""
+)
+def isAdminUser(string username) boolean (
+  return false
+)
+class SearchDocs (
+  def findById(string id) object (
+    return {}
+  )
+)
+SearchDocs projectSearchDocs = SearchDocs{}
+
+import "../../storage/records/files.osl"
+import "../../storage/records/kept_lists.osl"
+import "./shadow.osl"
+
+string damaged = "{\"users\": {\"sam\""
+testing.assert(readShadowBans().known and !userShadowBanned("sam"), "nobody is shadow banned at first")
+testing.assert(saveShadowBans({users: {sam: {username: "sam"}}, projects: {p1: {}}}) and userShadowBanned("Sam"), "a shadow ban is saved")
+void fs.writeFile(shadowBansFile, damaged)
+shadowBansCache.clear()
+testing.assert(userShadowBanned("sam") and !userShadowBanned("kit") and projectShadowBanEntry("p1").len == 0 and loadShadowBans().projects.assert(object).contains("p1"), "shadow bans hold while the list is damaged")
+testing.assert(removeShadowBannedProject("p1") and userShadowBanned("sam") and readFile(shadowBansFile).ok and !loadShadowBans().projects.assert(object).contains("p1"), "lifting one shadow ban repairs the list and keeps the rest")
+
+renameShadowBannedUser("sam", "sam")
+testing.assert(userShadowBanned("sam"), "changing only the capitals of a name keeps a shadow ban")
+renameShadowBannedUser("sam", "samuel")
+testing.assert(userShadowBanned("samuel") and !userShadowBanned("sam"), "a shadow ban follows a renamed account")
+
+void fs.remove(shadowBansFile ++ ".good")
+void fs.writeFile(shadowBansFile, damaged)
+shadowBansCache.clear()
+testing.assert(!readShadowBans().known and !userShadowBanned("kit") and !shadowBansCache.has("data") and !shadowBansCache.has("set"), "an unknown list hides nobody by guessing and is not remembered")
+testing.assert(!removeShadowBannedUser("sam") and !removeShadowBannedProject("p1") and fs.readFile(shadowBansFile).unwrapOr("") == damaged, "an unknown list can't be changed")
+
+void fs.remove(work)

@@ -1,0 +1,178 @@
+export {
+  loadKept,
+  moveKept,
+  removeKept,
+  saveKept
+}
+
+*cache.Cache unknownLists = cache.new({capacity: 20000, ttl: 5000})
+*cache.Cache reportedLists = cache.new({capacity: 20000, ttl: 300000})
+
+def reportList(string path, string message) (
+  if !reportedLists.has(path) (
+    reportedLists.set(path, true)
+    log "WARNING: " ++ message
+  )
+)
+
+def keptCopyPath(string path) string (
+  return path ++ ".good"
+)
+
+def keptData(object loaded, object defaults) object (
+  if loaded.ok != true (
+    return {ok: false}
+  )
+  object data = loaded.data.assert(object)
+  boolean found = false
+  for name of defaults (
+    if !data.contains(name) (
+      data[name] = defaults[name]
+    ) else if typeof(data[name]) != typeof(defaults[name]) (
+      return {ok: false}
+    ) else (
+      found = true
+    )
+  )
+  return {ok: found, data: data}
+)
+
+def emptyFile(string path) boolean (
+  return fs.size(path).unwrapOr(-1) == 0
+)
+
+def unknownList(object defaults) object (
+  defaults.madeFromUnknown = true
+  return {known: false, data: defaults, stored: false}
+)
+
+def keptState(string path, object defaults) object (
+  object stored = keptData(readFile(path), defaults)
+  if stored.ok (
+    return {known: true, data: stored.data, stored: true}
+  )
+  object copy = keptData(readFile(keptCopyPath(path)), defaults)
+  if copy.ok (
+    return {known: true, data: copy.data, stored: false}
+  )
+  if storagefs.Missing(keptCopyPath(path)) and (storagefs.Missing(path) or emptyFile(path)) (
+    return {known: true, data: defaults, stored: false}
+  )
+  return unknownList(defaults)
+)
+
+def copyIsOld(string path) boolean (
+  string copyPath = keptCopyPath(path)
+  if storagefs.Missing(copyPath) (
+    return true
+  )
+  object copy = fs.stat(copyPath).unwrapOr({})
+  object stored = fs.stat(path).unwrapOr({})
+  return (copy.modTime ?? 0).toNum() < (stored.modTime ?? 0).toNum()
+)
+
+def refreshCopy(string path, object defaults) object (
+  sync.lock("kept-list:" ++ path)
+  defer sync.unlock("kept-list:" ++ path)
+  object state = keptState(path, defaults)
+  if state.stored and copyIsOld(path) and !replaceFile(keptCopyPath(path), state.data.assert(object)) (
+    log "WARNING: could not copy " ++ path
+  )
+  return state
+)
+
+def loadKept(string path, object defaults) object (
+  if unknownLists.has(path) (
+    return unknownList(defaults)
+  )
+  object state = keptState(path, defaults)
+  if state.stored and copyIsOld(path) (
+    return refreshCopy(path, defaults)
+  )
+  if !state.known (
+    unknownLists.set(path, true)
+    reportList(path, path ++ " can't be read and has no good copy")
+  ) else if !state.stored and !storagefs.Missing(keptCopyPath(path)) (
+    reportList(path, "using the last good copy of " ++ path)
+  )
+  return state
+)
+
+def saveKept(string path, object data, object defaults, boolean startAgain) boolean (
+  sync.lock("kept-list:" ++ path)
+  defer sync.unlock("kept-list:" ++ path)
+  boolean madeFromUnknown = data.madeFromUnknown == true
+  data.delete("madeFromUnknown")
+  object state = keptState(path, defaults)
+  if state.known and madeFromUnknown (
+    unknownLists.delete(path)
+    log "WARNING: did not save over " ++ path ++ " because it reads again"
+    return false
+  )
+  if !state.known and !startAgain (
+    log "WARNING: did not save over " ++ path ++ " because it could not be read"
+    return false
+  )
+  if !setAside(path, state) (
+    return false
+  )
+  boolean saved = replaceDamagedFile(path, data)
+  if saved (
+    unknownLists.delete(path)
+    reportedLists.delete(path)
+  )
+  if saved and !replaceFile(keptCopyPath(path), data) (
+    log "WARNING: could not copy " ++ path
+  )
+  return saved
+)
+
+def setAside(string path, object state) boolean (
+  string copyPath = keptCopyPath(path)
+  if !state.known and !storagefs.Missing(copyPath) and copyAside(copyPath) == "" (
+    return false
+  )
+  boolean replacesWrongShape = !state.stored and !storagefs.Missing(path) and !emptyFile(path) and !saveRefused(path)
+  return !replacesWrongShape or copyAside(path) != ""
+)
+
+def damagedCopies(string path) array (
+  string folder = parentDirOf(path) ++ "/"
+  array names = fs.readDir(folder).unwrapOr([])
+  array found = []
+  for i names.len (
+    string name = folder ++ names[i].toStr()
+    if name.startsWith(path ++ ".damaged-") or name.startsWith(keptCopyPath(path) ++ ".damaged-") (
+      found.append(name)
+    )
+  )
+  return found
+)
+
+def removeKept(string path) (
+  sync.lock("kept-list:" ++ path)
+  defer sync.unlock("kept-list:" ++ path)
+  array damaged = damagedCopies(path)
+  for i damaged.len (
+    void fs.remove(damaged[i].toStr())
+  )
+  void fs.remove(keptCopyPath(path))
+  void fs.remove(path)
+  unknownLists.delete(path)
+)
+
+def moveKept(string source, string target) (
+  if source == target or (storagefs.Missing(source) and storagefs.Missing(keptCopyPath(source))) (
+    return
+  )
+  removeKept(target)
+  sync.lock("kept-list:" ++ source)
+  defer sync.unlock("kept-list:" ++ source)
+  array damaged = damagedCopies(source)
+  for i damaged.len (
+    void fs.rename(damaged[i].toStr(), damaged[i].toStr().replace(source, target))
+  )
+  void fs.rename(keptCopyPath(source), keptCopyPath(target))
+  void fs.rename(source, target)
+  unknownLists.delete(source)
+)

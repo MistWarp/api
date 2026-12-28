@@ -1,10 +1,13 @@
 export {
+  copySafetyLists,
   handleBlockUser,
   handleGetMySafety,
   handleMuteUser,
   handleUnblockUser,
   handleUnmuteUser,
   loadSafety,
+  readSafety,
+  removeSafety,
   removeUserFromSafetyLists,
   renameUserSafety,
   userHasBlocked,
@@ -15,23 +18,52 @@ def safetyPath(string username) string (
   return safetyDir ++ normalizeUsername(username) ++ ".json"
 )
 
-def loadSafety(string username) object (
-  auto res = readFile(safetyPath(username))
-  if !res.ok (
-    return {blocked: [], muted: []}
-  )
-  object safety = res.data.assert(object)
-  if !safety.contains("blocked") or safety.blocked == null (
-    safety.blocked = []
-  )
-  if !safety.contains("muted") or safety.muted == null (
-    safety.muted = []
-  )
-  return safety
+def readSafety(string username) object (
+  return loadKept(safetyPath(username), {blocked: [], muted: []})
 )
 
-def saveSafety(string username, object safety) boolean (
-  return writeFile(safetyPath(username), safety)
+def loadSafety(string username) object (
+  object data = readSafety(username).data.assert(object)
+  data.delete("madeFromUnknown")
+  return data
+)
+
+def safetyPaths() array (
+  array files = fs.readDir(safetyDir).unwrapOr([])
+  object paths = {}
+  for i files.len (
+    string name = files[i].toStr()
+    if name.endsWith(".json") (
+      paths[safetyDir ++ name] = true
+    ) else if name.endsWith(".json.good") (
+      paths[safetyDir ++ name.trim(1, name.len - 5)] = true
+    )
+  )
+  return paths.getKeys()
+)
+
+def copySafetyLists() (
+  array paths = safetyPaths()
+  for i paths.len (
+    void loadKept(paths[i].toStr(), {blocked: [], muted: []})
+  )
+)
+
+def changeSafety(string path, def(object) object change) object (
+  sync.lock("safety-list:" ++ path)
+  defer sync.unlock("safety-list:" ++ path)
+  object read = loadKept(path, {blocked: [], muted: []})
+  if !read.known (
+    return {saved: false}
+  )
+  string before = json.stringify(read.data)
+  object safety = change(read.data.assert(object))
+  boolean saved = json.stringify(safety) == before or saveKept(path, safety, {blocked: [], muted: []}, false)
+  return {saved: saved, safety: safety}
+)
+
+def removeSafety(string username) (
+  removeKept(safetyPath(username))
 )
 
 def userHasBlocked(string owner, string other) boolean (
@@ -43,7 +75,11 @@ def userHasBlocked(string owner, string other) boolean (
 )
 
 def usersAreBlocked(string first, string second) boolean (
-  return userHasBlocked(first, second) or userHasBlocked(second, first)
+  if normalizeUsername(first) == normalizeUsername(second) (
+    return false
+  )
+  object safety = readSafety(second)
+  return !safety.known or safety.data.blocked.assert(array).contains(normalizeUsername(first)) or userHasBlocked(first, second)
 )
 
 def updateSafetyList(*serve.Context c, string field, boolean add) (
@@ -57,17 +93,19 @@ def updateSafetyList(*serve.Context c, string field, boolean add) (
     c.notFound("user not found")
     return
   )
-  object safety = loadSafety(username)
-  array values = safety[field].assert(array)
-  values = removeString(values, target)
-  if add (
-    values.append(target)
-  )
-  safety[field] = values
-  if !saveSafety(username, safety) (
+  object changed = changeSafety(safetyPath(username), def(object stored) object -> (
+    array values = removeString(stored[field].assert(array), target)
+    if add (
+      values.append(target)
+    )
+    stored[field] = values
+    return stored
+  ))
+  if !changed.saved (
     c.internalError("failed to save safety settings")
     return
   )
+  object safety = changed.safety.assert(object)
   if field == "blocked" and add (
     object mine = loadProfile(username)
     object theirs = loadProfile(target)
@@ -94,41 +132,38 @@ def updateSafetyList(*serve.Context c, string field, boolean add) (
 
 def removeUserFromSafetyLists(string username) (
   string key = normalizeUsername(username)
-  array files = fs.readDir(safetyDir).unwrapOr([])
-  for i files.len (
-    string name = files[i].toStr()
-    if name.endsWith(".json") and name != key ++ ".json" (
-      auto res = readFile(safetyDir ++ name)
-      if res.ok (
-        object safety = res.data.assert(object)
+  array paths = safetyPaths()
+  for i paths.len (
+    if paths[i].toStr() != safetyPath(username) (
+      void changeSafety(paths[i].toStr(), def(object safety) object -> (
         safety.blocked = removeString(safety.blocked.assert(array), key)
         safety.muted = removeString(safety.muted.assert(array), key)
-        writeFile(safetyDir ++ name, safety)
-      )
+        return safety
+      ))
     )
   )
 )
 
 def renameUserSafety(string oldKey, string newKey) boolean (
-  renameUserFile(safetyDir, oldKey, newKey)
-  array files = fs.readDir(safetyDir).unwrapOr([])
-  for i files.len (
-    string name = files[i].toStr()
-    if name.endsWith(".json") (
-      auto res = readFile(safetyDir ++ name)
-      if res.ok (
-        object safety = res.data.assert(object)
-        safety.blocked = replaceUserInArray(safety.blocked.assertElse(array, []), oldKey, newKey)
-        safety.muted = replaceUserInArray(safety.muted.assertElse(array, []), oldKey, newKey)
-        writeFile(safetyDir ++ name, safety)
-      )
-    )
+  moveKept(safetyPath(oldKey), safetyPath(newKey))
+  array paths = safetyPaths()
+  for i paths.len (
+    void changeSafety(paths[i].toStr(), def(object safety) object -> (
+      safety.blocked = replaceUserInArray(safety.blocked.assert(array), oldKey, newKey)
+      safety.muted = replaceUserInArray(safety.muted.assert(array), oldKey, newKey)
+      return safety
+    ))
   )
   return true
 )
 
 def handleGetMySafety(*serve.Context c) (
-  object safety = loadSafety(contextString(c, "username"))
+  object read = readSafety(contextString(c, "username"))
+  if !read.known (
+    c.internalError("could not read your safety settings")
+    return
+  )
+  object safety = read.data.assert(object)
   c.json(200, {ok: true, blocked: safety.blocked, muted: safety.muted})
 )
 
