@@ -1,0 +1,30 @@
+export {
+  recordsIn,
+  unreadableRecord
+}
+
+def recordsIn(string directory) object (
+  auto listed = fs.readDir(directory)
+  return {ok: listed.isOk(), files: listed.unwrapOr([])}
+)
+
+def hasOtherType(object record, string field, string kind) boolean (
+  return record.contains(field) and record[field] != null and typeof(record[field]) != kind
+)
+
+def damagedRecord(object record) boolean (
+  if (record.id ?? "").toStr() == "" or typeof(record.assets) != "array" or typeof(record.jsonKey) != "string" (
+    return true
+  )
+  if hasOtherType(record, "workspaceKey", "string") or hasOtherType(record, "workspaceLayers", "array") (
+    return true
+  )
+  return hasOtherType(record, "historyAssets", "array") or (usesReferencedHistory(record) and typeof(record.historyAssets) != "array")
+)
+
+def unreadableRecord(object loaded, string path) boolean (
+  if loaded.ok != true (
+    return !storagefs.Missing(path)
+  )
+  return damagedRecord(loaded.data.assert(object))
+)
