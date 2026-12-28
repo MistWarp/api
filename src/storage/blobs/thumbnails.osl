@@ -1,6 +1,7 @@
 import "./snapshots.osl"
 
 export {
+  animationSeconds,
   handleGetThumbnail,
   keyedThumbUrlFor,
   removeThumbnail,
@@ -13,6 +14,16 @@ export {
 
 def thumbnailPath(string id) string (
   return thumbnailsDir ++ id ++ ".png"
+)
+
+def animationSeconds(object project) number (
+  object benefits = mistwarpBenefitsForProject(project)
+  if benefits.customProjectBranding != true return 0
+  return if benefits.vanityProjectUrls == true then 15 else 5
+)
+
+def motionFlag(string id) string (
+  return if fs.exists(thumbnailPath(id) ++ ".gif") then "&animated=1" else ""
 )
 
 def handleGetThumbnail(*serve.Context c) (
@@ -40,6 +51,17 @@ def handleGetThumbnail(*serve.Context c) (
   c.setHeader("Cache-Control", headers.cache.toStr())
   c.setHeader("CDN-Cache-Control", headers.cdn.toStr())
   string source = thumbnailsDir ++ file
+  if (c.query("play") ?? "") == "1" and fs.exists(source ++ ".gif") (
+    c.setHeader("Cache-Control", "private, max-age=300")
+    c.setHeader("CDN-Cache-Control", "no-store")
+    auto loaded = loadProject(id)
+    if loaded.ok and thumbnails.CanPlay(source, animationSeconds(loaded.project.assert(object))) (
+      c.setHeader("Content-Type", "image/gif")
+      c.setHeader("X-Content-Type-Options", "nosniff")
+      c.file(source ++ ".gif")
+      return
+    )
+  )
   string sized = thumbnails.Variant(source, smallThumbnailsDir, id, (c.query("w") ?? ""))
   if sized != source (
     c.setHeader("Content-Type", thumbnails.ContentType(sized))
@@ -49,6 +71,7 @@ def handleGetThumbnail(*serve.Context c) (
 )
 
 def removeThumbnail(string id) (
+  void fs.remove(thumbnailPath(id) ++ ".gif")
   void fs.remove(thumbnailPath(id))
   thumbnails.Remove(smallThumbnailsDir, id)
 )
@@ -87,7 +110,7 @@ def thumbUrlFor(object project) string (
   if source.len == 0 (
     return ""
   )
-  return appURL ++ "/thumbnails/" ++ source.id.toStr() ++ ".png?v=" ++ source.edited.toStr()
+  return appURL ++ "/thumbnails/" ++ source.id.toStr() ++ ".png?v=" ++ source.edited.toStr() ++ motionFlag(source.id.toStr())
 )
 
 def thumbnailFileFor(object project) string (
@@ -107,7 +130,7 @@ def keyedThumbUrlFor(object project) string (
   if !fs.exists(thumbnailPath(id)) (
     return thumbUrlFor(project)
   )
-  return appURL ++ "/thumbnails/" ++ id ++ ".png?v=" ++ project.edited.toStr() ++ "&k=" ++ thumbnailKey(thumbnailSecret, id, projectViewKey(project))
+  return appURL ++ "/thumbnails/" ++ id ++ ".png?v=" ++ project.edited.toStr() ++ motionFlag(id) ++ "&k=" ++ thumbnailKey(thumbnailSecret, id, projectViewKey(project))
 )
 
 def viewerThumbEntries(array entries) array (
