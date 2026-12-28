@@ -1,0 +1,304 @@
+import "std:testing"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/storagefs"
+import "./addressing.osl"
+import "../history_assets/records.osl"
+import "./kept_versions.osl"
+
+boolean r2Local = false
+string work = "/tmp/mistwarp-kept-versions-test-" ++ timestamp.toStr() ++ "/"
+string projectsDir = work ++ "projects/"
+string trashDir = work ++ "trash/"
+string keptVersionsDir = work ++ "kept/"
+string r2StorageIndexFile = work ++ "index.json"
+array folders = [projectsDir, trashDir, work ++ "project-json", work ++ "project-workspaces"]
+for i folders.len (
+  void fs.mkdir(folders[i].toStr(), {recursive: true})
+)
+
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  auto parsed = json.parse(fs.readFile(path).unwrapOr(""), {type: "object"})
+  return if parsed.isErr() then {ok: false} else {ok: true, data: parsed.unwrap()}
+)
+def writeFile(string path, object data) boolean (
+  return fs.writeFile(path, json.stringify(data)).isOk()
+)
+array queue = []
+boolean queueReads = true
+def readR2UploadQueue() object (
+  return {ok: queueReads, items: queue}
+)
+object sizes = {}
+array asked = []
+def r2StoredSize(string key) number (
+  asked.append(key)
+  return if sizes.contains(key) then sizes[key].toNum() else -1
+)
+array unlisted = []
+def recordR2Removed(string key) (
+  unlisted.append(key)
+)
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+def localBlobPath(string key) string (
+  return work ++ key
+)
+def projectSaveLock(string id) string (
+  return "save-" ++ id
+)
+array removed = []
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
+  if keptVersionUse(key).used != true (
+    removed.append(key)
+  )
+  return true
+)
+array dropped = []
+def deleteUnusedAssets(array names, array leavingIds) (
+  dropped ++= names
+)
+
+string path = projectsDir ++ "p1.json"
+def version(string name) object (
+  return {id: "p1", owner: "sam", jsonKey: "project-json/" ++ name, workspaceKey: "project-workspaces/" ++ name, assets: [name ++ ".svg"], historyAssets: [name ++ ".wav"]}
+)
+def filesOf(string name) array (
+  return ["project-json/" ++ name, "project-workspaces/" ++ name]
+)
+def upload(string name) (
+  object data = if readFile(r2StorageIndexFile).ok then readFile(r2StorageIndexFile).data.assert(object) else {objects: {}}
+  object objects = data.objects
+  array files = filesOf(name)
+  for i files.len (
+    objects[files[i].toStr()] = {size: 5}
+    sizes[files[i].toStr()] = 5
+  )
+  void writeFile(r2StorageIndexFile, {objects: objects})
+  queue = queue.filter(def(any item) boolean -> !files.contains(item.assert(object).key))
+)
+def isExactly(array names, array wanted) boolean (
+  return names.len == wanted.len and names.filter(def(any name) boolean -> !wanted.contains(name)).len == 0
+)
+def saveVersion(object next, array staged) (
+  for i staged.len (
+    queue = queue.filter(def(any item) boolean -> item.assert(object).key != staged[i])
+    queue.append({key: staged[i]})
+  )
+  object loaded = readFile(path)
+  if loaded.ok (
+    keepReplacedVersion(versionRecord(loaded.data.assert(object)), next)
+  )
+  void writeFile(path, next)
+)
+def save(string name) (
+  saveVersion(version(name), filesOf(name))
+)
+def shared(string json, string history) object (
+  return {id: "p1", jsonKey: "project-json/" ++ json, workspaceKey: "project-workspaces/" ++ history, assets: ["cat.svg"], historyAssets: []}
+)
+def listInR2(string key, number size) (
+  object data = readFile(r2StorageIndexFile).data.assert(object)
+  object objects = data.objects
+  objects[key] = {size: size}
+  sizes[key] = size
+  void writeFile(r2StorageIndexFile, data)
+)
+array later = []
+def cleanUpStorageKeyLater(string key, boolean workspace) (
+  later.append(key)
+)
+def kept() string (
+  object loaded = readFile(keptVersionsDir ++ "p1.json")
+  return if loaded.ok then loaded.data.assert(object).jsonKey.toStr() else ""
+)
+def startAgain(string name) (
+  void fs.remove(keptVersionsDir)
+  void fs.mkdir(keptVersionsDir)
+  void fs.remove(path)
+  void fs.remove(trashDir ++ "p1.json")
+  void fs.remove(r2StorageIndexFile)
+  queue = []
+  sizes = {}
+  removed = []
+  dropped = []
+  unlisted = []
+  later = []
+  save(name)
+  upload(name)
+)
+
+testing.assert(keptVersionUse("project-json/a").used == false and keptVersionUse("project-json/a").unreadable == "", "nothing is kept before the folder exists")
+startAgain("a")
+save("a")
+testing.assert(kept() == "", "a save that keeps the files keeps nothing extra")
+startAgain("a")
+object partList = readFile(r2StorageIndexFile).data.assert(object)
+object partObjects = partList.objects
+partObjects.delete("project-workspaces/a")
+void writeFile(r2StorageIndexFile, partList)
+save("b")
+testing.assert(kept() == "", "a version whose history R2 isn't known to have is not kept")
+startAgain("a")
+void fs.remove(r2StorageIndexFile)
+save("b")
+testing.assert(kept() == "", "nor any while nothing has been uploaded")
+startAgain("a")
+void fs.writeFile(r2StorageIndexFile, "broken")
+save("b")
+testing.assert(kept() == "project-json/a", "one is kept when the list of uploads can't be read")
+
+startAgain("a")
+save("b")
+testing.assert(kept() == "project-json/a", "the replaced version is kept while the new one waits for R2")
+object record = readFile(keptVersionsDir ++ "p1.json").data.assert(object)
+testing.assert(!record.contains("owner") and record.len == 5, "only its files are noted")
+testing.assert(keptVersionUse("project-json/a").kept == true and keptVersionUse("project-workspaces/a").kept == true and keptVersionUse("project-json/b").used == false, "its project and history count as used")
+object used = {}
+testing.assert(addKeptAssets(used) and used.getKeys() == ["a.svg", "a.wav"], "so do its assets")
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a" and removed.len == 0, "it stays until the new one is uploaded")
+
+save("c")
+save("d")
+testing.assert(kept() == "project-json/a" and fs.readDir(keptVersionsDir).unwrap().len == 1, "repeated saves still keep the last uploaded version, and only one")
+upload("c")
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a", "an upload of an older save doesn't release it")
+queue.append({key: "assets/d.svg"})
+upload("d")
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a", "neither does an upload that still misses an asset")
+queue = [{key: "project-json/d", uploaded: true}]
+asked = []
+releaseKeptVersions()
+testing.assert(kept() == "" and isExactly(removed, filesOf("a")) and dropped == ["a.wav"] and asked == filesOf("d"), "it goes once R2 itself has all of the new one")
+
+startAgain("a")
+save("b")
+upload("b")
+save("c")
+testing.assert(kept() == "project-json/b" and isExactly(later, filesOf("a")), "a newer uploaded version takes its place, and the older one's files are cleaned up")
+
+startAgain("a")
+saveVersion(shared("a", "a"), [])
+listInR2("assets/cat.svg", 5)
+saveVersion(shared("b", "b"), filesOf("b") ++ ["assets/cat.svg"])
+testing.assert(kept() == "project-json/a", "a version is kept when the save queues an asset they share again")
+upload("b")
+releaseKeptVersions()
+testing.assert(kept() == "", "and released while that asset waits, as R2 has it")
+saveVersion(shared("b", "c"), ["project-json/b", "project-workspaces/c", "assets/cat.svg"])
+testing.assert(readFile(keptVersionsDir ++ "p1.json").data.assert(object).workspaceLayers == ["project-workspaces/b"], "a version is kept when only the history changes")
+upload("c")
+queue = [{key: "project-json/b"}]
+saveVersion(shared("d", "d"), filesOf("d"))
+testing.assert(readFile(keptVersionsDir ++ "p1.json").data.assert(object).workspaceLayers == ["project-workspaces/b"], "one with a file queued again never replaces a kept one")
+startAgain("a")
+saveVersion(shared("a", "a"), [])
+listInR2("assets/cat.svg", 0)
+saveVersion(shared("b", "b"), filesOf("b") ++ ["assets/cat.svg"])
+testing.assert(kept() == "", "an asset that is empty in R2 and waiting is not stored")
+startAgain("a")
+object legacy = {id: "p1", jsonKey: "projects/p1/project.json", workspaceKey: "project-workspaces/a", assets: [], historyAssets: []}
+listInR2("projects/p1/project.json", 5)
+saveVersion(legacy, [])
+void fs.remove(keptVersionsDir ++ "p1.json")
+saveVersion(shared("b", "b"), filesOf("b") ++ ["projects/p1/project.json"])
+testing.assert(kept() == "", "a queued file without a content hash may differ from the one in R2")
+void writeFile(path, legacy)
+queue = [{key: "projects/p1/project.json", uploaded: true}]
+saveVersion(shared("b", "b"), filesOf("b"))
+testing.assert(kept() == "projects/p1/project.json", "but not once that upload is done")
+
+startAgain("a")
+save("b")
+upload("b")
+sizes.delete("project-workspaces/b")
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a" and unlisted == ["project-workspaces/b"], "it stays when R2 lost the new history, which is no longer listed")
+sizes["project-workspaces/b"] = 0
+void fs.writeFile(work ++ "project-workspaces/b", "local")
+unlisted = []
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a" and unlisted.len == 0, "an empty copy in R2 is no copy, and one still on disk stays listed for upload")
+sizes["project-workspaces/b"] = -2
+void fs.remove(work ++ "project-workspaces/b")
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a" and unlisted.len == 0, "it stays while R2 doesn't answer")
+sizes["project-workspaces/b"] = 5
+sync.lock("save-p1")
+thread.new(releaseKeptVersions).wait()
+testing.assert(kept() == "project-json/a", "it stays while the project is being saved")
+sync.unlock("save-p1")
+void fs.writeFile(path, "null")
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a", "it stays while the project can't be read")
+void fs.rename(path, trashDir ++ "p1.json")
+void writeFile(trashDir ++ "p1.json", version("b"))
+listInR2("project-json/b", 0)
+releaseKeptVersions()
+testing.assert(kept() == "project-json/a", "a project in the trash keeps it until its own version is uploaded")
+listInR2("project-json/b", 5)
+releaseKeptVersions()
+testing.assert(kept() == "" and isExactly(removed, filesOf("a")), "a project in the trash releases it the same way")
+
+startAgain("a")
+save("b")
+void fs.remove(path)
+releaseKeptVersions()
+testing.assert(kept() == "" and isExactly(removed, filesOf("a")) and dropped == ["a.wav"], "it goes with a project that is gone")
+
+startAgain("a")
+save("b")
+object keys = takeKeptVersion("p1")
+testing.assert(kept() == "" and keys["project-json/a"] == false and keys["project-workspaces/a"] == true and takeKeptVersion("p1").len == 0, "deleting a project takes the kept version with it")
+
+startAgain("a")
+queueReads = false
+save("b")
+testing.assert(kept() == "project-json/a", "a version of unknown state is kept too")
+save("c")
+testing.assert(kept() == "project-json/a", "but never replaces one that is kept")
+queueReads = true
+keepReplacedVersion(versionRecord(version("z")), version("z"))
+testing.assert(kept() == "project-json/a", "a save that keeps the files changes nothing")
+void fs.writeFile(keptVersionsDir ++ "p1.json", "null")
+testing.assert(keptVersionUse("project-json/x").unreadable != "" and !addKeptAssets({}), "a kept version that can't be read stops every cleanup")
+upload("c")
+releaseKeptVersions()
+testing.assert(kept() == "" and keptVersionUse("project-json/x").unreadable == "", "until the project is safely stored")
+startAgain("a")
+void fs.remove(path)
+void fs.remove(keptVersionsDir)
+void fs.mkdir(keptVersionsDir)
+def askAbout(array answers) number (
+  object objects = {}
+  sizes = {}
+  asked = []
+  for i answers.len (
+    string id = "q" ++ i.toStr()
+    string key = "project-json/" ++ id
+    objects[key] = {size: 5}
+    sizes[key] = answers[i]
+    void writeFile(projectsDir ++ id ++ ".json", {id: id, jsonKey: key, assets: []})
+    void writeFile(keptVersionsDir ++ id ++ ".json", {id: id, jsonKey: "project-json/old", assets: []})
+  )
+  void writeFile(r2StorageIndexFile, {objects: objects})
+  releaseKeptVersions()
+  return asked.len
+)
+testing.equal(askAbout([-2, -2, -2, 5, 5]), 3, "three questions R2 doesn't answer in a row end the pass")
+testing.equal(askAbout([-2, -2, 5, -2, -2]), 5, "one answer starts the count again")
+
+r2Local = true
+startAgain("a")
+save("b")
+testing.assert(kept() == "", "local storage keeps nothing extra")
+void fs.remove(work)

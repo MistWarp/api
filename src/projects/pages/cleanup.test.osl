@@ -22,8 +22,23 @@ for i folders.len (
 *db.DB testDb = db.open(work ++ "community.db")
 *db.Collection releaseDocs = testDb.collection("releases")
 
+string projectKey = "project-json/shared"
+string historyKey = "project-workspaces/shared"
 object stored = {}
 boolean removable = true
+array keptKeys = []
+string keptUnreadable = ""
+boolean keptDuringScan = false
+def keptVersionUse(string key) object (
+  object use = {used: keptKeys.contains(key), unreadable: keptUnreadable}
+  if use.used == true (
+    use.kept = true
+  )
+  if keptDuringScan (
+    keptKeys = [projectKey, historyKey]
+  )
+  return use
+)
 def isSafeBlobKey(string key) boolean (
   return key != "unsafe"
 )
@@ -52,8 +67,6 @@ def loadProject(string id) object (
   return if res.ok then {ok: true, project: res.data} else {ok: false}
 )
 
-string projectKey = "project-json/shared"
-string historyKey = "project-workspaces/shared"
 def storeFiles() (
   stored = {}
   stored[projectKey] = true
@@ -182,6 +195,23 @@ testing.assert(stored.len == 1 and stored[projectKey] == true and waiting().len 
 void writeFile(projectsDir ++ "other.json", record("other"))
 releaseAssetHold("saving")
 testing.assert(stored[projectKey] == true and waiting().len == 0, "and it stays once the save uses it")
+
+void fs.remove(projectsDir ++ "other.json")
+keptKeys = [projectKey, historyKey]
+testing.assert(keptForLater(), "files of a kept version wait")
+retryStorageCleanup()
+testing.assert(stored.len == 2 and waiting().len == 2, "for as long as it is kept")
+keptUnreadable = "a kept version"
+keptKeys = []
+retryStorageCleanup()
+testing.assert(stored.len == 2 and waiting().len == 2, "and while it can't be read")
+keptUnreadable = ""
+keptDuringScan = true
+retryStorageCleanup()
+testing.assert(stored.len == 2 and waiting().len == 2, "and when a save starts keeping them during the check")
+keptDuringScan = false
+keptKeys = []
+testing.assert(goesOnRetry(), "and leave after it")
 
 void fs.writeFile(projectsDir ++ "other.json", "null")
 void fs.writeFile(unfinishedStorageCleanupFile, "null")

@@ -17,6 +17,19 @@ void fs.mkdir(trashDir, {recursive: true})
 
 object stored = {}
 boolean copyEndsDuringPurge = false
+object keptKeys = {}
+object kinds = {}
+array keptAssets = []
+array leaving = []
+def takeKeptVersion(string id) object (
+  object taken = keptKeys
+  keptKeys = {}
+  keptAssets = []
+  return taken
+)
+def keptAssetsOf(string id) array (
+  return keptAssets
+)
 
 def randomString(number length) string (
   return "r" ++ length.toStr()
@@ -40,6 +53,7 @@ def deleteTrashedProjectFile(string id) boolean (
   return fs.remove(trashDir ++ id ++ ".json").isOk()
 )
 def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
+  kinds[key] = workspace
   if !claimStorageKey(key, workspace) (
     return false
   )
@@ -50,6 +64,7 @@ def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean wor
   return true
 )
 def deleteUnusedAssets(array candidates, array leavingIds) (
+  leaving = candidates
   if copyEndsDuringPurge (
     releaseAssetHold("copying")
   )
@@ -120,6 +135,21 @@ trashProject()
 holdAssets("copying", ["json", "history"])
 copyEndsDuringPurge = true
 testing.assert(purge() and stored.len == 0, "files leave when the copy ends before the trash record is deleted")
+
+copyEndsDuringPurge = false
+trashProject()
+stored.oldjson = true
+stored.oldhistory = true
+keptKeys = {oldjson: false, oldhistory: true}
+keptAssets = ["old.svg"]
+testing.assert(purge() and stored.len == 0 and keptKeys.len == 0 and leaving == ["old.svg"], "the version kept from its last save goes with it")
+trashProject()
+stored.oldhistory = true
+keptKeys = {oldhistory: true}
+holdAssets("copying", ["oldhistory"])
+testing.assert(purge() and stored.len == 1 and kinds.oldhistory == true, "except a file being copied")
+releaseAssetHold("copying")
+testing.assert(stored.len == 0, "until the copy ends")
 
 testDb.close()
 void fs.remove(work)
