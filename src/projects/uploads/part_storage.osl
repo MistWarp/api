@@ -36,7 +36,21 @@ def removeStagedUploadPart(string token, object metadata) (
   void fs.remove(stagedUploadPartMetaPath(token))
 )
 
-def readStagedUploadPart(string token, string projectId, string kind, string userId) object (
+def writeUploadPartMeta(string token, object metadata) boolean (
+  string path = stagedUploadPartMetaPath(token)
+  string tmpPath = path ++ ".tmp." ++ randomString(8)
+  if !fs.writeFile(tmpPath, json.stringify(metadata), {durable: false}).isOk() (
+    void fs.remove(tmpPath)
+    return false
+  )
+  if !fs.rename(tmpPath, path).isOk() (
+    void fs.remove(tmpPath)
+    return false
+  )
+  return true
+)
+
+def stagedUploadPartPathInfo(string token, string projectId, string kind, string userId) object (
   if !validUploadPartToken(token) (
     return {ok: false, error: "invalid staged upload token"}
   )
@@ -54,13 +68,26 @@ def readStagedUploadPart(string token, string projectId, string kind, string use
   if metadata.contains("complete") and metadata.complete != true and metadata.expires.toNum() >= timestamp (
     return {ok: false, error: "staged upload is incomplete"}
   )
-  if metadata.expires.toNum() < timestamp or !fs.exists(stagedUploadPartDataPath(token)) (
+  string dataPath = stagedUploadPartDataPath(token)
+  if metadata.expires.toNum() < timestamp or !fs.exists(dataPath) (
     removeStagedUploadPart(token, metadata)
     return {ok: false, error: "staged upload expired; upload it again"}
   )
-  byte[] data = fs.readFileBytes(stagedUploadPartDataPath(token)).unwrapOr("".as<byte[]>)
-  if data.len != metadata.size.toNum() (
+  number actualSize = fs.size(dataPath).unwrapOr(-1)
+  if actualSize != metadata.size.toNum() (
     removeStagedUploadPart(token, metadata)
+    return {ok: false, error: "staged upload is incomplete"}
+  )
+  return {ok: true, path: dataPath, size: actualSize}
+)
+
+def readStagedUploadPart(string token, string projectId, string kind, string userId) object (
+  object info = stagedUploadPartPathInfo(token, projectId, kind, userId)
+  if !info.ok (
+    return info
+  )
+  byte[] data = fs.readFileBytes(info.path.toStr()).unwrapOr("".as<byte[]>)
+  if data.len != info.size.toNum() (
     return {ok: false, error: "staged upload is incomplete"}
   )
   return {ok: true, file: {data: data, size: data.len}}
@@ -125,7 +152,7 @@ def reserveUploadPart(string token, object metadata) string (
   if reservedBytes > maxStagedUploadBytes or userBytes > maxStagedUploadBytesPerUser or parts > maxStagedUploads or userParts > maxStagedUploadsPerUser (
     return "full"
   )
-  if !writeFile(stagedUploadPartMetaPath(token), metadata) (
+  if !writeUploadPartMeta(token, metadata) (
     return "failed"
   )
   return ""

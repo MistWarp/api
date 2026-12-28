@@ -13,7 +13,7 @@ def recordUsesKey(object record, string key, boolean workspace) boolean (
   return (record.jsonKey ?? "").toStr() == key
 )
 
-def projectsUsingKey(string directory, string key, string excludedId, boolean workspace) object (
+def projectsUsingKey(string directory, string key, string excludedId, boolean workspace, object seen) object (
   object records = recordsIn(directory)
   if !records.ok (
     return {used: false, unreadable: directory}
@@ -22,11 +22,18 @@ def projectsUsingKey(string directory, string key, string excludedId, boolean wo
   for i files.len (
     string path = directory ++ files[i].toStr()
     if path.endsWith(".json") (
+      string stamp = storagefs.FileStamp(path)
+      if stamp != "" and seen.contains(path) and seen[path].toStr() == stamp (
+        continue
+      )
       auto loaded = readFile(path)
       if unreadableRecord(loaded, path) (
         return {used: false, unreadable: path}
       )
       if loaded.ok (
+        if stamp != "" (
+          seen[path] = stamp
+        )
         object project = loaded.data.assert(object)
         if project.id.toStr() != excludedId and recordUsesKey(project, key, workspace) (
           return {used: true, unreadable: ""}
@@ -80,9 +87,10 @@ def storageKeyUse(string key, string excludedId, boolean workspace) object (
 )
 
 def recordedKeyUse(string key, string excludedId, boolean workspace) object (
+  object seen = {}
   array directories = [projectsDir, trashDir, projectsDir]
   for i directories.len (
-    object use = projectsUsingKey(directories[i].toStr(), key, excludedId, workspace)
+    object use = projectsUsingKey(directories[i].toStr(), key, excludedId, workspace, seen)
     if use.used == true or use.unreadable != "" (
       return use
     )

@@ -10,22 +10,97 @@ export {
   roturStorageFullResponse,
   storageDetails,
   storageFullResponse,
+  trashedProjectMeta,
   trashedProjectsOwnedBy
 }
 
+*cache.Cache trashedMetaCache = cache.new({capacity: 50000, ttl: 300000})
+
+def trashedProjectMeta(string file) object (
+  string path = trashDir ++ file
+  string stamp = storagefs.FileStamp(path)
+  if stamp == "" (
+    trashedMetaCache.delete(path)
+    return {}
+  )
+  if trashedMetaCache.has(path) (
+    object cached = trashedMetaCache.get(path).assertElse(object, {})
+    if (cached.stamp ?? "").toStr() == stamp (
+      return cached
+    )
+  )
+  auto loaded = readFile(path)
+  if !loaded.ok (
+    return {}
+  )
+  object project = loaded.data.assert(object)
+  object meta = {
+    stamp: stamp,
+    id: (project.id ?? "").toStr(),
+    owner: (project.owner ?? "").toStr(),
+    ownerId: (project.ownerId ?? "").toStr(),
+    ownerType: (project.ownerType ?? "").toStr(),
+    title: (project.title ?? "").toStr(),
+    deletedAt: (project.deletedAt ?? 0).toNum(),
+    recoveryDays: (project.recoveryDays ?? 0).toNum(),
+    storageBytes: projectStorageBytes(project),
+    edited: (project.edited ?? 0).toNum(),
+    viewKey: projectViewKey(project),
+    remixParent: (project.remixParent ?? "").toStr()
+  }
+  if project.contains("purgeAt") (
+    meta.purgeAt = (project.purgeAt ?? 0).toNum()
+  )
+  trashedMetaCache.set(path, meta)
+  return meta
+)
+
+def storageDetailsWith(string username, string userId, array entries, array trashed, number backpackBytes) object (
+  if usesRoturStorage(userId) (
+    object allowance = ledgerAllowance(userId)
+    if allowance.ok != true (
+      return {shared: true, known: false, used: 0, pending: 0, limit: 0, remaining: 0, mistwarp: ownerStorageBytesFrom(entries, trashed, backpackBytes)}
+    )
+    return {shared: true, known: true, used: allowance.used, pending: 0, limit: allowance.max, remaining: allowance.available, mistwarp: allowance.bytes + allowance.reserved}
+  )
+  number limit = mistwarpBenefitsForUsername(username).storageBytes.toNum()
+  number used = ownerStorageBytesFrom(entries, trashed, backpackBytes)
+  number pending = quotaTotalBytes(pendingUploadEvents(username), timestamp, quotaWindowMs)
+  number remaining = limit - used - pending
+  if remaining < 0 (
+    remaining = 0
+  )
+  return {shared: false, known: true, used: used, pending: pending, limit: limit, remaining: remaining, mistwarp: used}
+)
+
+def ownerStorageBytesFrom(array entries, array trashed, number backpackBytes) number (
+  number total = backpackBytes
+  for i entries.len (
+    object entry = entries[i].assert(object)
+    total += (entry.sizeBytes ?? 0).toNum() + (entry.historyBytes ?? 0).toNum()
+  )
+  for i trashed.len (
+    object project = trashed[i].assert(object)
+    total += (project.storageBytes ?? projectStorageBytes(project)).toNum()
+  )
+  return total
+)
+
 def handleGetMyQuota(*serve.Context c) (
   string username = contextString(c, "username")
-  object details = storageDetails(username)
-  array projects = []
+  string userId = contextString(c, "userId")
   array entries = ownerIndexEntries(username, true)
+  array trashed = trashedProjectsOwnedBy(userId, username)
+  number backpackBytes = backpackStoredBytes(userId)
+  object details = storageDetailsWith(username, userId, entries, trashed, backpackBytes)
+  array projects = []
   for i entries.len (
     object entry = entries[i].assert(object)
     projects.append({id: entry.id, title: entry.title, bytes: (entry.sizeBytes ?? 0).toNum() + (entry.historyBytes ?? 0).toNum(), trashed: false})
   )
-  array trashed = trashedProjectsOwnedBy(contextString(c, "userId"), username)
   for i trashed.len (
     object project = trashed[i].assert(object)
-    projects.append({id: project.id, title: project.title, bytes: projectStorageBytes(project), trashed: true})
+    projects.append({id: project.id, title: project.title, bytes: (project.storageBytes ?? projectStorageBytes(project)).toNum(), trashed: true})
   )
   projects.sortBy("bytes", "descending")
   c.json(200, {
@@ -37,7 +112,7 @@ def handleGetMyQuota(*serve.Context c) (
     limit: details.limit,
     remaining: details.remaining,
     mistwarp: details.mistwarp,
-    backpack: backpackStoredBytes(contextString(c, "userId")),
+    backpack: backpackBytes,
     largest: paginate(projects, 0, 5),
     membershipUrl: roturMembershipUrl
   })
@@ -65,12 +140,9 @@ def trashedProjectsOwnedBy(string userId, string username) array (
   for i trashFiles.len (
     string file = trashFiles[i].toStr()
     if file.endsWith(".json") (
-      auto loaded = readFile(trashDir ++ file)
-      if loaded.ok (
-        object project = loaded.data.assert(object)
-        if identityMatches((project.ownerId ?? "").toStr(), project.owner.toStr(), userId, username) (
-          owned.append(project)
-        )
+      object meta = trashedProjectMeta(file)
+      if meta.len > 0 and identityMatches((meta.ownerId ?? "").toStr(), (meta.owner ?? "").toStr(), userId, username) (
+        owned.append(meta)
       )
     )
   )
@@ -78,18 +150,8 @@ def trashedProjectsOwnedBy(string userId, string username) array (
 )
 
 def ownerStorageBytes(string username) number (
-  number total = 0
-  array entries = ownerIndexEntries(username, true)
-  for i entries.len (
-    object entry = entries[i].assert(object)
-    total += (entry.sizeBytes ?? 0).toNum() + (entry.historyBytes ?? 0).toNum()
-  )
-  array trashed = trashedProjectsOwnedBy(userIdForUsername(username), username)
-  for i trashed.len (
-    total += projectStorageBytes(trashed[i].assert(object))
-  )
-  total += backpackStoredBytes(userIdForUsername(username))
-  return total
+  string userId = userIdForUsername(username)
+  return ownerStorageBytesFrom(ownerIndexEntries(username, true), trashedProjectsOwnedBy(userId, username), backpackStoredBytes(userId))
 )
 
 def storageDetails(string username) object (

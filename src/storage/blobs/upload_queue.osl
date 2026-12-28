@@ -1,13 +1,66 @@
 export {
   flushR2UploadQueue,
   loadR2UploadQueue,
+  noteProjectActivityLocked,
   pendingR2UploadKeys,
   projectStorageActivityAt,
   stageR2Blob,
+  stageR2File,
   stageR2Files
 }
 
 *cache.Cache pendingR2UploadKeysCache = cache.new({capacity: 1, ttl: 30000})
+string[number] deletingR2Keys = {}
+number projectActivityEpoch = 0
+
+def noteProjectActivityLocked() (
+  projectActivityEpoch += 1
+)
+
+def beginR2Deletes(array keys) boolean (
+  if !reserveR2Deletes(keys) (
+    return false
+  )
+  for i keys.len (
+    string gate = "r2-transfer:" ++ keys[i].toStr()
+    sync.lock(gate)
+    sync.unlock(gate)
+  )
+  return true
+)
+
+def reserveR2Deletes(array keys) boolean (
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  if !readR2UploadQueue().ok (
+    return false
+  )
+  for i keys.len (
+    string key = keys[i].toStr()
+    deletingR2Keys[key] = (deletingR2Keys[key] ?? 0) + 1
+  )
+  return true
+)
+
+def endR2Deletes(array keys) (
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  for i keys.len (
+    string key = keys[i].toStr()
+    number count = (deletingR2Keys[key] ?? 0) - 1
+    if count <= 0 (
+      deletingR2Keys.delete(key)
+    ) else (
+      deletingR2Keys[key] = count
+    )
+  )
+)
+
+def isDeletingR2Key(string key) boolean (
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  return deletingR2Keys.contains(key)
+)
 
 def pendingR2UploadKeys() string[boolean] (
   if pendingR2UploadKeysCache.has("keys") (
@@ -127,6 +180,9 @@ def stageR2Blob(string key, BlobBody body, string contentType, string contentEnc
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
+  if deletingR2Keys.contains(key) (
+    return false
+  )
   string path = localBlobPath(key)
   boolean saved = true
   if !fs.exists(path) or !localCopyIntact(key, path) (
@@ -137,6 +193,10 @@ def stageR2Blob(string key, BlobBody body, string contentType, string contentEnc
     saved = queueR2UploadsLocked([{key: key, contentType: contentType, contentEncoding: contentEncoding}])
   )
   return saved
+)
+
+def stageR2File(string key, string sourcePath, string contentType, string contentEncoding) boolean (
+  return stageR2Files([{key: key, path: sourcePath, contentType: contentType, contentEncoding: contentEncoding}])
 )
 
 def stageR2Files(array files) boolean (
@@ -155,6 +215,11 @@ def stageR2Files(array files) boolean (
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
+  for i files.len (
+    if deletingR2Keys.contains(files[i].assert(object).key.toStr()) (
+      return false
+    )
+  )
   object batch = json.parse(storagefs.StoreFilesJSON(sources, destinations), {type: "object"}).unwrap().assert(object)
   boolean saved = batch.ok == true
   if saved and !r2Local (
@@ -177,6 +242,12 @@ def stageR2Files(array files) boolean (
 
 def confirmUploaded(object item, string path, object stored, object budget, object uploads) boolean (
   string key = item.key.toStr()
+  string gate = "r2-transfer:" ++ key
+  sync.lock(gate)
+  defer sync.unlock(gate)
+  if isDeletingR2Key(key) (
+    return false
+  )
   boolean listed = (item.uploaded ?? false).assert(boolean) or (stored.contains(key) and !key.startsWith("projects/"))
   if storagefs.Missing(path) (
     return listed
@@ -212,17 +283,17 @@ def flushR2UploadQueue() (
   if r2Local (
     return
   )
+  sync.lock("r2-flush")
+  defer sync.unlock("r2-flush")
   sync.lock("r2-upload-queue")
-  defer sync.unlock("r2-upload-queue")
+  number startEpoch = projectActivityEpoch
   object activityResult = loadR2BlobActivity()
-  if !activityResult.ok (
+  object queueResult = if activityResult.ok then readR2UploadQueue() else {ok: false}
+  sync.unlock("r2-upload-queue")
+  if !activityResult.ok or !queueResult.ok (
     return
   )
   object activity = activityResult.activity.assert(object)
-  object queueResult = readR2UploadQueue()
-  if !queueResult.ok (
-    return
-  )
   array items = queueResult.items.assert(array)
   auto storedResult = readFile(r2StorageIndexFile)
   object stored = if storedResult.ok then (storedResult.data.assert(object).objects ?? {}).assertElse(object, {}) else {}
@@ -232,57 +303,147 @@ def flushR2UploadQueue() (
   )
   object budget = newRemoteBudget()
   number now = timestamp
-  array remaining = []
-  array postponed = []
+  object itemActions = {}
   object uploads = {items: 0, bytes: 0, failures: 0}
   for i items.len (
     object item = items[i].assertElse(object, {})
     string key = item.key.toStr()
     string path = localBlobPath(key)
-    boolean removed = !isSafeBlobKey(key)
+    if !isSafeBlobKey(key) (
+      itemActions[key] = {kind: "drop", queuedAt: (item.queuedAt ?? 0).toNum()}
+      continue
+    )
+    if isDeletingR2Key(key) (
+      continue
+    )
     number uploadAge = now - (item.firstQueuedAt ?? item.queuedAt ?? now).toNum()
-    if !removed and (r2UploadReady(item, activity, now) or uploadAge >= 3600000) (
+    if r2UploadReady(item, activity, now) or uploadAge >= 3600000 (
       if confirmUploaded(item, path, stored, budget, uploads) (
-        item.uploaded = true
-        removed = !fs.exists(path) or !r2UploadReady(item, activity, now) or fs.remove(path).isOk()
+        boolean canEvict = r2UploadReady(item, activity, now)
+        itemActions[key] = {kind: "uploaded", evict: canEvict, queuedAt: (item.queuedAt ?? 0).toNum()}
+      ) else if budget.postponed.assert(object).contains(key) (
+        itemActions[key] = {kind: "postpone", queuedAt: (item.queuedAt ?? 0).toNum()}
       )
     )
-    if !removed and budget.postponed.assert(object).contains(key) (
-      postponed.append(item)
-    ) else if !removed (
-      remaining.append(item)
-    )
   )
+  array extraMissing = []
   array storedKeys = stored.getKeys()
   for i storedKeys.len (
     string key = storedKeys[i].toStr()
     string path = localBlobPath(key)
-    if !queued.contains(key) and isSafeBlobKey(key) and !key.startsWith("projects/") and fs.exists(path) (
+    if !queued.contains(key) and isSafeBlobKey(key) and !key.startsWith("projects/") and fs.exists(path) and !isDeletingR2Key(key) (
       if r2UploadReady({key: key, queuedAt: 0}, activity, now) (
         string copy = remoteCopy(key, path, budget)
         if copy == "stored" (
-          void fs.remove(path)
+          itemActions[key] = {kind: "evict_stored"}
         ) else if copy == "missing" or (copy == "different" and hashInKey(key) != "") (
-          remaining.append(missingUpload(key, now))
+          extraMissing.append(missingUpload(key, now))
         )
       )
     )
   )
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  boolean activityMoved = projectActivityEpoch != startEpoch
+  object latestQueue = readR2UploadQueue()
+  if !latestQueue.ok (
+    return
+  )
+  array latestItems = latestQueue.items.assert(array)
+  array remaining = []
+  array postponed = []
+  object present = {}
+  for i latestItems.len (
+    object item = latestItems[i].assertElse(object, {})
+    string key = item.key.toStr()
+    present[key] = true
+    if !isSafeBlobKey(key) (
+      continue
+    )
+    if !itemActions.contains(key) or deletingR2Keys.contains(key) (
+      remaining.append(item)
+      continue
+    )
+    object action = itemActions[key].assert(object)
+    string kind = action.kind.toStr()
+    boolean touched = (item.queuedAt ?? 0).toNum() != action.queuedAt.toNum()
+    if kind == "drop" (
+      if touched (
+        remaining.append(item)
+      )
+    ) else if kind == "uploaded" (
+      item.uploaded = true
+      string path = localBlobPath(key)
+      boolean removed = !fs.exists(path) or (!touched and !activityMoved and action.evict == true and fs.remove(path).isOk())
+      if !removed (
+        remaining.append(item)
+      )
+    ) else if kind == "postpone" (
+      if touched (
+        remaining.append(item)
+      ) else (
+        postponed.append(item)
+      )
+    ) else (
+      remaining.append(item)
+    )
+  )
+  for key of itemActions (
+    object action = itemActions[key].assert(object)
+    if action.kind.toStr() == "evict_stored" and !present.contains(key) and !deletingR2Keys.contains(key) and !activityMoved (
+      void fs.remove(localBlobPath(key))
+    )
+  )
+  for i extraMissing.len (
+    object missing = extraMissing[i].assert(object)
+    string key = missing.key.toStr()
+    if !present.contains(key) and !deletingR2Keys.contains(key) (
+      remaining.append(missing)
+    )
+  )
+  pendingR2UploadKeysCache.delete("keys")
   replaceFile(r2UploadQueueFile, {items: remaining ++ postponed})
 )
 
-def removeQueuedR2UploadLocked(string key) boolean (
+def unUploadedQueuedKeysLocked(array items) string[boolean] (
+  string[boolean] pending = {}
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if (item.uploaded ?? false) != true (
+      pending[(item.key ?? "").toStr()] = true
+    )
+  )
+  return pending
+)
+
+def removeQueuedR2UploadsLocked(string[boolean] drop) boolean (
+  if drop.len == 0 (
+    return true
+  )
   object queueResult = readR2UploadQueue()
   if !queueResult.ok (
     return false
   )
   array items = queueResult.items.assert(array)
   array remaining = []
+  boolean changed = false
   for i items.len (
     object item = items[i].assertElse(object, {})
-    if item.key.toStr() != key (
+    if drop.contains((item.key ?? "").toStr()) (
+      changed = true
+    ) else (
       remaining.append(item)
     )
   )
+  if !changed (
+    return true
+  )
+  pendingR2UploadKeysCache.delete("keys")
   return replaceFile(r2UploadQueueFile, {items: remaining})
+)
+
+def removeQueuedR2UploadLocked(string key) boolean (
+  string[boolean] drop = {}
+  drop[key] = true
+  return removeQueuedR2UploadsLocked(drop)
 )

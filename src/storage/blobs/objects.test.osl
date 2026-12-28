@@ -1,0 +1,341 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:requests"
+import "std:serve"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/storagefs"
+import "./addressing.osl"
+
+string testDir = "/tmp/mistwarp-objects-batch-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(testDir, {recursive: true})
+string r2UploadQueueFile = testDir ++ "queue.json"
+string r2StorageIndexFile = testDir ++ "stored.json"
+boolean r2Local = false
+number queueWrites = 0
+number indexWrites = 0
+array remoteDeletes = []
+string failDeleteKey = ""
+string throwDeleteKey = ""
+number deleteDelayMs = 0
+
+*cache.Cache storedAssetSizesCache = cache.new({capacity: 2, ttl: 60000})
+string[number] deletingR2Keys = {}
+
+def beginR2Deletes(array keys) boolean (
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  if !readR2UploadQueue().ok (
+    return false
+  )
+  for i keys.len (
+    string key = keys[i].toStr()
+    deletingR2Keys[key] = (deletingR2Keys[key] ?? 0) + 1
+  )
+  return true
+)
+
+def endR2Deletes(array keys) (
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  for i keys.len (
+    string key = keys[i].toStr()
+    number count = (deletingR2Keys[key] ?? 0) - 1
+    if count <= 0 (
+      deletingR2Keys.delete(key)
+    ) else (
+      deletingR2Keys[key] = count
+    )
+  )
+)
+
+def isSafeBlobKey(string key) boolean (
+  return key != "" and !key.contains("..")
+)
+
+def localBlobPath(string key) string (
+  return testDir ++ "blobs/" ++ key
+)
+
+def parentDirOf(string path) string (
+  array parts = path.split("/")
+  string parent = ""
+  if parts.len > 1 (
+    for i in 1 to (parts.len - 1) (
+      parent ++= parts[i] ++ "/"
+    )
+  )
+  return parent
+)
+
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  auto parsed = json.parse(fs.readFile(path), {type: "object"})
+  return if parsed.isErr() then {ok: false} else {ok: true, data: parsed.unwrap()}
+)
+
+def replaceFile(string path, object data) boolean (
+  if path == r2UploadQueueFile (
+    queueWrites += 1
+  )
+  if path == r2StorageIndexFile (
+    indexWrites += 1
+  )
+  return fs.writeFile(path, json.stringify(data)).isOk()
+)
+
+def readR2UploadQueue() object (
+  auto loaded = readFile(r2UploadQueueFile)
+  if loaded.ok (
+    return {ok: true, items: loaded.data.assert(object).items}
+  )
+  return {ok: true, items: []}
+)
+
+*cache.Cache pendingR2UploadKeysCache = cache.new({capacity: 1, ttl: 30000})
+
+def unUploadedQueuedKeysLocked(array items) string[boolean] (
+  string[boolean] pending = {}
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if (item.uploaded ?? false) != true (
+      pending[(item.key ?? "").toStr()] = true
+    )
+  )
+  return pending
+)
+
+def removeQueuedR2UploadsLocked(string[boolean] drop) boolean (
+  if drop.len == 0 (
+    return true
+  )
+  object queueResult = readR2UploadQueue()
+  if !queueResult.ok (
+    return false
+  )
+  array items = queueResult.items.assert(array)
+  array remaining = []
+  boolean changed = false
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    if drop.contains((item.key ?? "").toStr()) (
+      changed = true
+    ) else (
+      remaining.append(item)
+    )
+  )
+  if !changed (
+    return true
+  )
+  pendingR2UploadKeysCache.delete("keys")
+  return replaceFile(r2UploadQueueFile, {items: remaining})
+)
+
+def recordR2RemovedBatch(array keys) (
+  if keys.len == 0 (
+    return
+  )
+  auto loaded = readFile(r2StorageIndexFile)
+  if !loaded.ok (
+    return
+  )
+  object data = loaded.data.assertElse(object, {})
+  object objects = (data.objects ?? {}).assertElse(object, {})
+  boolean changed = false
+  for i keys.len (
+    string key = keys[i].toStr()
+    if objects.contains(key) (
+      objects.delete(key)
+      changed = true
+    )
+  )
+  if changed (
+    data.objects = objects
+    replaceFile(r2StorageIndexFile, data)
+  )
+)
+
+def r2StoredObjectsSnapshot() string[boolean] (
+  string[boolean] keys = {}
+  auto loaded = readFile(r2StorageIndexFile)
+  if !loaded.ok (
+    return keys
+  )
+  object objects = (loaded.data.assertElse(object, {}).objects ?? {}).assertElse(object, {})
+  array names = objects.getKeys()
+  for i names.len (
+    keys[names[i].toStr()] = true
+  )
+  return keys
+)
+
+class FakeDeleteResult (
+  boolean ok = true
+  string kind = ""
+  def isOk() boolean (
+    return self.ok
+  )
+  def isErr() boolean (
+    return !self.ok
+  )
+  def unwrap() byte[] (
+    return "".as<byte[]>
+  )
+  def unwrapOr(byte[] fallback) byte[] (
+    return fallback
+  )
+  def unwrapErr() object (
+    return {kind: self.kind}
+  )
+)
+
+class FakeR2Client (
+  def delete(string key) FakeDeleteResult (
+    if deleteDelayMs > 0 (
+      thread.sleep(deleteDelayMs)
+    )
+    sync.lock("fake-r2-client")
+    remoteDeletes.append(key)
+    sync.unlock("fake-r2-client")
+    if key == throwDeleteKey (
+      throw "boom"
+    )
+    if key == failDeleteKey (
+      return FakeDeleteResult{ok: false, kind: "NetworkError"}
+    )
+    return FakeDeleteResult{ok: true}
+  )
+  def upload(string key, byte[] body, object opts) FakeDeleteResult (
+    return FakeDeleteResult{ok: true}
+  )
+  def download(string key) FakeDeleteResult (
+    return FakeDeleteResult{ok: false, kind: "NotFoundError"}
+  )
+  def presignURL(string key, object opts) string (
+    return ""
+  )
+)
+
+FakeR2Client r2Client = FakeR2Client()
+
+def cacheControlForObjectKey(string key) string (
+  return ""
+)
+def r2ObjectType(string key) string (
+  return "assets"
+)
+def recordR2Stored(object item) (
+  return
+)
+def copyFileReplacing(string src, string dst) boolean (
+  return false
+)
+def copyWorkspaceKeyToPath(string key, string dst) boolean (
+  return false
+)
+def localProjectJsonPathFor(object project, number hops) string (
+  return ""
+)
+def projectJsonIsGzip(object project) boolean (
+  return true
+)
+def gzipProjectJson(string src, string dst) boolean (
+  return false
+)
+number maxProjectJsonBytes = 1000
+number maxStoredProjectJsonBytes = 1000
+number maxWorkspaceFiles = 100
+
+import "./objects.osl"
+
+void fs.mkdir(testDir ++ "blobs/assets", {recursive: true})
+void fs.writeFile(localBlobPath("assets/a.png"), "a")
+void fs.writeFile(localBlobPath("assets/b.png"), "b")
+void fs.writeFile(r2UploadQueueFile, json.stringify({items: [
+  {key: "assets/a.png", uploaded: false},
+  {key: "assets/b.png", uploaded: false}
+]}))
+void fs.writeFile(r2StorageIndexFile, "corrupt json")
+
+string[boolean] res1 = r2RemoveBatch(["assets/a.png", "assets/b.png", "../bad"])
+testing.assert(res1.contains("assets/a.png") and res1.contains("assets/b.png") and !res1.contains("../bad"), "queued keys are removed remotely and unsafe keys rejected")
+testing.equal(remoteDeletes.len, 2, "corrupt storage index still issues remote R2 DELETE for every queued key")
+testing.equal(queueWrites, 1, "batch removal rewrites upload queue once instead of per asset")
+testing.equal(indexWrites, 0, "corrupt storage index is not overwritten")
+testing.assert(!fs.exists(localBlobPath("assets/a.png")) and !fs.exists(localBlobPath("assets/b.png")), "local blobs are removed after confirmed remote delete")
+
+queueWrites = 0
+indexWrites = 0
+remoteDeletes = []
+void fs.writeFile(localBlobPath("assets/unsynced.png"), "u")
+void fs.writeFile(r2UploadQueueFile, json.stringify({items: [{key: "assets/unsynced.png"}]}))
+void fs.writeFile(r2StorageIndexFile, json.stringify({objects: {}}))
+failDeleteKey = "assets/unsynced.png"
+string[boolean] resUnsynced = r2RemoveBatch(["assets/unsynced.png"])
+testing.equal(remoteDeletes.len, 1, "unsynced index still attempts remote R2 DELETE")
+testing.assert(!resUnsynced.contains("assets/unsynced.png") and fs.exists(localBlobPath("assets/unsynced.png")), "remote failure keeps local blob and retry state")
+failDeleteKey = ""
+
+queueWrites = 0
+indexWrites = 0
+remoteDeletes = []
+void fs.writeFile(localBlobPath("assets/c.png"), "c")
+void fs.writeFile(localBlobPath("assets/d.png"), "d")
+void fs.writeFile(r2UploadQueueFile, json.stringify({items: []}))
+void fs.writeFile(r2StorageIndexFile, json.stringify({syncedAt: 100, objects: {
+  "assets/c.png": {size: 1},
+  "assets/d.png": {size: 1}
+}}))
+failDeleteKey = "assets/d.png"
+
+string[boolean] res2 = r2RemoveBatch(["assets/c.png", "assets/d.png"])
+testing.assert(res2.contains("assets/c.png") and !res2.contains("assets/d.png"), "partial remote failure reports only succeeded keys")
+testing.equal(remoteDeletes.len, 2, "remote R2 keys invoke remote delete")
+testing.equal(indexWrites, 1, "storage index updated once for the batch")
+testing.equal(queueWrites, 0, "upload queue is not rewritten when none of the keys were queued")
+testing.assert(!fs.exists(localBlobPath("assets/c.png")) and fs.exists(localBlobPath("assets/d.png")), "failed remote delete keeps local blob for retry")
+failDeleteKey = ""
+
+remoteDeletes = []
+void fs.writeFile(localBlobPath("assets/ok.png"), "o")
+void fs.writeFile(localBlobPath("assets/boom.png"), "b")
+throwDeleteKey = "assets/boom.png"
+string[boolean] resThrow = r2RemoveBatch(["assets/ok.png", "assets/boom.png"])
+throwDeleteKey = ""
+testing.assert(resThrow.contains("assets/ok.png") and !resThrow.contains("assets/boom.png"), "thrown delete worker does not deadlock and only marks succeeded keys")
+testing.assert(!fs.exists(localBlobPath("assets/ok.png")) and fs.exists(localBlobPath("assets/boom.png")), "thrown delete worker preserves local blob for retry")
+testing.assert(sync.tryLock("r2-upload-queue"), "r2-upload-queue lock is released after worker throw")
+sync.unlock("r2-upload-queue")
+
+remoteDeletes = []
+void fs.writeFile(localBlobPath("assets/slow1.png"), "s1")
+void fs.writeFile(localBlobPath("assets/slow2.png"), "s2")
+deleteDelayMs = 200
+*sync.WaitGroup slowGroup = sync.waitGroup()
+slowGroup.add()
+def runSlowBatch(*sync.WaitGroup g) (
+  defer g.done()
+  void r2RemoveBatch(["assets/slow1.png", "assets/slow2.png"])
+)
+thread.new(runSlowBatch, slowGroup)
+thread.sleep(40)
+boolean lockFreeDuringRemoteDelete = sync.tryLock("r2-upload-queue")
+if lockFreeDuringRemoteDelete (
+  sync.unlock("r2-upload-queue")
+)
+slowGroup.wait()
+deleteDelayMs = 0
+testing.assert(lockFreeDuringRemoteDelete, "r2RemoveBatch does not hold r2-upload-queue across remote R2 DELETE calls")
+
+r2Local = true
+queueWrites = 0
+void fs.writeFile(localBlobPath("assets/e.png"), "e")
+string[boolean] res3 = r2RemoveBatch(["assets/e.png"])
+testing.assert(res3.contains("assets/e.png"), "local mode removes local blob")
+testing.equal(queueWrites, 0, "local mode with empty queue performs zero queue writes")
+
+void fs.remove(testDir)

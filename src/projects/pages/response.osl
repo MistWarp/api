@@ -44,8 +44,71 @@ def projectVersionHistory(object project) object (
   return {branch: branch, commits: commits, graph: graph, virtual: virtual}
 )
 
+*cache.Cache commentDonationCache = cache.new({capacity: 50000, ttl: 300000})
+
+def commentFilesStamp(string projectId) string (
+  string jsonPath = commentsDir ++ "project-" ++ projectId ++ ".json"
+  string jsonlPath = commentsDir ++ "project-" ++ projectId ++ ".jsonl"
+  string s1 = storagefs.FileStamp(jsonPath)
+  string s2 = storagefs.FileStamp(jsonlPath)
+  if s1 == "" and s2 == "" (
+    return ""
+  )
+  string stamp = ""
+  if s1 != "" (
+    stamp ++= "j:" ++ s1
+  )
+  if s2 != "" (
+    stamp ++= "|l:" ++ s2
+  )
+  return stamp
+)
+
+def projectCollaborationSummary(object project) object (
+  array contributors = []
+  if project.contains("collaborators") and project.collaborators != null (
+    array collaborators = project.collaborators.assert(array)
+    for i collaborators.len (
+      object collaborator = collaborators[i].assert(object)
+      string username = collaborator.username.toStr().strip()
+      if username != "" and !contributors.contains(username) (
+        contributors.append(username)
+      )
+    )
+  )
+  if project.contains("mergedContributors") and project.mergedContributors != null (
+    array merged = project.mergedContributors.assert(array)
+    for i merged.len (
+      string username = merged[i].toStr().strip()
+      if username != "" and normalizeUsername(username) != normalizeUsername(project.owner.toStr()) and !contributors.contains(username) (
+        contributors.append(username)
+      )
+    )
+  )
+  number acceptedChanges = 0
+  if project.contains("acceptedChanges") and project.acceptedChanges != null (
+    acceptedChanges = project.acceptedChanges.toNum()
+  )
+  return {
+    teamSize: contributors.len + 1,
+    contributors: contributors,
+    acceptedChanges: acceptedChanges
+  }
+)
+
 def projectCommentDonationAnalytics(object project) object (
-  array comments = loadComments("project-" ++ project.id.toStr())
+  string pid = project.id.toStr()
+  string stamp = commentFilesStamp(pid)
+  if stamp == "" (
+    return {total: 0, count: 0, uniqueDonors: 0, donors: [], recent: []}
+  )
+  if commentDonationCache.has(pid) (
+    object cached = commentDonationCache.get(pid).assertElse(object, {})
+    if (cached.stamp ?? "").toStr() == stamp (
+      return cached.analytics.assert(object)
+    )
+  )
+  array comments = loadComments("project-" ++ pid)
   array donors = []
   array recent = []
   number total = 0
@@ -88,13 +151,15 @@ def projectCommentDonationAnalytics(object project) object (
   )
   donors.sortBy("amount", "descending")
   recent.sortBy("at", "descending")
-  return {
+  object analytics = {
     total: (total * 100).toInt() / 100,
     count: count,
     uniqueDonors: donors.len,
     donors: paginate(donors, 0, 25),
     recent: paginate(recent, 0, 50)
   }
+  commentDonationCache.set(pid, {stamp: stamp, analytics: analytics})
+  return analytics
 )
 
 def projectRemixFrom(object project, *serve.Context c) object (
@@ -301,12 +366,7 @@ def projectResponse(object project,*serve.Context c) object (
     response.remixFrom = remixFrom
   )
   response.needsHistoryBootstrap = isOwner and hasContent and response.workspaceUrl.toStr() == ""
-  object searchEntry = indexEntryFromProject(project)
-  response.collaboration = {
-    teamSize: searchEntry.teamSize,
-    contributors: searchEntry.contributors,
-    acceptedChanges: searchEntry.acceptedChanges
-  }
+  response.collaboration = projectCollaborationSummary(project)
   response.myRole = projectRoleFor(project, c)
   response.canMoveOut = response.myRole == "owner" and orgMoveOutAccess(project, c) == "yes"
   response.canSaveDirectly = canSaveLiveProject(project, c)

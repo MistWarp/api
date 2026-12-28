@@ -6,7 +6,8 @@ export {
   copyStoredProjectJsonToPath,
   r2Put,
   r2PutEncoded,
-  r2Remove
+  r2Remove,
+  r2RemoveBatch
 }
 
 def r2PutEncoded(string key, BlobBody body, string contentType, string contentEncoding) boolean (
@@ -32,28 +33,104 @@ def r2Download(string key) object (
   return {ok: downloaded.isOk(), body: downloaded.unwrapOr("".as<byte[]>)}
 )
 
+def recordRemoteDeleteOk(string key, string[boolean] remoteOk) (
+  sync.lock("r2-batch-delete-result")
+  defer sync.unlock("r2-batch-delete-result")
+  remoteOk[key] = true
+)
+
+def r2DeleteOneRemote(string key) boolean (
+  auto deleted = r2Client.delete(key)
+  return deleted.isOk() or deleted.unwrapErr().kind == "NotFoundError"
+)
+
+def r2DeleteWorker(number workerIndex, number workerCount, array keys, string[boolean] remoteOk, *sync.WaitGroup jobs) (
+  defer jobs.done()
+  for i keys.len (
+    if ((i - 1) % workerCount) == workerIndex (
+      string key = keys[i].toStr()
+      auto outcome = try(r2DeleteOneRemote(key))
+      if outcome.isOk() and outcome.unwrap() == true (
+        recordRemoteDeleteOk(key, remoteOk)
+      )
+    )
+  )
+)
+
+def r2DeleteRemoteKeys(array keys) string[boolean] (
+  string[boolean] remoteOk = {}
+  if keys.len == 0 (
+    return remoteOk
+  )
+  number workers = 32
+  if workers > keys.len (
+    workers = keys.len
+  )
+  *sync.WaitGroup jobs = sync.waitGroup()
+  for i workers (
+    jobs.add()
+    thread.new(r2DeleteWorker, i - 1, workers, keys, remoteOk, jobs)
+  )
+  jobs.wait()
+  return remoteOk
+)
+
+def r2RemoveBatch(array keys) string[boolean] (
+  string[boolean] done = {}
+  array safeKeys = []
+  for i keys.len (
+    string key = keys[i].toStr()
+    if isSafeBlobKey(key) and !done.contains(key) (
+      done[key] = false
+      safeKeys.append(key)
+    )
+  )
+  if safeKeys.len == 0 (
+    return {}
+  )
+  if !beginR2Deletes(safeKeys) (
+    return {}
+  )
+  defer endR2Deletes(safeKeys)
+  string[boolean] remoteOk = {}
+  if !r2Local (
+    remoteOk = r2DeleteRemoteKeys(safeKeys)
+  )
+  array remoteRemoved = []
+  string[boolean] dropQueue = {}
+  for i safeKeys.len (
+    string key = safeKeys[i].toStr()
+    if r2Local or remoteOk.contains(key) (
+      dropQueue[key] = true
+      if !r2Local and remoteOk.contains(key) (
+        remoteRemoved.append(key)
+      )
+    )
+  )
+  recordR2RemovedBatch(remoteRemoved)
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  if !removeQueuedR2UploadsLocked(dropQueue) (
+    return {}
+  )
+  string[boolean] removed = {}
+  for i safeKeys.len (
+    string key = safeKeys[i].toStr()
+    if dropQueue.contains(key) (
+      string path = localBlobPath(key)
+      if !fs.exists(path) or fs.remove(path).isOk() (
+        removed[key] = true
+      )
+    )
+  )
+  return removed
+)
+
 def r2Remove(string key) boolean (
   if !isSafeBlobKey(key) (
     return false
   )
-  sync.lock("r2-upload-queue")
-  defer sync.unlock("r2-upload-queue")
-  boolean removed = readR2UploadQueue().ok.assert(boolean)
-  if removed and !r2Local (
-    auto deleted = r2Client.delete(key)
-    removed = deleted.isOk() or deleted.unwrapErr().kind == "NotFoundError"
-    if removed (
-      recordR2Removed(key)
-    )
-  )
-  if removed (
-    removed = removeQueuedR2UploadLocked(key)
-  )
-  if removed (
-    string path = localBlobPath(key)
-    removed = !fs.exists(path) or fs.remove(path).isOk()
-  )
-  return removed
+  return r2RemoveBatch([key]).contains(key)
 )
 
 def copyStorageKeyToPath(string key, string outputPath) boolean (

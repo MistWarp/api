@@ -40,12 +40,15 @@ type CommitInput struct {
 type GeneratedHistoryOptions struct {
 	ProjectJSONPath   string
 	AssetsPath        string
+	AssetNames        []string
+	AssetDirs         []string
 	OutputPath        string
 	ProjectID         string
 	Owner             string
 	CreatedAtMillis   float64
 	ParentArchivePath string
 	ParentHead        string
+	ParentID          string
 }
 
 type PruneDeltaResult struct {
@@ -64,25 +67,34 @@ func validOID(oid string) bool {
 }
 
 func EncodeObject(kind string, body []byte) (Object, error) {
+	return encodeObjectLevel(kind, body, zlib.DefaultCompression)
+}
+
+func encodeObjectLevel(kind string, body []byte, level int) (Object, error) {
 	switch kind {
 	case "blob", "tree", "commit", "tag":
 	default:
 		return Object{}, fmt.Errorf("unsupported Git object type %q", kind)
 	}
 	header := []byte(fmt.Sprintf("%s %d\x00", kind, len(body)))
-	raw := make([]byte, 0, len(header)+len(body))
-	raw = append(raw, header...)
-	raw = append(raw, body...)
-	digest := sha1.Sum(raw)
+	hasher := sha1.New()
+	hasher.Write(header)
+	hasher.Write(body)
 	var compressed bytes.Buffer
-	compressor := zlib.NewWriter(&compressed)
-	if _, err := compressor.Write(raw); err != nil {
+	compressor, err := zlib.NewWriterLevel(&compressed, level)
+	if err != nil {
+		return Object{}, err
+	}
+	if _, err := compressor.Write(header); err != nil {
+		return Object{}, err
+	}
+	if _, err := compressor.Write(body); err != nil {
 		return Object{}, err
 	}
 	if err := compressor.Close(); err != nil {
 		return Object{}, err
 	}
-	return Object{OID: hex.EncodeToString(digest[:]), Compressed: compressed.Bytes()}, nil
+	return Object{OID: hex.EncodeToString(hasher.Sum(nil)), Compressed: compressed.Bytes()}, nil
 }
 
 func EncodeTree(entries []TreeEntry) (Object, error) {
@@ -210,14 +222,43 @@ func writeParents(target *bytes.Buffer, parents []string) {
 	}
 }
 
-func addZipBytes(writer *zip.Writer, name string, data []byte) error {
-	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+func addZipBytesWithMethod(writer *zip.Writer, name string, data []byte, method uint16) error {
+	header := &zip.FileHeader{Name: name, Method: method}
 	header.SetMode(0o644)
 	entry, err := writer.CreateHeader(header)
 	if err != nil {
 		return err
 	}
 	_, err = entry.Write(data)
+	return err
+}
+
+func addZipBytes(writer *zip.Writer, name string, data []byte) error {
+	return addZipBytesWithMethod(writer, name, data, zip.Deflate)
+}
+
+func zipMethodForAsset(name string) uint16 {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp3", ".ogg", ".woff2":
+		return zip.Store
+	default:
+		return zip.Deflate
+	}
+}
+
+func copyFileToZip(writer *zip.Writer, name, path string, method uint16) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	header := &zip.FileHeader{Name: name, Method: method}
+	header.SetMode(0o644)
+	entry, err := writer.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(entry, file)
 	return err
 }
 
@@ -320,26 +361,56 @@ func readLegacyProject(path string) ([]byte, error) {
 	return data, closeErr
 }
 
-func buildSB3(projectJSON []byte, assetsPath string) ([]byte, error) {
+func findAssetPath(name string, dirs []string) string {
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func buildSB3(projectJSON []byte, options GeneratedHistoryOptions) ([]byte, error) {
 	var output bytes.Buffer
 	writer := zip.NewWriter(&output)
 	if err := addZipBytes(writer, "project.json", projectJSON); err != nil {
 		return nil, err
 	}
-	assets, err := os.ReadDir(assetsPath)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	for _, asset := range assets {
-		if asset.IsDir() {
-			return nil, errors.New("asset directory contains a subdirectory")
+	if len(options.AssetDirs) > 0 {
+		names := append([]string(nil), options.AssetNames...)
+		sort.Strings(names)
+		seen := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			source := findAssetPath(name, options.AssetDirs)
+			if source == "" {
+				continue
+			}
+			if err := copyFileToZip(writer, name, source, zipMethodForAsset(name)); err != nil {
+				return nil, err
+			}
 		}
-		data, err := os.ReadFile(filepath.Join(assetsPath, asset.Name()))
-		if err != nil {
+	} else {
+		assets, err := os.ReadDir(options.AssetsPath)
+		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		if err := addZipBytes(writer, asset.Name(), data); err != nil {
-			return nil, err
+		for _, asset := range assets {
+			if asset.IsDir() {
+				return nil, errors.New("asset directory contains a subdirectory")
+			}
+			source := filepath.Join(options.AssetsPath, asset.Name())
+			if err := copyFileToZip(writer, asset.Name(), source, zipMethodForAsset(asset.Name())); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := writer.Close(); err != nil {
@@ -378,68 +449,89 @@ func copyParentObjects(path string, objects map[string][]byte) error {
 	return nil
 }
 
-func WriteGeneratedHistoryArchive(options GeneratedHistoryOptions) (string, error) {
+func WriteGeneratedHistoryArchiveWithManifest(options GeneratedHistoryOptions) (string, map[string]any, error) {
 	projectJSON, err := readLegacyProject(options.ProjectJSONPath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	sb3, err := buildSB3(projectJSON, options.AssetsPath)
+	sb3, err := buildSB3(projectJSON, options)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	objects := make(map[string][]byte)
 	if err := copyParentObjects(options.ParentArchivePath, objects); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	blob, err := EncodeObject("blob", sb3)
+	blobLevel := zlib.DefaultCompression
+	storeObjects := false
+	if len(sb3) > 65536 {
+		blobLevel = zlib.NoCompression
+		storeObjects = true
+	}
+	blob, err := encodeObjectLevel("blob", sb3, blobLevel)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	tree, err := EncodeTree([]TreeEntry{{Mode: "100644", Name: "project.sb3", OID: blob.OID}})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	parents := []string{}
 	if options.ParentHead != "" {
 		parents = append(parents, options.ParentHead)
 	}
+	commitTs := int64(options.CreatedAtMillis / 1000)
+	if commitTs <= 0 {
+		commitTs = time.Now().Unix()
+	}
 	commit, err := EncodeCommit(CommitInput{
 		Tree: tree.OID, Parents: parents, Author: options.Owner,
-		Timestamp: int64(options.CreatedAtMillis / 1000), Message: "Initial version",
+		Timestamp: commitTs, Message: "Initial version",
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	objects[".git/objects/"+blob.OID[:2]+"/"+blob.OID[2:]] = blob.Compressed
 	objects[".git/objects/"+tree.OID[:2]+"/"+tree.OID[2:]] = tree.Compressed
 	objects[".git/objects/"+commit.OID[:2]+"/"+commit.OID[2:]] = commit.Compressed
-	manifest, err := generatedManifest(options, commit.OID, parents)
+	manifestObj := generatedManifestMap(options, commit.OID, parents, commitTs)
+	manifest, err := json.Marshal(manifestObj)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if err := writeArchive(options.OutputPath, commit.OID, manifest, objects); err != nil {
+	if err := writeArchive(options.OutputPath, commit.OID, manifest, objects, storeObjects); err != nil {
 		_ = os.Remove(options.OutputPath)
-		return "", err
+		return "", nil, err
 	}
-	return commit.OID, nil
+	return commit.OID, manifestObj, nil
 }
 
-func generatedManifest(options GeneratedHistoryOptions, head string, parents []string) ([]byte, error) {
+func WriteGeneratedHistoryArchive(options GeneratedHistoryOptions) (string, error) {
+	head, _, err := WriteGeneratedHistoryArchiveWithManifest(options)
+	return head, err
+}
+
+func generatedManifestMap(options GeneratedHistoryOptions, head string, parents []string, commitTs int64) map[string]any {
 	baseCommit := any(nil)
 	if options.ParentHead != "" {
 		baseCommit = options.ParentHead
 	}
-	commit := map[string]any{"sha": head, "message": "Initial version", "author": options.Owner, "date": options.CreatedAtMillis}
-	node := map[string]any{"sha": head, "message": "Initial version", "author": options.Owner, "date": options.CreatedAtMillis, "parents": parents, "branches": []string{"main"}}
-	return json.Marshal(map[string]any{
+	remixParent := any(nil)
+	if options.ParentID != "" {
+		remixParent = options.ParentID
+	}
+	commitDate := float64(commitTs * 1000)
+	commit := map[string]any{"sha": head, "message": "Initial version", "author": "MistWarp", "date": commitDate}
+	node := map[string]any{"sha": head, "message": "Initial version", "author": "MistWarp", "date": commitDate, "parents": parents, "branches": []string{"main"}}
+	return map[string]any{
 		"format": "mistwarp-project", "version": 1, "createdWith": "MistWarp API", "projectId": options.ProjectID,
-		"remixParent": nil, "baseCommit": baseCommit, "branch": "main", "head": head, "worktree": false,
-		"baseHead": nil, "delta": false, "commits": []any{commit},
+		"remixParent": remixParent, "baseCommit": baseCommit, "branch": "main", "head": head, "worktree": false,
+		"baseHead": nil, "delta": false, "projectOnlyCommit": false, "commits": []any{commit},
 		"graph": map[string]any{"branches": []string{"main"}, "branchLogs": []any{map[string]any{"branch": "main", "oids": []string{head}}}, "nodes": []any{node}},
-	})
+	}
 }
 
-func writeArchive(path, head string, manifest []byte, objects map[string][]byte) error {
+func writeArchive(path, head string, manifest []byte, objects map[string][]byte, storeObjects bool) error {
 	output, err := os.Create(path)
 	if err != nil {
 		return err
@@ -459,9 +551,13 @@ func writeArchive(path, head string, manifest []byte, objects map[string][]byte)
 			err = addZipBytes(writer, item.name, item.data)
 		}
 	}
+	objectMethod := zip.Deflate
+	if storeObjects {
+		objectMethod = zip.Store
+	}
 	for name, data := range objects {
 		if err == nil {
-			err = addZipBytes(writer, name, data)
+			err = addZipBytesWithMethod(writer, name, data, objectMethod)
 		}
 	}
 	if closeErr := writer.Close(); err == nil {

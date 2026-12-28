@@ -2,6 +2,7 @@ export {}
 
 class UploadArchive (
   byte[] data = []
+  string stagedPath = ""
   string workId = ""
   array files = []
   string extractDir = ""
@@ -61,11 +62,11 @@ def receiveProjectArchive(*serve.Context c, object project, UploadRequest reques
   if request.projectToken == "" (
     return refuse(400, "missing project file")
   )
-  object staged = readStagedUploadPart(request.projectToken, project.id.toStr(), "project", contextString(c, "userId"))
+  object staged = stagedUploadPartPathInfo(request.projectToken, project.id.toStr(), "project", contextString(c, "userId"))
   if !staged.ok (
     return refuse(400, staged.error.toStr())
   )
-  archive.data = staged.file.data.assertElse(byte[], [])
+  archive.stagedPath = staged.path.toStr()
   archive.stagedTokens.append(request.projectToken)
   return noRefusal()
 )
@@ -108,10 +109,20 @@ def unpackProjectArchive(object project, object benefits, UploadArchive archive)
   archive.workId = project.id.toStr() ++ "." ++ randomString(8)
   archive.extractDir = tmpDir ++ archive.workId
   archive.expandedLimit = maxProjectJsonBytes + benefits.maxProjectAssetsBytes.toNum()
-  if !validateZipArchive(archive.data, maxProjectUploadRequestBytes, archive.expandedLimit, maxAssetCount + 1, false) (
-    return refuse(400, "invalid or unsafe sb3 file")
+  string rawExtracted = ""
+  if archive.stagedPath != "" (
+    if !storagefs.ValidateZipFile(archive.stagedPath, maxProjectUploadRequestBytes, archive.expandedLimit, maxAssetCount + 1, false) (
+      return refuse(400, "invalid or unsafe sb3 file")
+    )
+    rawExtracted = storagefs.ExtractUploadFileJSON(archive.stagedPath, archive.extractDir, archive.expandedLimit)
+  ) else (
+    if !validateZipArchive(archive.data, maxProjectUploadRequestBytes, archive.expandedLimit, maxAssetCount + 1, false) (
+      return refuse(400, "invalid or unsafe sb3 file")
+    )
+    rawExtracted = storagefs.ExtractUploadJSON(archive.data, archive.extractDir, archive.expandedLimit)
+    archive.data = []
   )
-  auto extracted = json.parse(storagefs.ExtractUploadJSON(archive.data, archive.extractDir, archive.expandedLimit), {type: "object"})
+  auto extracted = json.parse(rawExtracted, {type: "object"})
   if extracted.isErr() or extracted.unwrap().assert(object).ok != true (
     archive.discard()
     return refuse(400, "invalid sb3 file")

@@ -1,9 +1,11 @@
 import "std:testing"
+import "std:cache"
 import "std:fs"
 import "std:json"
 import "std:serve"
 import "std:sync"
 import "std:thread"
+import "go:mistwarp.local/storagefs"
 import "../../storage/ledger/quota.osl"
 
 string quotaDir = "/tmp/mistwarp-quota-test/"
@@ -66,6 +68,9 @@ def projectOwnerId(object project) string (
 def projectStorageBytes(object project) number (
   return 0
 )
+def projectViewKey(object project) string (
+  return ""
+)
 def userIdForUsername(string username) string (
   return ""
 )
@@ -108,3 +113,20 @@ testing.assert(try(releaseThrows()).isErr() and lockIsFree("upload-quota-sam"), 
 failing = false
 releasePendingUploads("sam", ["a.svg"])
 testing.assert(pendingUploadEvents("sam").len == 0 and lockIsFree("upload-quota-sam"), "the quota can be used again after a failure")
+
+void fs.mkdir(trashDir, {recursive: true})
+testing.assert(trashedProjectMeta("missing.json").len == 0, "missing trash file returns empty metadata without throwing")
+string trashPath = trashDir ++ "t1.json"
+written[trashPath] = {id: "t1", owner: "sam", ownerId: "u_sam", title: "V1", deletedAt: 100, recoveryDays: 30}
+void fs.writeFile(trashPath, "{\"v\":1}")
+object meta1 = trashedProjectMeta("t1.json")
+testing.assert(meta1.title.toStr() == "V1" and !meta1.contains("purgeAt"), "trash meta omits purgeAt when absent on record")
+written[trashPath] = {id: "t1", owner: "sam", ownerId: "u_sam", title: "V2", deletedAt: 100, purgeAt: 200, recoveryDays: 30}
+string nextTrashPath = trashPath ++ ".next"
+void fs.writeFile(nextTrashPath, "{\"v\":2}")
+void fs.rename(nextTrashPath, trashPath)
+object meta2 = trashedProjectMeta("t1.json")
+testing.assert(meta2.title.toStr() == "V2" and meta2.purgeAt.toNum() == 200, "same-size atomic rewrite invalidates trash meta cache")
+void fs.remove(trashPath)
+testing.assert(trashedProjectMeta("t1.json").len == 0, "deleted trash file evicts cached metadata cleanly")
+void fs.remove(trashDir)
