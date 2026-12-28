@@ -1,0 +1,43 @@
+export {
+  restoreUploadedReferences
+}
+
+def restoreUploadedReferences(byte[] body, string assetHold, string uploadDir, number expandedLimit) object (
+  if !gitinspection.HasAssetReferences(body) (
+    return {ok: true, referenced: false}
+  )
+  string workPath = tmpDir ++ "uploaded-history." ++ randomString(12)
+  object restored = try(rebuildUploadedHistory(body, workPath, assetHold, uploadDir, expandedLimit)).unwrapOr({ok: false})
+  void fs.remove(workPath ++ ".stored")
+  void fs.remove(workPath ++ ".mwp")
+  void fs.remove(workPath ++ ".assets")
+  restored.referenced = true
+  return restored
+)
+
+def rebuildUploadedHistory(byte[] body, string workPath, string assetHold, string uploadDir, number expandedLimit) object (
+  string storedPath = workPath ++ ".stored"
+  string outputPath = workPath ++ ".mwp"
+  string fetchDir = workPath ++ ".assets"
+  if !fs.writeFileBytes(storedPath, body, {durable: false}).isOk() (
+    return {ok: false}
+  )
+  object listed = nativeResult(gitinspection.UploadedReferencesJSON(storedPath, expandedLimit, maxWorkspaceFiles))
+  if listed.ok != true (
+    return {ok: false}
+  )
+  holdAssets(assetHold, (listed.assets ?? []).assertElse(array, []))
+  string assetDirs = uploadDir ++ "\n" ++ localBlobPath("assets") ++ "\n" ++ fetchDir
+  object rebuilt = nativeResult(gitinspection.RebuildUploadedArchiveJSON(storedPath, outputPath, assetDirs))
+  array missing = (rebuilt.missing ?? []).assertElse(array, [])
+  if rebuilt.ok != true and missing.len > 0 (
+    fetchAssets(missing, fetchDir)
+    rebuilt = nativeResult(gitinspection.RebuildUploadedArchiveJSON(storedPath, outputPath, assetDirs))
+    missing = (rebuilt.missing ?? []).assertElse(array, [])
+  )
+  if rebuilt.ok != true (
+    return {ok: false, missing: missing.len > 0}
+  )
+  byte[] data = fs.readFileBytes(outputPath).unwrapOr("".as<byte[]>)
+  return {ok: data.len > 0, data: data}
+)

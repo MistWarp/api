@@ -1,0 +1,76 @@
+import "std:testing"
+import "std:fs"
+import "std:json"
+import "std:regex"
+import "std:sync"
+import "std:serve"
+import "go:mistwarp.local/storagefs"
+import "./part_chunks.osl"
+
+string tmpDir = "/tmp/mistwarp-upload-chunks-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(tmpDir, {recursive: true})
+number maxUploadChunkBytes = 4
+number stagedUploadPartTtlMs = 900000
+def randomString(number length) string (
+  return "r" * length
+)
+def validUploadPartToken(string token) boolean (
+  return true
+)
+def uploadPartLock(string token) string (
+  return token
+)
+def uploadPartChunkPath(string token, number index) string (
+  return tmpDir ++ token ++ ".chunk." ++ index.toInt().toStr()
+)
+def stagedUploadPartMetaPath(string token) string (
+  return tmpDir ++ token ++ ".json"
+)
+boolean diskFull = false
+def writeFile(string path, object data) boolean (
+  return !diskFull and (fs.writeFile(path, json.stringify(data))).isOk()
+)
+def readFile(string path) object (
+  auto text = fs.readFile(path)
+  if text.isErr() (
+    return {ok: false}
+  )
+  return {ok: true, data: json.parse(text.unwrap()).unwrap()}
+)
+def loadOwnedUploadPart(*serve.Context c, string token) object (
+  return {ok: false}
+)
+def startUpload(string token, number size, number chunks) (
+  void writeFile(stagedUploadPartMetaPath(token), {size: size, chunks: chunks, receivedChunks: {}, received: 0, complete: false, expires: 0})
+)
+def send(string token, number index, string body) object (
+  string stagedPath = tmpDir ++ "staged"
+  void fs.writeFile(stagedPath, body)
+  return storeUploadChunk(token, index, stagedPath, body.len)
+)
+def progress(string token) object (
+  return readFile(stagedUploadPartMetaPath(token)).data.assert(object)
+)
+
+startUpload("any", 10, 3)
+testing.assert(send("any", 2, "ij").status == 200 and send("any", 0, "abcd").status == 200, "chunks can arrive in any order")
+testing.assert(progress("any").received == 6 and receivedUploadChunks(progress("any")).len == 2, "each one is counted")
+testing.assert(progress("any").expires.toNum() > timestamp, "and keeps the upload alive")
+testing.assert(send("any", 0, "abcd").status == 200 and progress("any").received == 6, "sending the same chunk again changes nothing")
+testing.assert(send("any", 0, "wxyz").status == 400 and fs.readFile(uploadPartChunkPath("any", 0)).unwrap() == "abcd", "a different one never replaces it")
+diskFull = true
+testing.assert(send("any", 1, "efgh").status == 500 and !fs.exists(uploadPartChunkPath("any", 1)), "a chunk that can't be recorded is not kept")
+diskFull = false
+testing.assert(send("any", 1, "efgh").status == 200 and progress("any").received == 10, "and can be sent again")
+
+startUpload("small", 5, 2)
+testing.assert(send("small", 2, "a").error == "unexpected upload chunk", "a chunk past the declared count is refused")
+testing.assert(send("small", 0, "").status == 400 and send("small", 0, "abcde").status == 400, "so is an empty or oversized one")
+testing.assert(send("small", 0, "abcd").status == 200 and send("small", 1, "ef").error == "upload exceeds its declared size", "and more data than was declared")
+testing.assert(send("gone", 0, "a").error == "upload expired; start it again", "an upload that was never started is refused")
+object finished = progress("small")
+finished.complete = true
+void writeFile(stagedUploadPartMetaPath("small"), finished)
+testing.assert(send("small", 1, "e").error == "upload is already complete", "nothing is added to a finished upload")
+
+void fs.remove(tmpDir)

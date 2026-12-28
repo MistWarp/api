@@ -51,18 +51,12 @@ def contentTypeForExt(string ext) string (
 def extPartOf(string name) string (
   return ""
 )
-boolean stages = true
-array stagedBodies = []
-def matchesKey(string key, any body) boolean (
-  return !key.contains("damaged")
-)
-array damagedKeys = []
-def queueDamagedCopy(string key, string contentType) (
-  damagedKeys.append(key)
-)
-def stageR2Blob(string key, any body, string contentType, string contentEncoding) boolean (
-  stagedBodies.append(body.toStr())
-  return stages
+array stagedFiles = []
+def stageR2Files(array files) boolean (
+  for i files.len (
+    stagedFiles.append(fs.readFile(files[i].assert(object).path.toStr()).unwrap())
+  )
+  return true
 )
 def noStorageHold() object (
   return {}
@@ -101,25 +95,6 @@ object full = storageAllowanceFailure(150, 100)
 testing.assert(full.code == "storage_full" and full.overBytes == 50 and full.status == 413, "a full allowance reports the overflow")
 
 void fs.mkdir(work ++ "assets", {recursive: true})
-void fs.writeFile(work ++ "new.svg", "new")
-testing.assert(stagePendingAsset(work ++ "new.svg", "new.svg").bytes == 3 and stagedBodies == ["new"], "an asset sent with a save is stored")
-stages = false
-testing.assert(!stagePendingAsset(work ++ "new.svg", "new.svg").ok, "a save fails when an asset can't be stored")
-stages = true
-stagedBodies = []
-testing.assert(!stagePendingAsset(work ++ "gone.svg", "new.svg").ok, "a save fails when an asset it brought can't be read")
-object moved = stagePendingAsset(localBlobPath("assets/old.svg"), "old.svg")
-testing.assert(moved.ok == true and !moved.contains("bytes"), "a stored asset that has just moved to R2 needs nothing more")
-void fs.writeFile(work ++ "assets/damaged.svg", "")
-object damaged = stagePendingAsset(localBlobPath("assets/damaged.svg"), "damaged.svg")
-testing.assert(damaged.ok == true and !damaged.contains("bytes") and stagedBodies.len == 0 and damagedKeys == ["assets/damaged.svg"], "a damaged stored asset is checked later and doesn't block the save")
-stages = false
-testing.assert(!stagePendingAsset(work ++ "new.svg", "damaged.svg").ok, "but one sent with the save is refused")
-stages = true
-stagedBodies = []
-void fs.mkdir(work ++ "assets/broken.svg")
-testing.assert(!stagePendingAsset(localBlobPath("assets/broken.svg"), "broken.svg").ok and stagedBodies.len == 0, "and an unreadable one is never stored as an empty file")
-
 string goodName = "good".hashMD5() ++ ".svg"
 string save = work ++ "save"
 void fs.mkdir(save)
@@ -128,22 +103,28 @@ object project = {id: "p1", owner: "sam"}
 def saveFiles() object (
   remembered = {}
   void fs.remove(save ++ "/project.json.gz")
-  stagedBodies = []
+  stagedFiles = []
   knownFiles = {}
   knownFiles[goodName] = 0
-  return uploadProjectFiles(project, save, {maxProjectAssetBytes: 100, maxProjectAssetsBytes: 100}, -1, false, "hold")
+  array names = fs.readDir(save).unwrap()
+  array files = []
+  for i names.len (
+    string body = fs.readFile(save ++ "/" ++ names[i].toStr()).unwrap()
+    files.append({name: names[i], size: body.len, md5: body.hashMD5()})
+  )
+  return uploadProjectFiles(project, save, files, {maxProjectAssetBytes: 100, maxProjectAssetsBytes: 100}, -1, false, "hold")
 )
 damagedFiles[goodName] = true
 object without = saveFiles()
 testing.assert(without.ok == true and without.assets == [goodName] and remembered.len == 0, "a save without a damaged file still works and keeps its reference")
 void fs.writeFile(save ++ "/" ++ goodName, "")
 object emptied = saveFiles()
-testing.assert(emptied.ok == true and emptied.assets == [goodName] and stagedBodies.len == 0 and remembered.len == 0, "the same empty file coming back is not stored and doesn't block the save")
+testing.assert(emptied.ok == true and emptied.assets == [goodName] and stagedFiles.len == 0 and remembered.len == 0, "the same empty file coming back is not stored and doesn't block the save")
 void fs.writeFile(save ++ "/" ++ goodName, "good")
 object healed = saveFiles()
-testing.assert(healed.ok == true and healed.assets == [goodName] and stagedBodies == ["good"] and remembered[goodName] == 4 and healed.assetBytes == 4, "a good copy replaces the damaged one")
+testing.assert(healed.ok == true and healed.assets == [goodName] and stagedFiles == ["good"] and remembered[goodName] == 4 and healed.assetBytes == 4, "a good copy replaces the damaged one")
 damagedFiles = {}
-testing.assert(saveFiles().ok == true and stagedBodies.len == 0, "a stored file that is fine isn't stored again")
+testing.assert(saveFiles().ok == true and stagedFiles.len == 0, "a stored file that is fine isn't stored again")
 void fs.writeFile(save ++ "/" ++ goodName, "bad")
 testing.assert(saveFiles().status == 400, "and a file that doesn't match its name is still refused")
 void fs.remove(work)

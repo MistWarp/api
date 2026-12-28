@@ -215,7 +215,7 @@ func TestUploadedAssetListIsDropped(t *testing.T) {
 func TestReferencedArchiveKeepsFilesItCannotName(t *testing.T) {
 	costume := bytes.Repeat([]byte("<svg/>"), 300)
 	path := filepath.Join(t.TempDir(), "odd.mwp")
-	err := writeArchiveFile(path, func(writer *zip.Writer) error {
+	err := writeArchiveFile(path, true, func(writer *zip.Writer) error {
 		for _, name := range []string{"cat\xff.svg", "cat\xfe.svg", "cat.svg"} {
 			destination, err := writer.CreateHeader(&zip.FileHeader{Name: name, NonUTF8: true})
 			if err != nil {

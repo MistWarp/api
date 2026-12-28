@@ -1,0 +1,95 @@
+export {
+  handleUploadProjectPartChunk
+}
+
+def receivedUploadChunks(object metadata) object (
+  return (metadata.receivedChunks ?? {}).assertElse(object, {})
+)
+
+def uploadChunkRefusal(object metadata, number index, number size) string (
+  if metadata.complete == true (
+    return "upload is already complete"
+  )
+  if index >= metadata.chunks.toNum() or size < 1 or size > maxUploadChunkBytes (
+    return "unexpected upload chunk"
+  )
+  if !receivedUploadChunks(metadata).contains(index.toStr()) and metadata.received.toNum() + size > metadata.size.toNum() (
+    return "upload exceeds its declared size"
+  )
+  return ""
+)
+
+def storeUploadChunk(string token, number index, string stagedPath, number size) object (
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  if !loaded.ok (
+    return {status: 400, error: "upload expired; start it again"}
+  )
+  object metadata = loaded.data.assert(object)
+  string refusal = uploadChunkRefusal(metadata, index, size)
+  if refusal != "" (
+    return {status: 400, error: refusal}
+  )
+  object received = receivedUploadChunks(metadata)
+  string chunkPath = uploadPartChunkPath(token, index)
+  if received.contains(index.toStr()) (
+    if !storagefs.SameContents(stagedPath, chunkPath) (
+      return {status: 400, error: "upload chunk differs from the one already received"}
+    )
+    return {status: 200, metadata: metadata}
+  )
+  if !fs.rename(stagedPath, chunkPath).isOk() (
+    return {status: 500, error: "could not store upload chunk"}
+  )
+  received[index.toStr()] = size
+  metadata.receivedChunks = received
+  metadata.received = metadata.received.toNum() + size
+  metadata.expires = timestamp + stagedUploadPartTtlMs
+  if !writeFile(stagedUploadPartMetaPath(token), metadata) (
+    void fs.remove(chunkPath)
+    return {status: 500, error: "could not update upload"}
+  )
+  return {status: 200, metadata: metadata}
+)
+
+def handleUploadProjectPartChunk(*serve.Context c) (
+  string token = c.param("token")
+  if !validUploadPartToken(token) (
+    c.badRequest("invalid upload token")
+    return
+  )
+  auto chunkResult = c.formFile("chunk")
+  if chunkResult.isErr() (
+    c.badRequest("missing upload chunk")
+    return
+  )
+  object chunk = chunkResult.unwrap()
+  string indexValue = c.formValue("index") ?? ""
+  if !regex.match("^[0-9]{1,3}$", indexValue) (
+    c.badRequest("unexpected upload chunk")
+    return
+  )
+  number index = indexValue.toNum()
+  number size = chunk.size.toNum()
+  object loaded = loadOwnedUploadPart(c, token)
+  string refusal = if loaded.ok then uploadChunkRefusal(loaded.metadata.assert(object), index, size) else loaded.error.toStr()
+  if refusal != "" (
+    c.badRequest(refusal)
+    return
+  )
+  string stagedPath = uploadPartChunkPath(token, index) ++ "." ++ randomString(8)
+  if !fs.writeFileBytes(stagedPath, chunk.data, {durable: false}).isOk() (
+    void fs.remove(stagedPath)
+    c.internalError("could not store upload chunk")
+    return
+  )
+  object stored = storeUploadChunk(token, index, stagedPath, size)
+  void fs.remove(stagedPath)
+  if stored.status != 200 (
+    c.json(stored.status.toInt(), {error: stored.error})
+    return
+  )
+  c.json(200, {ok: true, received: stored.metadata.assert(object).received, size: stored.metadata.assert(object).size})
+)

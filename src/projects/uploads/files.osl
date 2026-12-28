@@ -58,26 +58,11 @@ def projectAssetNames(array files, array referenced) array (
   return names
 )
 
-def stagePendingAsset(string path, string name) object (
-  string key = assetObjectKey(name)
-  auto read = fs.readFile(path)
-  if read.isErr() (
-    boolean movedToR2 = path == localBlobPath(key) and storagefs.Missing(path)
-    return {ok: movedToR2}
+def uploadProjectFiles(object project, string extractDir, array files, object benefits, number storageAllowanceBytes, boolean enforceStorage, string assetHold) object (
+  array names = []
+  for i files.len (
+    names.append(files[i].assert(object).name)
   )
-  string content = read.unwrap()
-  if path == localBlobPath(key) and !matchesKey(key, content) (
-    queueDamagedCopy(key, contentTypeForExt(extPartOf(name)))
-    return {ok: true}
-  )
-  if !stageR2Blob(key, content, contentTypeForExt(extPartOf(name)), "") (
-    return {ok: false}
-  )
-  return {ok: true, bytes: content.as<byte[]>.len}
-)
-
-def uploadProjectFiles(object project, string extractDir, object benefits, number storageAllowanceBytes, boolean enforceStorage, string assetHold) object (
-  array names = fs.readDir(extractDir).unwrapOr([])
   string jsonPath = extractDir ++ "/project.json"
   if !fs.exists(jsonPath) (
     return {ok: false, error: "sb3 has no project.json", status: 400}
@@ -103,6 +88,7 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
   array projectAssets = []
   array pendingUploads = []
   object pendingNames = {}
+  object added = {}
   number assetCount = 0
   object damaged = damagedAssets(names, knownAssets)
 
@@ -115,12 +101,12 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
           return {ok: false, error: "too many assets", status: 400}
         )
         string assetPath = extractDir ++ "/" ++ name
-        object tooLarge = assetSizeFailure(name, fs.size(assetPath).unwrapOr(0), benefits.maxProjectAssetBytes.toNum())
+        number size = files[i].assert(object).size.toNum()
+        object tooLarge = assetSizeFailure(name, size, benefits.maxProjectAssetBytes.toNum())
         if tooLarge.len > 0 (
           return tooLarge
         )
-        string content = fs.readFile(assetPath).unwrapOr("")
-        if content.hashMD5() != md5PartOf(name) (
+        if files[i].assert(object).md5.toStr() != md5PartOf(name) (
           if damaged.contains(name) (
             continue
           )
@@ -130,9 +116,10 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
         string localAssetPath = localBlobPath(assetObjectKey(name))
         boolean needsUpload = assetNeedsUpload(knownAssets.contains(name) and !damaged.contains(name), fs.exists(localAssetPath),!r2Local)
         if needsUpload and !pendingNames.contains(name) (
-          pendingUploads.append({path: assetPath, name: name})
+          pendingUploads.append(stagedAsset(name, assetPath))
           pendingNames[name] = true
-          knownAssets[name] = content.as<byte[]>.len
+          knownAssets[name] = size
+          added[name] = size
         )
       )
     )
@@ -160,7 +147,7 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
       projectAssets.append(name)
       string localAssetPath = localBlobPath(assetObjectKey(name))
       if !r2Local and fs.exists(localAssetPath) and !pendingNames.contains(name) (
-        pendingUploads.append({path: localAssetPath, name: name})
+        pendingUploads.append(stagedAsset(name, localAssetPath))
         pendingNames[name] = true
       )
     )
@@ -203,27 +190,21 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
     )
   )
 
-  number uploaded = 0
-  object added = {}
-  for i pendingUploads.len (
-    object upload = pendingUploads[i].assert(object)
-    string name = upload.name.toStr()
-    object staged = stagePendingAsset(upload.path.toStr(), name)
-    if !staged.ok (
-      storageHoldRelease(ownerId, hold)
-      return {ok: false, error: "asset upload failed", status: 502}
-    )
-    if staged.contains("bytes") (
-      added[name] = staged.bytes
-      uploaded += 1
-    )
+  number uploaded = pendingUploads.len
+  if !stageR2Files(pendingUploads) (
+    storageHoldRelease(ownerId, hold)
+    return {ok: false, error: "asset upload failed", status: 502}
   )
-  if uploaded > 0 and !rememberAssets(added) (
+  if added.len > 0 and !rememberAssets(added) (
     storageHoldRelease(ownerId, hold)
     return {ok: false, error: "asset index update failed", status: 502}
   )
 
   return {ok: true, assets: projectAssets, uploaded: uploaded, skipped: projectAssets.len - uploaded, gzipPath: gzipPath, jsonBytes: projectJsonBytes, storedJsonBytes: fs.size(gzipPath).unwrapOr(0), assetBytes: assetBytes, assetSizes: knownAssets, hold: hold}
+)
+
+def stagedAsset(string name, string path) object (
+  return {key: assetObjectKey(name), path: path, contentType: contentTypeForExt(extPartOf(name)), contentEncoding: ""}
 )
 
 def megabytes(number bytes) number (

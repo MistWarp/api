@@ -289,7 +289,7 @@ func copyRawEntry(writer *zip.Writer, item *zip.File) error {
 	return err
 }
 
-func writeArchiveFile(path string, write func(*zip.Writer) error) (err error) {
+func writeArchiveFile(path string, durable bool, write func(*zip.Writer) error) (err error) {
 	output, err := os.Create(path)
 	if err != nil {
 		return err
@@ -299,7 +299,7 @@ func writeArchiveFile(path string, write func(*zip.Writer) error) (err error) {
 	if closeErr := writer.Close(); err == nil {
 		err = closeErr
 	}
-	if err == nil {
+	if err == nil && durable {
 		err = output.Sync()
 	}
 	if closeErr := output.Close(); err == nil {
@@ -380,7 +380,7 @@ func WriteReferencedArchive(path, outputPath string, assetsByOID map[string]stri
 	if err != nil {
 		return assetReferencesFailure("could not list the referenced assets")
 	}
-	err = writeArchiveFile(outputPath, func(writer *zip.Writer) error {
+	err = writeArchiveFile(outputPath, false, func(writer *zip.Writer) error {
 		for _, item := range reader.File {
 			if omitted[item.Name] || item.Name == assetReferencesEntry {
 				continue
@@ -514,6 +514,10 @@ func rebuildReferencedFile(file assetReference, dirs []string) rebuiltFile {
 }
 
 func RebuildReferencedArchive(path, outputPath, assetDirs string) assetReferencesResult {
+	return rebuildReferencedArchive(path, outputPath, assetDirs, true)
+}
+
+func rebuildReferencedArchive(path, outputPath, assetDirs string, durable bool) assetReferencesResult {
 	reader, err := zip.OpenReader(path)
 	if err != nil {
 		return assetReferencesFailure("invalid history archive")
@@ -531,7 +535,7 @@ func RebuildReferencedArchive(path, outputPath, assetDirs string) assetReference
 	}
 	missing := []string{}
 	written := 0
-	err = writeArchiveFile(outputPath, func(writer *zip.Writer) error {
+	err = writeArchiveFile(outputPath, durable, func(writer *zip.Writer) error {
 		for _, item := range reader.File {
 			if item.Name == assetReferencesEntry {
 				continue

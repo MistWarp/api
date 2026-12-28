@@ -3,8 +3,8 @@ export {
   loadR2UploadQueue,
   pendingR2UploadKeys,
   projectStorageActivityAt,
-  queueDamagedCopy,
-  stageR2Blob
+  stageR2Blob,
+  stageR2Files
 }
 
 *cache.Cache pendingR2UploadKeysCache = cache.new({capacity: 1, ttl: 30000})
@@ -91,25 +91,31 @@ def loadR2UploadQueue() array (
   return if loaded.ok then loaded.items.assert(array) else []
 )
 
-def queueR2UploadLocked(string key, string contentType, string contentEncoding) boolean (
+def queueR2UploadsLocked(array files) boolean (
   object queueResult = readR2UploadQueue()
   if !queueResult.ok (
     return false
   )
   array items = queueResult.items.assert(array)
-  string path = localBlobPath(key)
-  number size = if fs.exists(path) then fs.size(path).unwrapOr(0) else 0
-  object item = {key: key, type: r2ObjectType(key), size: size, contentType: contentType, contentEncoding: contentEncoding, queuedAt: timestamp, firstQueuedAt: timestamp}
-  boolean found = false
+  object positions = {}
   for i items.len (
-    if items[i].assertElse(object, {}).key.toStr() == key (
-      item.firstQueuedAt = items[i].assert(object).firstQueuedAt ?? items[i].assert(object).queuedAt ?? timestamp
-      items[i] = item
-      found = true
-    )
+    positions[(items[i].assertElse(object, {}).key ?? "").toStr()] = i
   )
-  if !found (
-    items.append(item)
+  for i files.len (
+    object file = files[i].assert(object)
+    string key = file.key.toStr()
+    string path = localBlobPath(key)
+    number size = if fs.exists(path) then fs.size(path).unwrapOr(0) else 0
+    object item = {key: key, type: r2ObjectType(key), size: size, contentType: file.contentType, contentEncoding: file.contentEncoding, queuedAt: timestamp, firstQueuedAt: timestamp}
+    if positions.contains(key) (
+      number position = positions[key].toNum()
+      object queued = items[position].assert(object)
+      item.firstQueuedAt = queued.firstQueuedAt ?? queued.queuedAt ?? timestamp
+      items[position] = item
+    ) else (
+      items.append(item)
+      positions[key] = items.len
+    )
   )
   pendingR2UploadKeysCache.delete("keys")
   return replaceFile(r2UploadQueueFile, {items: items})
@@ -128,20 +134,38 @@ def stageR2Blob(string key, BlobBody body, string contentType, string contentEnc
     saved = fs.writeFileBytes(path, body).isOk()
   )
   if saved and !r2Local (
-    saved = queueR2UploadLocked(key, contentType, contentEncoding)
+    saved = queueR2UploadsLocked([{key: key, contentType: contentType, contentEncoding: contentEncoding}])
   )
   return saved
 )
 
-def queueDamagedCopy(string key, string contentType) (
-  if r2Local (
-    return
+def stageR2Files(array files) boolean (
+  if files.len == 0 (
+    return true
+  )
+  string[] sources = []
+  string[] destinations = []
+  for i files.len (
+    object file = files[i].assert(object)
+    if !isSafeBlobKey(file.key.toStr()) (
+      return false
+    )
+    sources.append(file.path.toStr())
+    destinations.append(localBlobPath(file.key.toStr()))
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
-  if fs.exists(localBlobPath(key)) and !pendingR2UploadKeys().contains(key) (
-    void queueR2UploadLocked(key, contentType, "")
+  boolean saved = storagefs.StoreFiles(sources, destinations)
+  if saved and !r2Local (
+    array present = []
+    for i files.len (
+      if !storagefs.Missing(destinations[i].toStr()) (
+        present.append(files[i])
+      )
+    )
+    saved = present.len == 0 or queueR2UploadsLocked(present)
   )
+  return saved
 )
 
 def confirmUploaded(object item, string path, object stored, object budget, object uploads) boolean (

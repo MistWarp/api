@@ -1,0 +1,57 @@
+import "std:testing"
+import "std:fs"
+import "std:json"
+import "std:zip"
+import "go:mistwarp.local/gitinspection"
+import "./uploaded.osl"
+
+string tmpDir = "/tmp/mistwarp-uploaded-history-test-" ++ timestamp.toStr() ++ "/"
+number maxWorkspaceFiles = 100
+void fs.mkdir(tmpDir ++ "sent", {recursive: true})
+void fs.mkdir(tmpDir ++ "assets", {recursive: true})
+def randomString(number length) string (
+  return "r" ++ length.toStr()
+)
+def localBlobPath(string key) string (
+  return tmpDir ++ key
+)
+array held = []
+def holdAssets(string token, array names) (
+  held = names
+)
+def nativeResult(string text) object (
+  return json.parse(text).unwrap().assert(object)
+)
+array fetched = []
+string remoteBody = ""
+def fetchAssets(array names, string directory) (
+  fetched = names
+  void fs.mkdir(directory, {recursive: true})
+  if remoteBody != "" (
+    void fs.writeFile(directory ++ "/" ++ names[1].toStr(), remoteBody)
+  )
+)
+
+string body = "picture"
+string name = body.hashMD5() ++ ".svg"
+void fs.writeFile(tmpDir ++ "sent/" ++ name, body)
+byte[] history = atob("UEsDBBQAAAAAAAAAIVyPXg6OpQAAAKUAAAAZAAAALmdpdC9taXN0d2FycC1hc3NldHMuanNvbnsidmVyc2lvbiI6MSwiZmlsZXMiOlt7ImFzc2V0IjoiNTQ1NmZjNTRjNzRhMjk3Y2U5OTQ5OThjMjg3M2IzNzAuc3ZnIiwib2lkIjoiZWJjNDNmZDcyNDkwZmQ4YTk1MWQ1ZTAwZDg2YTVjZjdjMjEzNjBiZCIsInNpemUiOjcsIm9iamVjdCI6ZmFsc2UsInBhdGhzIjpbImNhdC5zdmciXX1dfVBLAwQUAAAAAAAAACFcjKYbAQUAAAAFAAAACQAAAG5vdGVzLnR4dG5vdGVzUEsBAhQDFAAAAAAAAAAhXI9eDo6lAAAApQAAABkAAAAAAAAAAAAAAIABAAAAAC5naXQvbWlzdHdhcnAtYXNzZXRzLmpzb25QSwECFAMUAAAAAAAAACFcjKYbAQUAAAAFAAAACQAAAAAAAAAAAAAAgAHcAAAAbm90ZXMudHh0UEsFBgAAAAACAAIAfgAAAAgBAAAAAA==").as<byte[]>
+byte[] fullHistory = atob("UEsDBBQAAAAAAAAAIVyMphsBBQAAAAUAAAAJAAAAbm90ZXMudHh0bm90ZXNQSwECFAMUAAAAAAAAACFcjKYbAQUAAAAFAAAACQAAAAAAAAAAAAAAgAEAAAAAbm90ZXMudHh0UEsFBgAAAAABAAEANwAAACwAAAAAAA==").as<byte[]>
+
+testing.assert(restoreUploadedReferences(fullHistory, "hold", "", 1000).referenced == false, "a history with all of its files is left as it is")
+object restored = restoreUploadedReferences(history, "hold", tmpDir ++ "sent", 100000)
+testing.assert(restored.ok == true and held == [name] and fetched.len == 0, "files sent with the save are put back")
+void fs.writeFileBytes(tmpDir ++ "restored.zip", restored.data.assert(byte[]))
+void zip.decompress(tmpDir ++ "restored.zip", tmpDir ++ "restored", {maxBytes: 1000000, maxFiles: 10})
+testing.assert(fs.readFile(tmpDir ++ "restored/cat.svg").unwrap() == body and fs.readFile(tmpDir ++ "restored/notes.txt").unwrap() == "notes", "with their content")
+testing.assert(!fs.exists(tmpDir ++ "restored/.git/mistwarp-assets.json"), "and without the list")
+object absent = restoreUploadedReferences(history, "hold", "", 100000)
+testing.assert(absent.ok == false and absent.missing == true and fetched == [name], "a file that is nowhere is reported as missing")
+void fs.writeFile(tmpDir ++ "assets/" ++ name, "damaged")
+testing.assert(restoreUploadedReferences(history, "hold", "", 100000).missing == true, "and so is a damaged one")
+remoteBody = body
+testing.assert(restoreUploadedReferences(history, "hold", "", 100000).ok == true, "one that is only in R2 is fetched")
+object large = restoreUploadedReferences(history, "hold", tmpDir ++ "sent", 10)
+testing.assert(large.ok == false and large.missing != true, "a history that would grow too large is refused")
+testing.assert(fs.readDir(tmpDir).unwrap().join(",").contains("uploaded-history") == false, "no temporary files stay behind")
+void fs.remove(tmpDir)

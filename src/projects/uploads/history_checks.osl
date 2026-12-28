@@ -12,6 +12,26 @@ def isSafeHistoryArchive(byte[] body, UploadArchive archive, boolean readContent
   return validateZipArchive(body, maxWorkspaceBytes, archive.expandedLimit, maxWorkspaceFiles, readContents)
 )
 
+def missingFilesRefusal() Refusal (
+  return refuseWithBody(409, {ok: false, code: "worktree_assets_unavailable", error: "some project files could not be found on the server; save again to upload them"})
+)
+
+def restoreReferencedFiles(UploadHistory history, UploadArchive archive) Refusal (
+  object restored = restoreUploadedReferences(history.workspace, archive.assetHold, archive.extractDir, archive.expandedLimit)
+  if restored.referenced != true (
+    return noRefusal()
+  )
+  if restored.ok != true (
+    return if restored.missing == true then missingFilesRefusal() else invalidHistoryArchiveRefusal()
+  )
+  history.workspace = restored.data.assertElse(byte[], [])
+  history.workspaceSize = history.workspace.len
+  if history.workspaceSize > maxWorkspaceBytes or !isSafeHistoryArchive(history.workspace, archive, false) (
+    return invalidHistoryArchiveRefusal()
+  )
+  return noRefusal()
+)
+
 def checkUploadedWorkspace(object project, UploadRequest request, UploadHistory history, UploadArchive archive) Refusal (
   if !history.hasWorkspace (
     return noRefusal()
@@ -19,9 +39,13 @@ def checkUploadedWorkspace(object project, UploadRequest request, UploadHistory 
   if history.workspaceSize > maxWorkspaceBytes or !isSafeHistoryArchive(history.workspace, archive, true) (
     return invalidHistoryArchiveRefusal()
   )
+  Refusal unavailable = restoreReferencedFiles(history, archive)
+  if isRefused(unavailable) (
+    return unavailable
+  )
   object materialized = materializeWorktreeAssets(project, history.workspace, archive.extractDir, request.replaceHistory)
   if !materialized.ok (
-    return refuseWithBody(409, {ok: false, code: "worktree_assets_unavailable", error: "some project files could not be found on the server; save again to upload them"})
+    return missingFilesRefusal()
   )
   if materialized.refs.toNum() > 0 (
     if materialized.size.toNum() > maxWorkspaceBytes or !isSafeHistoryArchive(materialized.data.assertElse(byte[], []), archive, false) (
@@ -31,6 +55,8 @@ def checkUploadedWorkspace(object project, UploadRequest request, UploadHistory 
     history.workspaceSize = materialized.size.toNum()
   )
   object checked = validateUploadedHistoryMode(project, history.workspace, history.metadata, history.currentHead, request.replaceHistory)
+  archive.historyPath = (checked.path ?? "").toStr()
+  history.workspacePath = archive.historyPath
   if !checked.ok (
     return refuseWithBody(409, {ok: false, code: (checked.code ?? "invalid_workspace").toStr(), error: checked.error})
   )
@@ -56,15 +82,9 @@ def unchangedVersionCheck(object project, UploadRequest request, UploadHistory h
   if history.workspaceSize > maxWorkspaceBytes or !isSafeHistoryArchive(history.workspace, archive, false) (
     return unsafeProjectHistoryRefusal()
   )
-  string compareIncomingPath = tmpDir ++ archive.workId ++ ".compare-incoming.mwp"
-  boolean compareReady = fs.writeFileBytes(compareIncomingPath, history.workspace, {durable: false}).isOk()
-  string comparisonJson = ""
-  if compareReady (
-    comparisonJson = gitinspection.CommitTreesDiffer(compareIncomingPath, history.baseHead, compareIncomingPath, incomingHead)
-  )
-  void fs.remove(compareIncomingPath)
+  string comparisonJson = gitinspection.CommitTreesDiffer(history.workspacePath, history.baseHead, history.workspacePath, incomingHead)
   auto parsedComparison = json.parse(comparisonJson, {type: "object"})
-  if !compareReady or parsedComparison.isErr() or parsedComparison.unwrap().assert(object).ok != true (
+  if parsedComparison.isErr() or parsedComparison.unwrap().assert(object).ok != true (
     return refuseWithBody(400, {ok: false, error: "could not validate the MistWarp project history", code: "invalid_workspace"})
   )
   if parsedComparison.unwrap().assert(object).changed != true (
