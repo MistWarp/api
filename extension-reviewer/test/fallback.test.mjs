@@ -48,6 +48,8 @@ test('no fallback for ambiguous errors, stale limits, invalid results, refusals 
     let calls = 0;
     const fallback = async () => { calls++; };
     for (const messages of [
+        [{...rejected, rate_limit_info: {...rejected.rate_limit_info, overageStatus: 'allowed_warning'}}],
+        [rejected, {type: 'rate_limit_event', rate_limit_info: {status: 'allowed'}}, {type: 'result', subtype: 'error_during_execution'}],
         [], [{type: 'assistant', error: 'rate_limit'}], [{type: 'assistant', error: 'authentication_failed'}, retry],
         [{...retry, usage_limit: {resets_at: 1}}], [{...retry, usage_limit: {rate_limit_type: 'overage', resets_at: reset}}],
         [{type: 'rate_limit_event', rate_limit_info: {status: 'rejected'}}],
@@ -86,7 +88,7 @@ test('Codex receives isolated stdin and schema, requires ChatGPT, rejects tool a
         assert.equal(input, request.prompt);
         assert.ok(!args.join(' ').includes(input));
         for (const arg of ['gpt-6.3-astra', 'never', 'permissions.review.filesystem={":workspace_roots"="read"}', 'permissions.review.network.enabled=false', '--ephemeral', '--ignore-user-config', 'shell_tool',
-            '--no-subagents', '--web-search', 'disabled', 'forced_login_method="chatgpt"']) assert.ok(args.includes(arg));
+            'skills.bundled.enabled=false', '--no-subagents', '--web-search', 'disabled', 'forced_login_method="chatgpt"']) assert.ok(args.includes(arg));
         assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'schema.json'))), request.schema);
         assert.equal(readFileSync(join(cwd, 'instructions'), 'utf8'), request.system);
         return {stdout: [{type: 'thread.started'}, {type: 'turn.started'},
@@ -101,4 +103,30 @@ test('Codex receives isolated stdin and schema, requires ChatGPT, rejects tool a
         return {...result, stdout: result.stdout.replace('agent_message', 'command_execution')};
     }), /Unexpected/);
     assert.ok(!existsSync(cwd));
+});
+
+test('a terminal SDK throw preserves plan limits, oversize refusals and spent budgets', async () => {
+    const terminal = (...messages) => async function* () {
+        yield* messages;
+        throw new Error('SDK exited with code 1');
+    };
+    const error = {type: 'result', subtype: 'success', is_error: true, total_cost_usd: 0.2};
+    let calls = 0;
+    const ask = (...messages) => createAsk(terminal(...messages), async () => {
+        calls++;
+        return answer;
+    })(request);
+    assert.equal((await ask(rejected, {type: 'assistant', error: 'rate_limit'}, error)).costUsd, 1.2);
+    assert.equal((await ask({...error, subtype: 'error_max_budget_usd'})).spent, true);
+    assert.equal((await ask({type: 'assistant', error: 'invalid_request'}, {...error, result: 'Prompt too long'})).spent, true);
+    assert.equal((await ask(rejected)).ok, false);
+    assert.equal(calls, 1);
+});
+
+test('a missing Codex binary or login does not charge an author for an unstarted pass', async () => {
+    const missing = input => reviewWithAstra(input, async () => { throw new Error('ENOENT'); });
+    const result = await createAsk(events(retry), missing)(request);
+    assert.equal(result.ok, false);
+    assert.equal(result.costUsd, 0);
+    assert.equal(result.closedUntil, reset * 1000);
 });

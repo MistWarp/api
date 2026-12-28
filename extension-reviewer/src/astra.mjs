@@ -3,6 +3,8 @@ import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
+export class LoginUnavailable extends Error {}
+
 const MODEL = 'gpt-6.3-astra';
 const disabled = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'image_generation',
     'view_image', 'multi_agent', 'multi_agent_v2', 'memories', 'goals', 'js_repl', 'in_app_browser'];
@@ -29,9 +31,10 @@ export const reviewWithAstra = async ({system, prompt, schema, effort}, execute 
     const env = {PATH: process.env.PATH, HOME: cwd, CODEX_HOME: process.env.REVIEW_CODEX_HOME,
         RUST_LOG: 'off', CODEX_SQLITE_HOME: cwd};
     try {
-        if (!env.CODEX_HOME) throw new Error('No reviewer login configured');
-        const login = await execute(['login', 'status'], {cwd, env, timeout: 10000});
-        if ((login.stdout + login.stderr).trim() !== 'Logged in using ChatGPT') throw new Error('ChatGPT login required');
+        const login = env.CODEX_HOME && await execute(['login', 'status'], {cwd, env, timeout: 10000}).catch(() => null);
+        if (!login || (login.stdout + login.stderr).trim() !== 'Logged in using ChatGPT') {
+            throw new LoginUnavailable('ChatGPT login required');
+        }
         const instructions = join(cwd, 'instructions');
         await writeFile(instructions, system);
         await writeFile(join(cwd, 'schema.json'), JSON.stringify(schema));
@@ -42,7 +45,7 @@ export const reviewWithAstra = async ({system, prompt, schema, effort}, execute 
             '-c', 'permissions.review.network.enabled=false', '--web-search', 'disabled',
             ...disabled.flatMap(name => ['--disable', name]),
             '-c', 'forced_login_method="chatgpt"', '-c', 'history.persistence="none"',
-            '-c', 'project_doc_max_bytes=0', '-c', 'model_instructions_file=' + JSON.stringify(instructions),
+            '-c', 'skills.bundled.enabled=false', '-c', 'project_doc_max_bytes=0', '-c', 'model_instructions_file=' + JSON.stringify(instructions),
             '--output-schema', 'schema.json', '--json', '-'], {cwd, env, timeout: 300000}, prompt);
         return parse(stdout);
     } finally {

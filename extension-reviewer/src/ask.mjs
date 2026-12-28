@@ -4,7 +4,7 @@ import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Ajv from 'ajv';
-import {reviewWithAstra} from './astra.mjs';
+import {LoginUnavailable, reviewWithAstra} from './astra.mjs';
 import {z} from 'zod';
 
 const MODEL = 'claude-opus-5-6';
@@ -62,7 +62,8 @@ const PLAN_LIMITS = ['five_hour', 'seven_day', 'seven_day_opus'];
 const planReset = message => {
     const retry = message.type === 'system' && message.subtype === 'api_retry' && message.error === 'rate_limit';
     const limit = retry ? message.usage_limit : message.type === 'rate_limit_event' && message.rate_limit_info;
-    if (!limit || (!retry && (limit.status !== 'rejected' || limit.isUsingOverage || limit.overageStatus === 'allowed'))) return 0;
+    if (!limit || (!retry && (limit.status !== 'rejected' || limit.isUsingOverage || limit.overageInUse ||
+        (limit.overageStatus && limit.overageStatus !== 'rejected')))) return 0;
     const kind = retry ? limit.rate_limit_type : limit.rateLimitType;
     const reset = retry ? limit.resets_at : limit.resetsAt;
     if (!(retry && kind === undefined) && !PLAN_LIMITS.includes(kind)) return 0;
@@ -101,15 +102,15 @@ export const createAsk = (opus = query, astra = reviewWithAstra) => async reques
         })) {
             if (message.type === 'system' && message.subtype === 'init') {
                 const extra = message.tools.filter(name => !names.includes(name) && name !== 'StructuredOutput');
-                if (extra.length) throw new Error(`Unexpected tools: ${extra.join(', ')}`);
+                if (extra.length) return failure();
             }
             if (message.type === 'assistant' && message.error) {
                 if (ACCOUNT_ERRORS.includes(message.error)) closedUntil ||= Date.now() + CLOSED_FOR;
                 if (message.error !== 'rate_limit') otherError = true;
             }
-            if (message.type === 'rate_limit_event' && message.rate_limit_info.status === 'rejected') {
+            if (message.type === 'rate_limit_event') {
                 quota = planReset(message);
-                closedUntil = quota || Date.now() + CLOSED_FOR;
+                if (message.rate_limit_info.status === 'rejected') closedUntil = quota || Date.now() + CLOSED_FOR;
             }
             if (message.type === 'system' && message.subtype === 'api_retry' && message.usage_limit) {
                 quota = planReset(message);
@@ -119,20 +120,20 @@ export const createAsk = (opus = query, astra = reviewWithAstra) => async reques
             if (message.type === 'result') final = message;
         }
     } catch {
-        return failure(final?.total_cost_usd);
+        // The SDK throws after emitting its terminal error result.
+        if (!final) return failure();
     }
     const costUsd = final?.total_cost_usd || 0;
     const valid = validator.compile(schema);
-    if (otherError) return failure(costUsd);
     if (final?.subtype === 'success' && !final.is_error) {
-        if (!valid(final.structured_output)) return failure(costUsd);
+        if (otherError || !valid(final.structured_output)) return failure(costUsd);
         return {...final.structured_output, ok: true, costUsd, seconds: Math.round(final.duration_ms / 1000), turns: final.num_turns};
     }
     const refused = final?.stop_reason === 'refusal' || REFUSED.test(final?.result || '');
     if (refused || SPENT.includes(final?.subtype)) {
         return {...failure(costUsd), spent: !closedUntil};
     }
-    if (!quota || (final && final.subtype !== 'success' && final.subtype !== 'error_during_execution') ||
+    if (otherError || !quota || (final && final.subtype !== 'success' && final.subtype !== 'error_during_execution') ||
         !process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_BASE_URL ||
         !process.env.REVIEW_CODEX_HOME) return failure(costUsd);
 
@@ -141,7 +142,8 @@ export const createAsk = (opus = query, astra = reviewWithAstra) => async reques
     try {
         const answer = await astra({system, prompt, schema, effort});
         if (valid(answer)) return {...answer, ok: true, costUsd: charged};
-    } catch {
+    } catch (error) {
+        if (error instanceof LoginUnavailable) return failure(costUsd);
         // Keep provider diagnostics, including any echoed input, out of the queue and logs.
     }
     return failure(charged);
