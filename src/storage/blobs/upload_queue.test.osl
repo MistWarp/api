@@ -1,3 +1,4 @@
+import "std:thread"
 import "std:testing"
 import "std:fs"
 import "std:json"
@@ -459,6 +460,29 @@ array batch = [
   {key: "assets/first.svg", path: testDir ++ "first", contentType: "image/svg+xml", contentEncoding: ""},
   {key: "assets/second.svg", path: testDir ++ "second", contentType: "image/svg+xml", contentEncoding: ""}
 ]
+array reserved = ["assets/first.svg"]
+def waitForTransfer(*sync.WaitGroup group) (
+  defer group.done()
+  if beginR2Deletes(reserved) (
+    void fs.writeFile(testDir ++ "delete-started", "yes")
+  )
+)
+*sync.WaitGroup pendingDelete = sync.waitGroup()
+pendingDelete.add()
+sync.lock("r2-transfer:assets/first.svg")
+thread.new(waitForTransfer, pendingDelete)
+for i 200 (
+  if isDeletingR2Key("assets/first.svg") (
+    break
+  )
+  thread.sleep(5)
+)
+testing.assert(isDeletingR2Key("assets/first.svg") and !fs.exists(testDir ++ "delete-started"), "deletion waits for the current transfer")
+testing.assert(!stageR2Files(batch) and !stageR2Blob("assets/first.svg", "data", "", ""), "a reserved delete rejects overlapping writes")
+sync.unlock("r2-transfer:assets/first.svg")
+pendingDelete.wait()
+testing.assert(fs.exists(testDir ++ "delete-started"), "delete can proceed after upload")
+endR2Deletes(reserved)
 testing.assert(stageR2Files(batch) and stageR2Files(batch), "stage several files at once, more than once")
 array batched = loadR2UploadQueue()
 testing.assert(batched.len == 3, "a batch adds each file to the queue once")

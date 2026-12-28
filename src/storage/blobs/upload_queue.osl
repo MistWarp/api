@@ -18,6 +18,18 @@ def noteProjectActivityLocked() (
 )
 
 def beginR2Deletes(array keys) boolean (
+  if !reserveR2Deletes(keys) (
+    return false
+  )
+  for i keys.len (
+    string gate = "r2-transfer:" ++ keys[i].toStr()
+    sync.lock(gate)
+    sync.unlock(gate)
+  )
+  return true
+)
+
+def reserveR2Deletes(array keys) boolean (
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
   if !readR2UploadQueue().ok (
@@ -168,6 +180,9 @@ def stageR2Blob(string key, BlobBody body, string contentType, string contentEnc
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
+  if deletingR2Keys.contains(key) (
+    return false
+  )
   string path = localBlobPath(key)
   boolean saved = true
   if !fs.exists(path) or !localCopyIntact(key, path) (
@@ -200,6 +215,11 @@ def stageR2Files(array files) boolean (
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
+  for i files.len (
+    if deletingR2Keys.contains(files[i].assert(object).key.toStr()) (
+      return false
+    )
+  )
   object batch = json.parse(storagefs.StoreFilesJSON(sources, destinations), {type: "object"}).unwrap().assert(object)
   boolean saved = batch.ok == true
   if saved and !r2Local (
@@ -222,6 +242,12 @@ def stageR2Files(array files) boolean (
 
 def confirmUploaded(object item, string path, object stored, object budget, object uploads) boolean (
   string key = item.key.toStr()
+  string gate = "r2-transfer:" ++ key
+  sync.lock(gate)
+  defer sync.unlock(gate)
+  if isDeletingR2Key(key) (
+    return false
+  )
   boolean listed = (item.uploaded ?? false).assert(boolean) or (stored.contains(key) and !key.startsWith("projects/"))
   if storagefs.Missing(path) (
     return listed
