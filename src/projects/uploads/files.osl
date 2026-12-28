@@ -58,6 +58,24 @@ def projectAssetNames(array files, array referenced) array (
   return names
 )
 
+def stagePendingAsset(string path, string name) object (
+  string key = assetObjectKey(name)
+  auto read = fs.readFile(path)
+  if read.isErr() (
+    boolean movedToR2 = path == localBlobPath(key) and storagefs.Missing(path)
+    return {ok: movedToR2}
+  )
+  string content = read.unwrap()
+  if path == localBlobPath(key) and !matchesKey(key, content) (
+    queueDamagedCopy(key, contentTypeForExt(extPartOf(name)))
+    return {ok: true}
+  )
+  if !stageR2Blob(key, content, contentTypeForExt(extPartOf(name)), "") (
+    return {ok: false}
+  )
+  return {ok: true, bytes: content.as<byte[]>.len}
+)
+
 def uploadProjectFiles(object project, string extractDir, object benefits, number storageAllowanceBytes, boolean enforceStorage, string assetHold) object (
   array names = fs.readDir(extractDir).unwrapOr([])
   string jsonPath = extractDir ++ "/project.json"
@@ -186,15 +204,16 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
   object added = {}
   for i pendingUploads.len (
     object upload = pendingUploads[i].assert(object)
-    string path = upload.path.toStr()
     string name = upload.name.toStr()
-    string content = fs.readFile(path).unwrapOr("")
-    if !stageR2Blob(assetObjectKey(name), content, contentTypeForExt(extPartOf(name)), "") (
+    object staged = stagePendingAsset(upload.path.toStr(), name)
+    if !staged.ok (
       storageHoldRelease(ownerId, hold)
       return {ok: false, error: "asset upload failed", status: 502}
     )
-    added[name] = content.as<byte[]>.len
-    uploaded += 1
+    if staged.contains("bytes") (
+      added[name] = staged.bytes
+      uploaded += 1
+    )
   )
   if uploaded > 0 and !rememberAssets(added) (
     storageHoldRelease(ownerId, hold)

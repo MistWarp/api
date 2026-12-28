@@ -2,6 +2,7 @@ import "std:testing"
 import "std:json"
 import "std:fs"
 import "std:zip"
+import "go:mistwarp.local/storagefs"
 import "../../storage/blobs/addressing.osl"
 import "./files.osl"
 
@@ -15,11 +16,12 @@ def isValidMd5Ext(string name) boolean (
 def md5PartOf(string name) string (
   return name
 )
+string work = "/tmp/mistwarp-files-test-" ++ timestamp.toStr() ++ "/"
 def assetObjectKey(string name) string (
   return "assets/" ++ name
 )
 def localBlobPath(string key) string (
-  return "/tmp/" ++ key
+  return work ++ key
 )
 def assetNeedsUpload(boolean known, boolean localExists, boolean remoteConfigured) boolean (
   return false
@@ -42,8 +44,18 @@ def contentTypeForExt(string ext) string (
 def extPartOf(string name) string (
   return ""
 )
+boolean stages = true
+array stagedBodies = []
+def matchesKey(string key, any body) boolean (
+  return !key.contains("damaged")
+)
+array damagedKeys = []
+def queueDamagedCopy(string key, string contentType) (
+  damagedKeys.append(key)
+)
 def stageR2Blob(string key, any body, string contentType, string contentEncoding) boolean (
-  return true
+  stagedBodies.append(body.toStr())
+  return stages
 )
 def noStorageHold() object (
   return {}
@@ -80,3 +92,24 @@ testing.assert(storageAllowanceFailure(100, -1).len == 0, "a negative allowance 
 testing.assert(storageAllowanceFailure(100, 100).len == 0, "a project that exactly fits is accepted")
 object full = storageAllowanceFailure(150, 100)
 testing.assert(full.code == "storage_full" and full.overBytes == 50 and full.status == 413, "a full allowance reports the overflow")
+
+void fs.mkdir(work ++ "assets", {recursive: true})
+void fs.writeFile(work ++ "new.svg", "new")
+testing.assert(stagePendingAsset(work ++ "new.svg", "new.svg").bytes == 3 and stagedBodies == ["new"], "an asset sent with a save is stored")
+stages = false
+testing.assert(!stagePendingAsset(work ++ "new.svg", "new.svg").ok, "a save fails when an asset can't be stored")
+stages = true
+stagedBodies = []
+testing.assert(!stagePendingAsset(work ++ "gone.svg", "new.svg").ok, "a save fails when an asset it brought can't be read")
+object moved = stagePendingAsset(localBlobPath("assets/old.svg"), "old.svg")
+testing.assert(moved.ok == true and !moved.contains("bytes"), "a stored asset that has just moved to R2 needs nothing more")
+void fs.writeFile(work ++ "assets/damaged.svg", "")
+object damaged = stagePendingAsset(localBlobPath("assets/damaged.svg"), "damaged.svg")
+testing.assert(damaged.ok == true and !damaged.contains("bytes") and stagedBodies.len == 0 and damagedKeys == ["assets/damaged.svg"], "a damaged stored asset is checked later and doesn't block the save")
+stages = false
+testing.assert(!stagePendingAsset(work ++ "new.svg", "damaged.svg").ok, "but one sent with the save is refused")
+stages = true
+stagedBodies = []
+void fs.mkdir(work ++ "assets/broken.svg")
+testing.assert(!stagePendingAsset(localBlobPath("assets/broken.svg"), "broken.svg").ok and stagedBodies.len == 0, "and an unreadable one is never stored as an empty file")
+void fs.remove(work)

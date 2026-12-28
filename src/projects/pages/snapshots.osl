@@ -6,11 +6,12 @@ export {
 }
 
 def pushProjectJsonToR2(object project, string gzipPath) boolean (
-  if !r2PutEncoded(project.jsonKey.toStr(), fs.readFileBytes(gzipPath).unwrapOr("".as<byte[]>), "application/json", "gzip") (
+  auto read = fs.readFileBytes(gzipPath)
+  if read.isErr() or read.unwrap().len == 0 (
+    log "WARNING: kept the staged project.json for " ++ project.id.toStr() ++ " because it is unreadable or empty"
     return false
   )
-  void fs.remove(stagingJsonPath(project.id.toStr()))
-  return true
+  return r2PutEncoded(project.jsonKey.toStr(), read.unwrap(), "application/json", "gzip")
 )
 
 def stageProjectJson(object project, string gzipPath) boolean (
@@ -108,7 +109,7 @@ def flushProjectLocked(object project) (
   if hasStagedJson(project) (
     if timestamp - projectStorageActivityAt(project) >= uploadDebounceMs (
       string path = stagingJsonPath(project.id.toStr())
-      if fs.exists(path) (
+      if fs.size(path).unwrapOr(0) > 0 (
         string gzipPath = path
         if !projectJsonIsGzip(project) (
           gzipPath = path ++ ".gz"
@@ -116,8 +117,8 @@ def flushProjectLocked(object project) (
             return
           )
         )
-        if pushProjectJsonToR2(project, gzipPath) (
-          void changeProject(project.id.toStr(), markJsonStored)
+        if pushProjectJsonToR2(project, gzipPath) and changeProject(project.id.toStr(), markJsonStored).saved (
+          void fs.remove(path)
         )
         if gzipPath != path (
           void fs.remove(gzipPath)

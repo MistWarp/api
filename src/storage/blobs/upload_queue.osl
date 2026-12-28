@@ -3,6 +3,7 @@ export {
   loadR2UploadQueue,
   pendingR2UploadKeys,
   projectStorageActivityAt,
+  queueDamagedCopy,
   stageR2Blob
 }
 
@@ -115,14 +116,14 @@ def queueR2UploadLocked(string key, string contentType, string contentEncoding) 
 )
 
 def stageR2Blob(string key, BlobBody body, string contentType, string contentEncoding) boolean (
-  if !isSafeBlobKey(key) (
+  if !isSafeBlobKey(key) or !matchesKey(key, body) (
     return false
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
   string path = localBlobPath(key)
   boolean saved = true
-  if !fs.exists(path) (
+  if !fs.exists(path) or !localCopyIntact(key, path) (
     void fs.mkdir(parentDirOf(path), {recursive: true})
     saved = fs.writeFileBytes(path, body).isOk()
   )
@@ -130,6 +131,50 @@ def stageR2Blob(string key, BlobBody body, string contentType, string contentEnc
     saved = queueR2UploadLocked(key, contentType, contentEncoding)
   )
   return saved
+)
+
+def queueDamagedCopy(string key, string contentType) (
+  if r2Local (
+    return
+  )
+  sync.lock("r2-upload-queue")
+  defer sync.unlock("r2-upload-queue")
+  if fs.exists(localBlobPath(key)) and !pendingR2UploadKeys().contains(key) (
+    void queueR2UploadLocked(key, contentType, "")
+  )
+)
+
+def confirmUploaded(object item, string path, object stored, object budget, object uploads) boolean (
+  string key = item.key.toStr()
+  boolean listed = (item.uploaded ?? false).assert(boolean) or (stored.contains(key) and !key.startsWith("projects/"))
+  if storagefs.Missing(path) (
+    return listed
+  )
+  string copy = if listed then remoteCopy(key, path, budget) else "missing"
+  if copy == "stored" or copy == "unknown" (
+    return copy == "stored"
+  )
+  if copy == "different" and hashInKey(key) == "" (
+    log "WARNING: kept " ++ key ++ " here because R2 has a different file"
+    return false
+  )
+  if uploads.items.toNum() >= 64 or uploads.bytes.toNum() >= 268435456 or uploads.failures.toNum() >= 3 (
+    return false
+  )
+  auto read = fs.readFileBytes(path)
+  if read.isErr() or !matchesKey(key, read.unwrap()) (
+    return dropDamagedCopy(key, path, budget)
+  )
+  byte[] body = read.unwrap()
+  if !r2PutEncoded(key, body, item.contentType.toStr(), item.contentEncoding.toStr()) (
+    uploads.failures = uploads.failures.toNum() + 1
+    postponeCopy(key, budget)
+    return false
+  )
+  uploads.failures = 0
+  uploads.items = uploads.items.toNum() + 1
+  uploads.bytes = uploads.bytes.toNum() + body.len
+  return true
 )
 
 def flushR2UploadQueue() (
@@ -154,19 +199,11 @@ def flushR2UploadQueue() (
   for i items.len (
     queued[items[i].assert(object).key.toStr()] = true
   )
+  object budget = newRemoteBudget()
   number now = timestamp
-  array storedKeys = stored.getKeys()
-  for i storedKeys.len (
-    string key = storedKeys[i].toStr()
-    if !queued.contains(key) and isSafeBlobKey(key) and !key.startsWith("projects/") and fs.exists(localBlobPath(key)) (
-      if r2UploadReady({key: key, queuedAt: 0}, activity, now) (
-        void fs.remove(localBlobPath(key))
-      )
-    )
-  )
   array remaining = []
-  number uploadedBytes = 0
-  number uploadedItems = 0
+  array postponed = []
+  object uploads = {items: 0, bytes: 0, failures: 0}
   for i items.len (
     object item = items[i].assertElse(object, {})
     string key = item.key.toStr()
@@ -174,25 +211,33 @@ def flushR2UploadQueue() (
     boolean removed = !isSafeBlobKey(key)
     number uploadAge = now - (item.firstQueuedAt ?? item.queuedAt ?? now).toNum()
     if !removed and (r2UploadReady(item, activity, now) or uploadAge >= 3600000) (
-      boolean uploaded = (item.uploaded ?? false).assert(boolean) or (stored.contains(key) and !key.startsWith("projects/"))
-      if !uploaded and uploadedItems < 64 and uploadedBytes < 268435456 and fs.exists(path) (
-        byte[] body = fs.readFileBytes(path).unwrapOr("".as<byte[]>)
-        uploaded = r2PutEncoded(key, body, item.contentType.toStr(), item.contentEncoding.toStr())
-        if uploaded (
-          uploadedItems += 1
-          uploadedBytes += body.len
-        )
-      )
-      if uploaded (
+      if confirmUploaded(item, path, stored, budget, uploads) (
         item.uploaded = true
         removed = !fs.exists(path) or !r2UploadReady(item, activity, now) or fs.remove(path).isOk()
       )
     )
-    if !removed (
+    if !removed and budget.postponed.assert(object).contains(key) (
+      postponed.append(item)
+    ) else if !removed (
       remaining.append(item)
     )
   )
-  writeFile(r2UploadQueueFile, {items: remaining})
+  array storedKeys = stored.getKeys()
+  for i storedKeys.len (
+    string key = storedKeys[i].toStr()
+    string path = localBlobPath(key)
+    if !queued.contains(key) and isSafeBlobKey(key) and !key.startsWith("projects/") and fs.exists(path) (
+      if r2UploadReady({key: key, queuedAt: 0}, activity, now) (
+        string copy = remoteCopy(key, path, budget)
+        if copy == "stored" (
+          void fs.remove(path)
+        ) else if copy == "missing" or (copy == "different" and hashInKey(key) != "") (
+          remaining.append(missingUpload(key, now))
+        )
+      )
+    )
+  )
+  writeFile(r2UploadQueueFile, {items: remaining ++ postponed})
 )
 
 def removeQueuedR2UploadLocked(string key) boolean (
