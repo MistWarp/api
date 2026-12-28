@@ -67,6 +67,7 @@ func TestUploadedReferencesRefuseListsThatOnlyMakeWork(t *testing.T) {
 		"same asset twice":    entry("a", "b", path) + "," + entry("a", "c", `,"object":true`),
 		"same blob twice":     entry("a", "b", path) + "," + entry("d", "b", `,"object":true`),
 		"too many":            strings.Repeat("{},", maxUploadedReferences+1) + "{}",
+		"too many numbers":    strings.Repeat("0,", maxUploadedReferences+1) + "0",
 		"too long":            entry("a", "b", `,"paths":["`+strings.Repeat("a", maxUploadedReferencesBytes)+`"]`),
 	} {
 		archive := writeWorktreeFixture(t, map[string][]byte{assetReferencesEntry: []byte(`{"version":1,"files":[` + files + `]}`)}, nil)

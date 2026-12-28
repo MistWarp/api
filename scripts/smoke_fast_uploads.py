@@ -63,6 +63,7 @@ def fast_upload_checks(smoke, binary, keep, r2=False):
     checks = {}
     try:
         old, new, other = sound("old upload"), sound("new upload"), sound("nowhere")
+        checks["a new project is told so at once"] = "historyAssets" in run.server.call("POST", "/v1/projects", "sam", {"title": "New"})[1].get("uploadFeatures", [])
         project_id = run.create("sam", "Fast uploads", [old])
         details = run.server.call("GET", "/v1/projects/" + project_id, "sam")[1]
         checks["the editor is told files can be left out"] = "historyAssets" in (details.get("uploadFeatures") or (details.get("project") or {}).get("uploadFeatures") or [])

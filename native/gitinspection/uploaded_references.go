@@ -40,7 +40,7 @@ func uploadedReferencesWithinLimit(files []*zip.File) bool {
 	}
 	defer source.Close()
 	decoder := json.NewDecoder(io.LimitReader(source, maxUploadedReferencesBytes))
-	objects := 0
+	entries, depth := 0, 0
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
@@ -49,11 +49,18 @@ func uploadedReferencesWithinLimit(files []*zip.File) bool {
 		if err != nil {
 			return false
 		}
-		if token == json.Delim('{') {
-			objects++
+		if token == json.Delim('}') || token == json.Delim(']') {
+			depth--
+			continue
 		}
-		if objects > maxUploadedReferences+1 {
+		if depth == 2 {
+			entries++
+		}
+		if entries > maxUploadedReferences {
 			return false
+		}
+		if token == json.Delim('{') || token == json.Delim('[') {
+			depth++
 		}
 	}
 }
