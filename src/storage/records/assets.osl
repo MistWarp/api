@@ -12,17 +12,22 @@ def loadAssetsIndex() object (
   return res.data.assert(object)
 )
 
-def assetsIndexReadable() boolean (
-  return !fs.exists(assetsIndexFile) or readFile(assetsIndexFile).ok
+def assetsIndexForUpdate() object (
+  auto loaded = readFile(assetsIndexFile)
+  if !loaded.ok (
+    return {ok: storagefs.Missing(assetsIndexFile), index: {assets: {}}}
+  )
+  return {ok: true, index: loaded.data}
 )
 
 def rememberAssets(object sizes) boolean (
   sync.lock("assets-index")
   defer sync.unlock("assets-index")
-  if !assetsIndexReadable() (
+  object loaded = assetsIndexForUpdate()
+  if !loaded.ok (
     return false
   )
-  object index = loadAssetsIndex()
+  object index = loaded.index
   object known = index.assets
   for name of sizes (
     if known.contains(name) (
@@ -30,16 +35,17 @@ def rememberAssets(object sizes) boolean (
     )
     known[name] = sizes[name]
   )
-  return writeFile(assetsIndexFile, index)
+  return replaceFile(assetsIndexFile, index)
 )
 
 def forgetAssets(array names) boolean (
   sync.lock("assets-index")
   defer sync.unlock("assets-index")
-  if !assetsIndexReadable() (
+  object loaded = assetsIndexForUpdate()
+  if !loaded.ok (
     return false
   )
-  object index = loadAssetsIndex()
+  object index = loaded.index
   object known = index.assets
   boolean changed = false
   for i names.len (
@@ -50,5 +56,5 @@ def forgetAssets(array names) boolean (
       changed = true
     )
   )
-  return !changed or writeFile(assetsIndexFile, index)
+  return !changed or replaceFile(assetsIndexFile, index)
 )

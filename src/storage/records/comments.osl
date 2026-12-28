@@ -18,7 +18,7 @@ def loadComments(string key) array (
     return []
   )
   string path = commentsDir ++ key ++ ".jsonl"
-  if !fs.exists(path) (
+  if storagefs.Missing(path) (
     return loadCommentsLegacy(key)
   )
   array lines = fs.readFile(path).split("\n")
@@ -35,17 +35,43 @@ def loadComments(string key) array (
   return out
 )
 
+def unreadableCommentLines(string path) object (
+  if storagefs.Missing(path) (
+    return {ok: true, lines: ""}
+  )
+  auto content = fs.readFile(path)
+  if content.isErr() (
+    return {ok: false}
+  )
+  array lines = content.unwrap().split("\n")
+  string damaged = ""
+  for i lines.len (
+    string line = lines[i].toStr().strip()
+    if line != "" and json.parse(line, {type: "object"}).isErr() (
+      damaged ++= line ++ "\n"
+    )
+  )
+  return {ok: true, lines: damaged}
+)
+
 def saveComments(string key, array comments) boolean (
   if !isSafePathPart(key) or key.startsWith("profile-") (
     return false
   )
-  string out = ""
+  string legacyPath = commentsDir ++ key ++ ".json"
+  object damaged = unreadableCommentLines(commentsDir ++ key ++ ".jsonl")
+  if !damaged.ok or saveRefused(legacyPath) or (!storagefs.Missing(legacyPath) and !readFile(legacyPath).ok) (
+    log "WARNING: did not save the comments of " ++ key ++ " because the stored ones could not be read"
+    return false
+  )
+  string out = damaged.lines.toStr()
   for i comments.len (
     out ++= json.stringify(comments[i]) ++ "\n"
   )
   string path = commentsDir ++ key ++ ".jsonl"
   string tmpPath = path ++ ".tmp." ++ randomString(8)
   if !fs.writeFile(tmpPath, out).isOk() (
+    void fs.remove(tmpPath)
     return false
   )
   boolean ok = fs.rename(tmpPath, path).isOk()
@@ -53,7 +79,7 @@ def saveComments(string key, array comments) boolean (
     void fs.remove(tmpPath)
     return false
   )
-  void fs.remove(commentsDir ++ key ++ ".json")
+  void fs.remove(legacyPath)
   return true
 )
 

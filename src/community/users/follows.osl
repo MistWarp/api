@@ -22,6 +22,10 @@ def handleFollowUser(*serve.Context c) (
     c.forbidden("this user cannot be followed")
     return
   )
+  if !profileUsable(actor) or !profileUsable(target) (
+    c.internalError("could not update who is followed")
+    return
+  )
 
   object targetProfile = loadProfile(target)
   array followers = targetProfile.followers.assert(array)
@@ -29,7 +33,10 @@ def handleFollowUser(*serve.Context c) (
   if !wasFollowing (
     followers.append(actorKey)
     targetProfile.followers = followers
-    saveProfile(targetProfile)
+    if !saveProfile(targetProfile) (
+      c.internalError("could not update who is followed")
+      return
+    )
   )
 
   object actorProfile = loadProfile(actor)
@@ -37,7 +44,10 @@ def handleFollowUser(*serve.Context c) (
   if !following.contains(targetKey) (
     following.append(targetKey)
     actorProfile.following = following
-    saveProfile(actorProfile)
+    if !saveProfile(actorProfile) (
+      c.internalError("could not update who is followed")
+      return
+    )
   )
 
   if !wasFollowing (
@@ -52,13 +62,20 @@ def handleUnfollowUser(*serve.Context c) (
   string target = c.param("name")
   string actorKey = normalizeUsername(actor)
   string targetKey = normalizeUsername(target)
+  if !profileUsable(actor) or (profileExists(target) and !profileUsable(target)) (
+    c.internalError("could not update who is followed")
+    return
+  )
 
   if profileExists(target) (
     object targetProfile = loadProfile(target)
     array followers = targetProfile.followers.assert(array)
     if followers.contains(actorKey) (
       targetProfile.followers = removeString(followers, actorKey)
-      saveProfile(targetProfile)
+      if !saveProfile(targetProfile) (
+        c.internalError("could not update who is followed")
+        return
+      )
     )
   )
 
@@ -66,7 +83,10 @@ def handleUnfollowUser(*serve.Context c) (
   array following = actorProfile.following.assert(array)
   if following.contains(targetKey) (
     actorProfile.following = removeString(following, targetKey)
-    saveProfile(actorProfile)
+    if !saveProfile(actorProfile) (
+      c.internalError("could not update who is followed")
+      return
+    )
   )
 
   c.json(200, {ok: true})

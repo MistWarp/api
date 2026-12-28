@@ -1,59 +1,84 @@
 export {
-  ensureDirectories,
   readFile,
+  replaceDamagedFile,
+  replaceFile,
+  saveRefused,
+  storedFileUsable,
   writeFile
 }
 
-def ensureDirectories() boolean (
-  boolean res = fs.mkdir(projectsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(usersDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(sessionsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(commentsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(reportsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(reportEvidenceDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(notificationsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(activityDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(userSettingsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(tmpDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(stagingDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(thumbnailsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(cardsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(quotaDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(agreementAcceptDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(extensionsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(extensionStoreDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(releasesDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(safetyDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(trashDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(keptVersionsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(gameSavesDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(gameSaveUsageDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(gameEntitlementsDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(gameInventoryDir, {recursive: true}).isOk()
-  res = res and fs.mkdir(backpackDir, {recursive: true}).isOk()
-  return res
-)
+number failedReadHoldMs = 5000
+
+*cache.Cache unreadableFiles = cache.new({capacity: 20000, ttl: 600000})
 
 def readFile(string path) object (
-  if !fs.exists(path) (
+  if storagefs.Missing(path) (
     return {ok: false, error: "file not found"}
   )
-  string content = fs.readFile(path).unwrapOr("")
-  auto parsed = json.parse(content, {type: "object"})
-  if parsed.isErr() (
-    return {ok: false, error: "invalid json"}
+  auto parsed = json.parse(fs.readFile(path).unwrapOr(""), {type: "object"})
+  if !parsed.isErr() (
+    if unreadableFiles.has(path) and timestamp - unreadableFiles.get(path).toNum() > failedReadHoldMs (
+      unreadableFiles.delete(path)
+    )
+    return {ok: true, data: parsed.unwrap()}
   )
-  return {ok: true, data: parsed.unwrap()}
+  if storagefs.Missing(path) (
+    return {ok: false, error: "file not found"}
+  )
+  if fs.size(path).unwrapOr(-1) != 0 (
+    if !unreadableFiles.has(path) (
+      log "WARNING: " ++ path ++ " can't be read, so it is being kept as it is"
+    )
+    unreadableFiles.set(path, timestamp)
+  )
+  return {ok: false, error: "invalid json"}
+)
+
+def saveRefused(string path) boolean (
+  return unreadableFiles.has(path) and !storagefs.Missing(path)
+)
+
+def storedFileUsable(string path) boolean (
+  void readFile(path)
+  return !saveRefused(path)
 )
 
 def writeFile(string path, object data) boolean (
+  if saveRefused(path) (
+    log "WARNING: did not save over " ++ path ++ " because it could not be read"
+    return false
+  )
+  return replaceFile(path, data)
+)
+
+def replaceFile(string path, object data) boolean (
   string tmpPath = path ++ ".tmp." ++ randomString(8)
   if !fs.writeFile(tmpPath, json.stringify(data)).isOk() (
+    void fs.remove(tmpPath)
     return false
   )
   if !fs.rename(tmpPath, path).isOk() (
     void fs.remove(tmpPath)
     return false
   )
+  unreadableFiles.delete(path)
+  return true
+)
+
+def replaceDamagedFile(string path, object data) boolean (
+  if !saveRefused(path) (
+    return replaceFile(path, data)
+  )
+  auto content = fs.readFile(path)
+  if content.isErr() or !json.parse(content.unwrap(), {type: "object"}).isErr() (
+    return false
+  )
+  auto bytes = fs.readFileBytes(path)
+  string copyPath = path ++ ".damaged-" ++ timestamp.toStr()
+  if bytes.isErr() or !fs.writeFileBytes(copyPath, bytes.unwrap()).isOk() or !replaceFile(path, data) (
+    void fs.remove(copyPath)
+    return false
+  )
+  log "WARNING: " ++ path ++ " was damaged, so it was copied to " ++ copyPath ++ " and started again"
   return true
 )

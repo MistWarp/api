@@ -134,7 +134,7 @@ def renameShadowBannedUser(string oldKey, string newKey) (
   )
 )
 
-def removeShadowBannedUser(string key) (
+def removeShadowBannedUser(string key) boolean (
   sync.lock("shadowbans")
   defer sync.unlock("shadowbans")
   object data = loadShadowBans()
@@ -142,13 +142,14 @@ def removeShadowBannedUser(string key) (
   if users.contains(key) (
     users.delete(key)
     data.users = users
-    saveShadowBans(data)
+    return saveShadowBans(data)
   )
+  return storedFileUsable(shadowBansFile)
 )
 
-def removeShadowBannedProject(string projectId) (
+def removeShadowBannedProject(string projectId) boolean (
   if !cachedShadowBans().projects.assertElse(object, {}).contains(projectId) (
-    return
+    return true
   )
   sync.lock("shadowbans")
   defer sync.unlock("shadowbans")
@@ -156,7 +157,8 @@ def removeShadowBannedProject(string projectId) (
   object projects = data.projects.assertElse(object, {})
   projects.delete(projectId)
   data.projects = projects
-  saveShadowBans(data)
+  boolean saved = saveShadowBans(data)
+  return saved
 )
 
 def handleShadowBanUser(*serve.Context c) (
@@ -203,7 +205,10 @@ def handleLiftShadowBan(*serve.Context c) (
     c.notFound("that user is not shadow banned")
     return
   )
-  removeShadowBannedUser((entry.username ?? normalizeUsername(name)).toStr())
+  if !removeShadowBannedUser((entry.username ?? normalizeUsername(name)).toStr()) (
+    c.internalError("could not lift the shadow ban")
+    return
+  )
   c.json(200, {ok: true})
 )
 

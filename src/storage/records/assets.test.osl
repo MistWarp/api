@@ -1,0 +1,35 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "go:mistwarp.local/storagefs"
+
+number names = 0
+def randomString(number length) string (
+  names += 1
+  return "n" ++ names.toStr()
+)
+
+string work = "/tmp/mistwarp-assets-index-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+string assetsIndexFile = work ++ "assets.json"
+
+class AssetDocs (
+  def deleteOne(object query) boolean (
+    return true
+  )
+)
+AssetDocs assetBlobDocs = AssetDocs{}
+
+import "./files.osl"
+import "./assets.osl"
+
+testing.assert(rememberAssets({a: 1, b: 2}) and loadAssetsIndex().assets.len == 2, "a new asset list is made")
+string good = fs.readFile(assetsIndexFile).unwrapOr("")
+void fs.writeFile(assetsIndexFile, "{\"assets\": {")
+testing.assert(!rememberAssets({c: 3}) and !forgetAssets(["a"]) and fs.readFile(assetsIndexFile).unwrapOr("") == "{\"assets\": {", "a damaged asset list is kept")
+void fs.writeFile(assetsIndexFile, good)
+testing.assert(rememberAssets({c: 3}) and loadAssetsIndex().assets.len == 3 and forgetAssets(["a"]) and loadAssetsIndex().assets.len == 2, "uploads carry on as soon as the asset list reads again")
+
+void fs.remove(work)

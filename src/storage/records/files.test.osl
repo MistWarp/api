@@ -1,0 +1,96 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "go:mistwarp.local/storagefs"
+
+number names = 0
+def randomString(number length) string (
+  names += 1
+  return "n" ++ names.toStr()
+)
+
+string work = "/tmp/mistwarp-files-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+string commentsDir = work
+
+def isSafePathPart(string value) boolean (
+  return value != "" and !value.contains("/")
+)
+
+import "./files.osl"
+import "./comments.osl"
+
+def textOf(string path) string (
+  return fs.readFile(path).unwrapOr("")
+)
+
+string path = work ++ "list.json"
+testing.assert(!readFile(path).ok and writeFile(path, {items: [1]}), "a missing file reads as nothing and can be created")
+testing.assert(readFile(path).data.items.len == 1 and writeFile(path, {items: [1, 2]}) and readFile(path).data.items.len == 2, "a readable file can be changed")
+
+string damaged = "{\"items\": [1, 2, 3"
+void fs.writeFile(path, damaged)
+testing.assert(!readFile(path).ok, "a damaged file does not read")
+testing.assert(!writeFile(path, {items: []}) and textOf(path) == damaged, "a damaged file is not saved over")
+testing.assert(!writeFile(path, {items: []}) and textOf(path) == damaged, "a damaged file stays protected")
+testing.assert(fs.readDir(work).unwrapOr([]).len == 1, "a refused save leaves no temporary file")
+testing.assert(writeFile(work ++ "other.json", {items: []}), "other files still save")
+
+void fs.writeFile(path, "{\"items\": [1, 2, 3]}")
+testing.assert(readFile(path).data.items.len == 3, "a repaired file reads again")
+testing.assert(!writeFile(path, {items: []}) and readFile(path).data.items.len == 3, "a save that started from the failed read can't replace a file that reads again")
+unreadableFiles.set(path, timestamp - failedReadHoldMs - 1)
+testing.assert(!writeFile(path, {items: []}) and storedFileUsable(path) and writeFile(path, {items: [4]}) and readFile(path).data.items.len == 1, "saving works again once the failed read is old")
+
+void fs.writeFile(path, damaged)
+void readFile(path)
+testing.assert(replaceFile(path, {items: [5]}) and readFile(path).data.items[1] == 5, "a file that can be rebuilt is replaced")
+testing.assert(writeFile(path, {items: [6]}) and readFile(path).data.items[1] == 6, "a rebuilt file saves normally")
+
+void fs.writeFile(path, damaged)
+void readFile(path)
+void fs.remove(path)
+testing.assert(writeFile(path, {items: [7]}) and readFile(path).data.items[1] == 7, "a removed file can be created again")
+
+void fs.writeFile(path, "")
+testing.assert(!readFile(path).ok and writeFile(path, {items: [8]}) and readFile(path).data.items[1] == 8, "an empty file has nothing to protect")
+
+void fs.writeFile(path, damaged)
+testing.assert(!storedFileUsable(path) and replaceDamagedFile(path, {items: [9]}) and readFile(path).data.items[1] == 9, "a damaged file that must keep working is started again")
+array copies = fs.readDir(work).unwrapOr([]).filter(def(any name) boolean -> name.toStr().startsWith("list.json.damaged-"))
+testing.assert(copies.len == 1 and textOf(work ++ copies[1].toStr()) == damaged, "the damaged file is copied first")
+testing.assert(replaceDamagedFile(path, {items: [1, 2]}) and readFile(path).data.items.len == 2 and fs.readDir(work).unwrapOr([]).len == 3, "a readable file is saved without a copy")
+unreadableFiles.set(path, timestamp)
+testing.assert(!replaceDamagedFile(path, {items: []}) and readFile(path).data.items.len == 2, "a file that reads again is not started again")
+unreadableFiles.delete(path)
+
+string longPath = work ++ "x" * 300 ++ ".json"
+testing.assert(!readFile(longPath).ok and !unreadableFiles.has(longPath), "a name too long to be a file is missing, not damaged")
+
+string folder = work ++ "folder.json"
+void fs.mkdir(folder, {recursive: true})
+testing.assert(!readFile(folder).ok and !writeFile(folder, {items: []}) and fs.exists(folder), "a path that exists but can't be read is protected")
+
+string comments = work ++ "project-1.jsonl"
+testing.assert(saveComments("project-1", [{id: "a"}, {id: "b"}]) and loadComments("project-1").len == 2, "comments save")
+testing.assert(appendComment("project-1", {id: "c"}) and loadComments("project-1").len == 3, "a comment is added")
+void fs.writeFile(comments, "{\"id\":\"a\"}\n{\"id\":\"b\n{\"id\":\"c\"}\n")
+array loaded = loadComments("project-1")
+testing.assert(loaded.len == 2 and saveComments("project-1", [loaded[1]]), "comments around a damaged line still save")
+testing.assert(textOf(comments).contains("{\"id\":\"b\n") and !textOf(comments).contains("\"c\"") and loadComments("project-1").len == 1, "the damaged line is kept: " ++ textOf(comments))
+testing.assert(saveComments("project-1", loadComments("project-1")) and textOf(comments).split("\n").len == 3, "the damaged line is kept once: " ++ textOf(comments))
+
+void fs.mkdir(work ++ "project-2.jsonl", {recursive: true})
+testing.assert(!saveComments("project-2", []) and fs.exists(work ++ "project-2.jsonl"), "comments that can't be read are not saved over")
+
+string legacy = work ++ "project-3.json"
+void fs.writeFile(legacy, "{\"comments\": [{\"id\"")
+testing.assert(loadComments("project-3").len == 0 and !saveComments("project-3", [{id: "d"}]) and fs.exists(legacy), "a damaged older comment file is not replaced")
+void fs.writeFile(legacy, "{\"comments\": [{\"id\": \"e\"}]}")
+testing.assert(!saveComments("project-3", [{id: "d"}]) and fs.exists(legacy), "an older comment file that failed to read is not replaced when it reads again")
+unreadableFiles.set(legacy, timestamp - failedReadHoldMs - 1)
+testing.assert(saveComments("project-3", loadComments("project-3")) and !fs.exists(legacy) and loadComments("project-3")[1].id == "e", "a readable older comment file is moved over")
+
+void fs.remove(work)
