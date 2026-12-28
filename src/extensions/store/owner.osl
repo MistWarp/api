@@ -1,6 +1,7 @@
 export {
   handleDeleteExtension,
   handleRemoveVersion,
+  handleModerateDetails,
   handleUpdateDetails
 }
 
@@ -18,13 +19,30 @@ def updateWaitingVersions(string extensionId, object details) (
 )
 
 def handleUpdateDetails(*serve.Context c) (
+  saveDetails(c, false)
+)
+
+def handleModerateDetails(*serve.Context c) (
+  if !contextBool(c, "isAdmin") (
+    c.forbidden("admin access required")
+    return
+  )
+  saveDetails(c, true)
+)
+
+def saveDetails(*serve.Context c, boolean moderating) (
   string extensionId = c.param("id")
-  object details = readDetails(requestJSON(c))
+  object body = requestJSON(c)
+  object details = readDetails(body)
   sync.lock("extension-reviews")
   defer sync.unlock("extension-reviews")
   sync.lock(extensionLock(extensionId))
   defer sync.unlock(extensionLock(extensionId))
-  object extension = ownExtension(c)
+  object extension = if moderating then extensionById(extensionId) else ownExtension(c)
+  if moderating and (extension.len == 0 or extension.status != "published" or extension.authorId == contextString(c, "userId")) (
+    c.notFound("public extension not found")
+    return
+  )
   if extension.len == 0 (
     return
   )
@@ -34,9 +52,33 @@ def handleUpdateDetails(*serve.Context c) (
     c.badRequest(error_)
     return
   )
-  if versionBeingRead(extensionId) (
+  if moderating and versionInReview(extensionId) (
+    c.json(409, {ok: false, code: "in_review", error: "Wait for the pending review to finish before editing this listing."})
+    return
+  )
+  if !moderating and versionBeingRead(extensionId) (
     c.json(409, {ok: false, code: "in_review", error: "A version is being checked right now. Try again in a few minutes."})
     return
+  )
+  if moderating (
+    string reason = listingText(body, "reason")
+    if reason == "" or reason.len > 500 (
+      c.badRequest("Give a reason of up to 500 characters.")
+      return
+    )
+    object expected = (body.expected ?? {}).assertElse(object, {})
+    object previous = readDetails(extension)
+    if listingText(body, "currentOwner") != extension.author or expected.version != extension.version or expected.description != previous.description or expected.homepage != previous.homepage or expected.tags != previous.tags (
+      c.json(409, {ok: false, error: "The listing changed. Refresh before editing."})
+      return
+    )
+    array edits = extension.moderatorEdits ?? []
+    edits.append({
+      at: timestamp, actorId: contextString(c, "userId"), actor: contextString(c, "username"),
+      authorId: extension.authorId, reason: reason, version: extension.version,
+      previous: previous, updated: details
+    })
+    extension.moderatorEdits = edits
   )
   extension.description = details.description
   extension.tags = details.tags
@@ -46,7 +88,9 @@ def handleUpdateDetails(*serve.Context c) (
     c.internalError("could not save the extension")
     return
   )
-  updateWaitingVersions(extensionId, details)
+  if !moderating (
+    updateWaitingVersions(extensionId, details)
+  )
   c.json(200, {ok: true, extension: extensionResponse(extension, contextString(c, "userId"))})
 )
 
