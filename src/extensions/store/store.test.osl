@@ -445,6 +445,7 @@ testing.assert(call("PUT", "/extensions/dice", "bob", details).httpStatus == 404
 testing.assert(call("PUT", "/extensions/dice", "cy", {description: "short"}).httpStatus == 400 and call("PUT", "/extensions/dice", "cy", {description: "Rolls dice of any size", homepage: "javascript:alert(1)"}).httpStatus == 400, "edited details follow the same rules")
 string editDice = "/admin/store/extensions/dice"
 object correction = {description: "Roll dice with custom faces", tags: ["games"], homepage: "https://example.org", currentOwner: "cy", name: "Bad", authorId: "u_mod", blockId: "other", source: "override", status: "removed"}
+correction.expected = call("GET", "/extensions/dice", "", {}).extension
 testing.assert(call("PUT", "/extensions/dice", "mist", correction).httpStatus == 404, "the owner route stays private")
 testing.assert(call("PUT", editDice, "mod", correction).httpStatus == 400, "moderation requires a reason")
 correction.reason = "Fix misleading details"
@@ -455,6 +456,10 @@ testing.assert(publicDice.description == correction.description and publicDice.t
 testing.assert(publicDice.name == "Dice" and publicDice.author == "cy" and publicDice.version == "3" and publicDice.blockId == "dice" and publicDice.moderatorEdits == null, "identity and code stay intact and audit stays private")
 object editRecord = extensionById("dice").moderatorEdits[1]
 testing.assert(editRecord.actorId == "u_mod" and editRecord.authorId == "u_cy" and editRecord.reason == correction.reason and editRecord.updated.description == correction.description and editRecord.previous.description != correction.description, "the saved edit includes its author, reason and changes")
+correction.expected = publicDice
+testing.assert(call("PUT", "/extensions/dice", "cy", details).httpStatus == 200, "the owner can make further changes")
+testing.assert(call("PUT", editDice, "mod", correction).httpStatus == 409 and extensionById("dice").description == details.description, "a stale edit cannot overwrite the owner's changes")
+correction.expected = call("GET", "/extensions/dice", "", {}).extension
 canModerate = false
 testing.assert(call("PUT", editDice, "mod", correction).httpStatus == 403, "losing access prevents the next save")
 void call("POST", "/extensions/dice/hide", "cy", {})
@@ -509,7 +514,11 @@ testing.assert(reviewNext("published", code ++ "//unused").status == "published"
 
 void call("POST", "/admin/store/extensions/unused/remove", "mist", {reason: "Test"})
 testing.assert(call("GET", "/extensions/unused/1/unused.js", "", {}).httpStatus == 410, "a moderator can still take deleted code offline")
+purgeUserExtensions("u_mod")
+object erasedEdit = extensionById("dice").moderatorEdits[1]
+testing.assert(erasedEdit.actorId == "" and erasedEdit.actor == "Deleted User" and erasedEdit.authorId == "u_cy", "erasing a moderator anonymizes edits on other accounts")
 purgeUserExtensions("u_cy")
+testing.assert(extensionById("dice").moderatorEdits[1].authorId == "", "erasing an author anonymizes their edit history")
 purgeUserExtensions("u_eve")
 testing.assert(extensionById("dice").status == "deleted", "deleting the account keeps it deleted")
 void call("POST", "/admin/store/extensions/unused/restore", "mist", {})

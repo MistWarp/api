@@ -52,7 +52,11 @@ def saveDetails(*serve.Context c, boolean moderating) (
     c.badRequest(error_)
     return
   )
-  if versionBeingRead(extensionId) or (moderating and versionInReview(extensionId)) (
+  if moderating and versionInReview(extensionId) (
+    c.json(409, {ok: false, code: "in_review", error: "Wait for the pending review to finish before editing this listing."})
+    return
+  )
+  if !moderating and versionBeingRead(extensionId) (
     c.json(409, {ok: false, code: "in_review", error: "A version is being checked right now. Try again in a few minutes."})
     return
   )
@@ -62,15 +66,17 @@ def saveDetails(*serve.Context c, boolean moderating) (
       c.badRequest("Give a reason of up to 500 characters.")
       return
     )
-    if listingText(body, "currentOwner") != extension.author (
-      c.json(409, {ok: false, error: "The owner changed. Refresh before editing."})
+    object expected = (body.expected ?? {}).assertElse(object, {})
+    object previous = readDetails(extension)
+    if listingText(body, "currentOwner") != extension.author or expected.version != extension.version or expected.description != previous.description or expected.homepage != previous.homepage or expected.tags != previous.tags (
+      c.json(409, {ok: false, error: "The listing changed. Refresh before editing."})
       return
     )
     array edits = extension.moderatorEdits ?? []
     edits.append({
       at: timestamp, actorId: contextString(c, "userId"), actor: contextString(c, "username"),
       authorId: extension.authorId, reason: reason, version: extension.version,
-      previous: readDetails(extension), updated: details
+      previous: previous, updated: details
     })
     extension.moderatorEdits = edits
   )

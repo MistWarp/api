@@ -40,18 +40,48 @@ def purgeUserVotes(string userId) (
   )
 )
 
+def anonymizeEdits(object extension, string userId) boolean (
+  array edits = extension.moderatorEdits ?? []
+  boolean changed = false
+  for i edits.len (
+    object edit = edits[i].assert(object)
+    if edit.authorId == userId (
+      edit.authorId = ""
+      changed = true
+    )
+    if edit.actorId == userId (
+      edit.actorId = ""
+      edit.actor = "Deleted User"
+      changed = true
+    )
+    edits[i] = edit
+  )
+  if changed (
+    extension.moderatorEdits = edits
+  )
+  return changed
+)
+
 def purgeUserExtensions(string userId) (
   if userId == "" (
     return
   )
   purgeUserVotes(userId)
   renameAuthorIn(extensionVersionDocs, userId, "")
-  array owned = extensionDocs.where("authorId", "==", userId).all()
-  for i owned.len (
-    string extensionId = owned[i].assert(object)["_id"].toStr()
+  array listings = extensionDocs.all()
+  for i listings.len (
+    object listing = listings[i].assert(object)
+    if listing.authorId != userId and !listing.contains("moderatorEdits") (
+      continue
+    )
+    string extensionId = listing["_id"].toStr()
     sync.lock(extensionLock(extensionId))
     object extension = extensionById(extensionId)
+    boolean changed = anonymizeEdits(extension, userId)
     if extension.len == 0 or extension.authorId != userId (
+      if changed (
+        void putDocument(extensionDocs, extensionId, extension)
+      )
       sync.unlock(extensionLock(extensionId))
       continue
     )
