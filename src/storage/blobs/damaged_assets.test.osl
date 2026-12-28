@@ -1,0 +1,91 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:requests"
+import "std:s3"
+import "std:serve"
+import "std:sync"
+import "go:mistwarp.local/r2inventory"
+import "go:mistwarp.local/storagefs"
+import "./inventory.osl"
+import "./damaged_assets.osl"
+
+boolean r2Local = false
+string work = "/tmp/mistwarp-damaged-assets-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work ++ "assets", {recursive: true})
+string r2Endpoint = ""
+string r2Bucket = ""
+string r2AccessKeyId = ""
+string r2SecretAccessKey = ""
+number maxStoredProjectJsonBytes = 1000
+*s3.Client r2Client = s3.new({endpoint: "http://127.0.0.1:9", bucket: "test", accessKeyId: "test", secretAccessKey: "test", region: "auto"})
+def isSafeBlobKey(string key) boolean (
+  return true
+)
+object index = {ok: true, data: {objects: {}, syncedAt: 1}}
+
+def readFile(string path) object (
+  return index
+)
+array writes = []
+def writeFile(string path, object data) boolean (
+  writes.append(data)
+  return true
+)
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+def localBlobPath(string key) string (
+  return work ++ key
+)
+def md5PartOf(string name) string (
+  return name.split(".")[1]
+)
+def damagedNames(array names, object known) array (
+  storedAssetSizesCache.delete("sizes")
+  return damagedAssets(names, known).getKeys()
+)
+
+object known = {}
+known["good.svg"] = 5
+known["empty.svg"] = 0
+known["lost.wav"] = 9
+known["local.svg"] = 9
+known["emptylocal.svg"] = 0
+known["d41d8cd98f00b204e9800998ecf8427e.svg"] = 0
+array names = ["good.svg", "empty.svg", "lost.wav", "local.svg", "emptylocal.svg", "d41d8cd98f00b204e9800998ecf8427e.svg", "new.svg"]
+object objects = {}
+objects["assets/good.svg"] = {size: 5}
+objects["assets/empty.svg"] = {size: 0}
+objects["assets/emptylocal.svg"] = {size: 0}
+objects["assets/d41d8cd98f00b204e9800998ecf8427e.svg"] = {size: 0}
+index = {ok: true, data: {objects: objects, syncedAt: 1}}
+void fs.writeFile(work ++ "assets/local.svg", "content")
+void fs.writeFile(work ++ "assets/emptylocal.svg", "")
+
+testing.equal(damagedNames(names, known), ["empty.svg", "emptylocal.svg", "lost.wav"], "known files that are empty or gone everywhere are damaged")
+testing.equal(damagedNames(["new.svg"], known), [], "a file nobody has sent yet is not damaged")
+index = {ok: false}
+testing.equal(damagedNames(names, known), [], "nothing is called damaged when the list of stored files can't be read")
+index = {ok: true, data: {objects: {}}}
+testing.equal(damagedNames(names, known), [], "or when it was started again and never compared with R2")
+index = {ok: true, data: {objects: objects, syncedAt: 1}}
+testing.equal(damagedNames(["lost.wav"], known), ["lost.wav"], "a missing file is asked for")
+recordR2Stored({key: "assets/lost.wav", type: "assets", size: 9})
+testing.equal(damagedAssets(["lost.wav"], known).getKeys(), [], "but not once R2 has it")
+recordR2Removed("assets/lost.wav")
+testing.equal(damagedAssets(["lost.wav"], known).getKeys(), ["lost.wav"], "and again after it is removed")
+testing.assert(writes.len == 2, "both changes are written")
+index = {ok: false}
+void fs.mkdir(work ++ "data")
+void fs.writeFile(work ++ "index", "broken")
+r2StorageIndexFile = work ++ "index"
+recordR2Stored({key: "assets/new.svg", type: "assets", size: 9})
+testing.assert(writes.len == 2, "a list that can't be read is never started again with one file")
+r2StorageIndexFile = work ++ "none"
+recordR2Stored({key: "assets/new.svg", type: "assets", size: 9})
+testing.assert(writes.len == 3, "a list that doesn't exist yet is started")
+r2Local = true
+testing.equal(damagedNames(names, known), [], "local storage has no second copy to compare with")
+void fs.remove(work)

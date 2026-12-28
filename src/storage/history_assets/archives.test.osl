@@ -51,8 +51,13 @@ def workspaceCachePath(object project) string (
 def putDocument(*db.Collection docs, string id, object doc) boolean (
   return true
 )
+object knownFiles = {}
 def loadAssetsIndex() object (
-  return {assets: {}}
+  return {assets: knownFiles}
+)
+object damagedFiles = {}
+def damagedAssets(array names, object known) object (
+  return damagedFiles
 )
 
 import "./holds.osl"
@@ -63,6 +68,18 @@ testing.assert(history.ok == true and heldWhileStoring, "a history is held befor
 testing.assert(!removeProjectStorageKeyIfOrphaned(history.key.toStr(), "", true) and deleted.len == 0, "and stays until its record is saved")
 releaseAssetHold("saving")
 testing.assert(deleted == [history.key], "a history nothing recorded leaves with the hold")
+
+string sent = tmpDir ++ "sent"
+void fs.mkdir(sent, {recursive: true})
+void fs.writeFile(sent ++ "/a.svg", "good")
+string goodOid = gitinspection.BlobOID(sent ++ "/a.svg")
+array candidates = [{oid: goodOid, size: 4, assets: ["a.svg"]}]
+knownFiles["a.svg"] = 4
+void assetBlobDocs.insertOne({_id: "a.svg", oid: goodOid})
+testing.assert(storedAssetsFor(candidates, "", tmpDir ++ "fetch").len == 1, "a history leaves out files that are stored")
+damagedFiles["a.svg"] = true
+testing.assert(storedAssetsFor(candidates, "", tmpDir ++ "fetch").len == 0, "but keeps its own copy of a damaged one")
+testing.assert(storedAssetsFor(candidates, sent, tmpDir ++ "fetch").len == 1, "unless the save brings a good one")
 
 testDb.close()
 void fs.remove(tmpDir)

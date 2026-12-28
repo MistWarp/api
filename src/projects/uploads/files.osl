@@ -104,6 +104,7 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
   array pendingUploads = []
   object pendingNames = {}
   number assetCount = 0
+  object damaged = damagedAssets(names, knownAssets)
 
   for i names.len (
     string name = names[i].toStr()
@@ -119,13 +120,15 @@ def uploadProjectFiles(object project, string extractDir, object benefits, numbe
           return tooLarge
         )
         string content = fs.readFile(assetPath).unwrapOr("")
-        string actualHash = content.hashMD5()
-        if actualHash != md5PartOf(name) (
+        if content.hashMD5() != md5PartOf(name) (
+          if damaged.contains(name) (
+            continue
+          )
           return {ok: false, error: "asset filename does not match its content: " ++ name, status: 400}
         )
         projectAssets.append(name)
         string localAssetPath = localBlobPath(assetObjectKey(name))
-        boolean needsUpload = assetNeedsUpload(knownAssets.contains(name), fs.exists(localAssetPath),!r2Local)
+        boolean needsUpload = assetNeedsUpload(knownAssets.contains(name) and !damaged.contains(name), fs.exists(localAssetPath),!r2Local)
         if needsUpload and !pendingNames.contains(name) (
           pendingUploads.append({path: assetPath, name: name})
           pendingNames[name] = true
