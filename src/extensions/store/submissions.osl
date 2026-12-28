@@ -1,0 +1,75 @@
+export {
+  handleSubmissionDraft,
+  handleVersionNotes
+}
+
+def handleSubmissionDraft(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  string id = c.param("id")
+  sync.lock(extensionLock(id))
+  defer sync.unlock(extensionLock(id))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  object entry = extensionVersionDocs.findById(c.param("submission")).unwrap() ?? {}
+  if entry.len == 0 or entry.extensionId != id or extension.status == "withdrawn" (
+    c.notFound("submission not found")
+    return
+  )
+  boolean published = entry.status == "published"
+  boolean original = entry.authorId == contextString(c, "userId")
+  if !original and !published (
+    c.notFound("submission not found")
+    return
+  )
+  string hash = if original then (entry.submittedHash ?? "").toStr() else ""
+  string source = readStoreSource(hash)
+  if source == "" and published (
+    source = readStoreSource(entry.hash.toStr())
+  )
+  if source == "" (
+    c.notFound("source unavailable")
+    return
+  )
+  object draft = {source: source}
+  if !published (
+    draft.name = entry.name
+    draft.description = entry.description
+    draft.tags = entry.tags
+    draft.homepage = entry.homepage
+    draft.notes = entry.notes
+    draft.reason = entry.reason ?? ""
+    if isNewerVersion(entry.version.toStr(), newestPublishedVersion(id)) (
+      draft.version = entry.version
+    )
+  )
+  c.json(200, {ok: true, draft: draft})
+)
+
+def handleVersionNotes(*serve.Context c) (
+  c.setHeader("Cache-Control", "private, no-store")
+  object body = requestJSON(c)
+  string id = c.param("id")
+  sync.lock(extensionLock(id))
+  defer sync.unlock(extensionLock(id))
+  object extension = ownExtension(c)
+  if extension.len == 0 (
+    return
+  )
+  object entry = extensionVersionDocs.findById(c.param("submission")).unwrap() ?? {}
+  if entry.len == 0 or entry.extensionId != id or entry.status != "published" or extension.status == "withdrawn" (
+    c.notFound("published version not found")
+    return
+  )
+  if typeof(body.notes ?? 0) != "string" or body.notes.toStr().len > 2000 (
+    c.badRequest("Use up to 2,000 characters for release notes.")
+    return
+  )
+  entry.notes = listingText(body, "notes")
+  if !putDocument(extensionVersionDocs, entry["_id"].toStr(), entry) (
+    c.internalError("could not save release notes")
+    return
+  )
+  c.json(200, {ok: true, notes: entry.notes})
+)
