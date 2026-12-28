@@ -19,6 +19,24 @@ def uploadChunkRefusal(object metadata, number index, number size) string (
   return ""
 )
 
+def renewUploadPart(*serve.Context c, string token) object (
+  string lockName = uploadPartLock(token)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  object loaded = loadOwnedUploadPart(c, token)
+  if !loaded.ok (
+    return loaded
+  )
+  object metadata = loaded.metadata.assert(object)
+  if metadata.complete != true and metadata.expires.toNum() < timestamp + stagedUploadPartTtlMs / 2 (
+    metadata.expires = timestamp + stagedUploadPartTtlMs
+    if !writeFile(stagedUploadPartMetaPath(token), metadata) (
+      return {ok: false, error: "could not update upload"}
+    )
+  )
+  return {ok: true, metadata: metadata}
+)
+
 def storeUploadChunk(string token, number index, string stagedPath, number size) object (
   string lockName = uploadPartLock(token)
   sync.lock(lockName)
@@ -60,6 +78,11 @@ def handleUploadProjectPartChunk(*serve.Context c) (
     c.badRequest("invalid upload token")
     return
   )
+  object renewed = renewUploadPart(c, token)
+  if !renewed.ok (
+    c.badRequest(renewed.error.toStr())
+    return
+  )
   auto chunkResult = c.formFile("chunk")
   if chunkResult.isErr() (
     c.badRequest("missing upload chunk")
@@ -73,8 +96,7 @@ def handleUploadProjectPartChunk(*serve.Context c) (
   )
   number index = indexValue.toNum()
   number size = chunk.size.toNum()
-  object loaded = loadOwnedUploadPart(c, token)
-  string refusal = if loaded.ok then uploadChunkRefusal(loaded.metadata.assert(object), index, size) else loaded.error.toStr()
+  string refusal = uploadChunkRefusal(renewed.metadata.assert(object), index, size)
   if refusal != "" (
     c.badRequest(refusal)
     return

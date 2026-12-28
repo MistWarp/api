@@ -38,10 +38,11 @@ def readFile(string path) object (
   return {ok: true, data: json.parse(text.unwrap()).unwrap()}
 )
 def loadOwnedUploadPart(*serve.Context c, string token) object (
-  return {ok: false}
+  auto loaded = readFile(stagedUploadPartMetaPath(token))
+  return {ok: true, metadata: loaded.data}
 )
 def startUpload(string token, number size, number chunks) (
-  void writeFile(stagedUploadPartMetaPath(token), {size: size, chunks: chunks, receivedChunks: {}, received: 0, complete: false, expires: 0})
+  void writeFile(stagedUploadPartMetaPath(token), {size: size, chunks: chunks, receivedChunks: {}, received: 0, complete: false, expires: timestamp + 60000})
 )
 def send(string token, number index, string body) object (
   string stagedPath = tmpDir ++ "staged"
@@ -55,7 +56,7 @@ def progress(string token) object (
 startUpload("any", 10, 3)
 testing.assert(send("any", 2, "ij").status == 200 and send("any", 0, "abcd").status == 200, "chunks can arrive in any order")
 testing.assert(progress("any").received == 6 and receivedUploadChunks(progress("any")).len == 2, "each one is counted")
-testing.assert(progress("any").expires.toNum() > timestamp, "and keeps the upload alive")
+testing.assert(progress("any").expires.toNum() > timestamp + 800000, "and keeps the upload alive")
 testing.assert(send("any", 0, "abcd").status == 200 and progress("any").received == 6, "sending the same chunk again changes nothing")
 testing.assert(send("any", 0, "wxyz").status == 400 and fs.readFile(uploadPartChunkPath("any", 0)).unwrap() == "abcd", "a different one never replaces it")
 diskFull = true
@@ -72,5 +73,11 @@ object finished = progress("small")
 finished.complete = true
 void writeFile(stagedUploadPartMetaPath("small"), finished)
 testing.assert(send("small", 1, "e").error == "upload is already complete", "nothing is added to a finished upload")
+
+startUpload("late", 4, 1)
+object late = progress("late")
+late.expires = timestamp - 1
+void writeFile(stagedUploadPartMetaPath("late"), late)
+testing.assert(send("late", 0, "abcd").status == 200 and progress("late").expires.toNum() > timestamp, "a chunk that took very long to arrive still counts while the upload exists")
 
 void fs.remove(tmpDir)

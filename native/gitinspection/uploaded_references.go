@@ -3,6 +3,13 @@ package gitinspection
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
+	"io"
+)
+
+const (
+	maxUploadedReferences      = 65534
+	maxUploadedReferencesBytes = 16 << 20
 )
 
 func HasAssetReferences(data []byte) bool {
@@ -10,12 +17,45 @@ func HasAssetReferences(data []byte) bool {
 	if err != nil {
 		return false
 	}
-	for _, item := range reader.File {
+	return uploadedReferencesEntry(reader.File) != nil
+}
+
+func uploadedReferencesEntry(files []*zip.File) *zip.File {
+	for _, item := range files {
 		if item.Name == assetReferencesEntry {
-			return true
+			return item
 		}
 	}
-	return false
+	return nil
+}
+
+func uploadedReferencesWithinLimit(files []*zip.File) bool {
+	item := uploadedReferencesEntry(files)
+	if item == nil || item.UncompressedSize64 > maxUploadedReferencesBytes {
+		return false
+	}
+	source, err := item.Open()
+	if err != nil {
+		return false
+	}
+	defer source.Close()
+	decoder := json.NewDecoder(io.LimitReader(source, maxUploadedReferencesBytes))
+	objects := 0
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if token == json.Delim('{') {
+			objects++
+		}
+		if objects > maxUploadedReferences+1 {
+			return false
+		}
+	}
 }
 
 func uploadedReferences(path string, maxBytes, maxFiles float64) assetReferencesResult {
@@ -24,6 +64,9 @@ func uploadedReferences(path string, maxBytes, maxFiles float64) assetReferences
 		return assetReferencesFailure("invalid history archive")
 	}
 	defer reader.Close()
+	if !uploadedReferencesWithinLimit(reader.File) {
+		return assetReferencesFailure("invalid asset list")
+	}
 	files, err := readAssetReferences(reader.File)
 	if err != nil {
 		return assetReferencesFailure(err.Error())
@@ -33,18 +76,25 @@ func uploadedReferences(path string, maxBytes, maxFiles float64) assetReferences
 		size += float64(item.UncompressedSize64)
 		count++
 	}
+	result := assetReferencesResult{OK: true, Files: len(files), Sizes: map[string]int64{}}
+	blobs := map[string]bool{}
 	for _, file := range files {
 		copies := float64(len(file.Paths))
 		if file.Object {
 			copies++
 		}
+		if _, listed := result.Sizes[file.Asset]; listed || blobs[file.OID] || copies == 0 {
+			return assetReferencesFailure("invalid asset list")
+		}
+		result.Sizes[file.Asset] = file.Size
+		blobs[file.OID] = true
 		size += float64(file.Size) * copies
 		count += copies
 	}
-	if size > maxBytes || count > maxFiles {
-		return assetReferencesFailure("the history is too large")
+	if size > maxBytes || count > min(maxFiles, maxUploadedReferences) {
+		return assetReferencesResult{Error: "the history is too large to rebuild", TooLarge: true}
 	}
-	return ReferencedAssets(path)
+	return result
 }
 
 func UploadedReferencesJSON(path string, maxBytes, maxFiles float64) string {

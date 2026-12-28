@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,6 +109,21 @@ func PruneCacheDir(cacheDir, preserveName string) {
 		os.Remove(item.path)
 		total -= item.size
 		files = append(files[:removeAt], files[removeAt+1:]...)
+	}
+}
+
+func RemoveOldUploadChunks(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "upload-part-") || !strings.Contains(entry.Name(), ".chunk.") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > cacheMaxAge {
+			os.Remove(filepath.Join(dir, entry.Name()))
+		}
 	}
 }
 

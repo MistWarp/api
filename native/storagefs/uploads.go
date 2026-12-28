@@ -146,29 +146,53 @@ func storedOrMoved(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func storeFile(source, destination, suffix string) bool {
+func storeFile(source, destination, suffix string) (stored, created bool) {
 	if source == destination {
-		return storedOrMoved(destination)
+		return storedOrMoved(destination), false
 	}
-	if _, err := os.Stat(destination); err == nil && SameContents(source, destination) {
-		return true
+	_, err := os.Stat(destination)
+	if err == nil && SameContents(source, destination) {
+		return true, false
 	}
+	created = errors.Is(err, os.ErrNotExist)
 	temporary := destination + ".tmp." + suffix
 	if os.Link(source, temporary) != nil && !copyFile(source, temporary) {
 		os.Remove(temporary)
-		return false
+		return false, false
 	}
 	if !syncFile(temporary) || os.Rename(temporary, destination) != nil {
 		os.Remove(temporary)
-		return false
+		return false, false
 	}
-	return true
+	return true, created
 }
 
-func StoreFiles(sources, destinations []string) bool {
-	if len(sources) != len(destinations) {
-		return false
+type storedBatch struct {
+	OK      bool     `json:"ok"`
+	Created []string `json:"created"`
+}
+
+func StoreFilesJSON(sources, destinations []string) string {
+	created, ok := StoreFiles(sources, destinations)
+	encoded, _ := json.Marshal(storedBatch{OK: ok, Created: created})
+	return string(encoded)
+}
+
+func StoreFiles(sources, destinations []string) ([]string, bool) {
+	created := make([]bool, len(sources))
+	ok := len(sources) == len(destinations) && storeAll(sources, destinations, created)
+	paths := []string{}
+	for index, made := range created {
+		if made && ok {
+			paths = append(paths, destinations[index])
+		} else if made {
+			os.Remove(destinations[index])
+		}
 	}
+	return paths, ok
+}
+
+func storeAll(sources, destinations []string, created []bool) bool {
 	folders := map[string]bool{}
 	for _, destination := range destinations {
 		folder := filepath.Dir(destination)
@@ -179,7 +203,9 @@ func StoreFiles(sources, destinations []string) bool {
 	}
 	suffix := UniqueTimestamp()
 	if !eachInParallel(len(sources), storeWorkers, func(index int) bool {
-		return storeFile(sources[index], destinations[index], suffix)
+		stored, made := storeFile(sources[index], destinations[index], suffix)
+		created[index] = made
+		return stored
 	}) {
 		return false
 	}

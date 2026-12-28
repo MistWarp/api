@@ -52,6 +52,8 @@ type assetReferencesResult struct {
 	Missing    []string         `json:"missing,omitempty"`
 	Candidates []assetCandidate `json:"candidates,omitempty"`
 	Files      int              `json:"files"`
+	Sizes      map[string]int64 `json:"sizes,omitempty"`
+	TooLarge   bool             `json:"tooLarge,omitempty"`
 }
 
 type hashedFile struct {
@@ -490,7 +492,11 @@ type rebuiltFile struct {
 
 func rebuildReferencedFile(file assetReference, dirs []string) rebuiltFile {
 	for _, dir := range dirs {
-		body, err := os.ReadFile(filepath.Join(dir, file.Asset))
+		path := filepath.Join(dir, file.Asset)
+		if info, err := os.Stat(path); err != nil || info.Size() != file.Size {
+			continue
+		}
+		body, err := os.ReadFile(path)
 		if err != nil || int64(len(body)) != file.Size {
 			continue
 		}

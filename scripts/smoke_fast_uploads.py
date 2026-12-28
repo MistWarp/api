@@ -77,6 +77,20 @@ def fast_upload_checks(smoke, binary, keep, r2=False):
         saved, status, _, _, _ = run.save_without(project_id, {"other.wav": other[1]}, [old[0], new[0]], [forged])
         checks["a name with other content is refused"] = not saved and status == 409 and run.history(project_id, "sam").head() == head
 
+        tricks = {
+            "nothing": dict(asset=old[0], size=len(old[1]), object=False, paths=[]),
+            "wrong size": dict(asset=old[0], size=1, object=True, paths=[]),
+        }
+        for label, entry in tricks.items():
+            entry["oid"] = "ab" * 20
+            history = run.history(project_id, "sam")
+            manifest = dict(history.metadata(head, False), worktree=False)
+            output = io.BytesIO(history.archive(head, False))
+            with zipfile.ZipFile(output, "a") as archive:
+                archive.writestr(".git/mistwarp-assets.json", json.dumps({"version": 1, "files": [entry]}))
+            tricks[label] = run.server.form("/v1/projects/%s/upload" % project_id, "sam", {"git": json.dumps(manifest)}, {"project": run.sb3([old[0], new[0]]), "workspace": output.getvalue()})[0]
+        checks["lists that only make work are refused"] = tricks == {"nothing": 400, "wrong size": 409}
+
         project = run.sb3([old[0], new[0], other[0]], [other])
         started, sent, done = run.staged(project_id, "project", project, 5000, 1)
         checks["chunks can be sent at the same time"] = started.get("parallelChunks") is True and set(sent) == {200} and done == 201

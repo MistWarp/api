@@ -155,7 +155,8 @@ def stageR2Files(array files) boolean (
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
-  boolean saved = storagefs.StoreFiles(sources, destinations)
+  object batch = json.parse(storagefs.StoreFilesJSON(sources, destinations), {type: "object"}).unwrap().assert(object)
+  boolean saved = batch.ok == true
   if saved and !r2Local (
     array present = []
     for i files.len (
@@ -164,6 +165,12 @@ def stageR2Files(array files) boolean (
       )
     )
     saved = present.len == 0 or queueR2UploadsLocked(present)
+    if !saved (
+      array created = batch.created.assert(array)
+      for i created.len (
+        void fs.remove(created[i].toStr())
+      )
+    )
   )
   return saved
 )

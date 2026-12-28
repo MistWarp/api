@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func extract(t *testing.T, data []byte, dir string, limit float64) extractedArchive {
@@ -69,8 +70,9 @@ func TestStoreFilesRepairsDamagedFilesAndLeavesNothingBehind(t *testing.T) {
 	if err := os.WriteFile(destinations[0], []byte("damaged"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !StoreFiles(sources, destinations) {
-		t.Fatal("could not store the files")
+	created, ok := StoreFiles(sources, destinations)
+	if !ok || len(created) != 49 {
+		t.Fatalf("stored the files, ok %v, created %d", ok, len(created))
 	}
 	for index, destination := range destinations {
 		want := fmt.Sprint(index)
@@ -82,17 +84,41 @@ func TestStoreFilesRepairsDamagedFilesAndLeavesNothingBehind(t *testing.T) {
 	if err != nil || len(entries) != 50 {
 		t.Fatalf("found %d stored files", len(entries))
 	}
-	if StoreFiles([]string{filepath.Join(dir, "absent")}, []string{filepath.Join(dir, "stored", "absent")}) {
+	fresh := filepath.Join(dir, "stored", "fresh")
+	if _, ok := StoreFiles([]string{sources[1], sources[2], filepath.Join(dir, "absent")}, []string{fresh, destinations[2], filepath.Join(dir, "stored", "absent")}); ok {
 		t.Fatal("stored a file that does not exist")
 	}
-	if !StoreFiles([]string{destinations[1]}, []string{destinations[1]}) {
+	if !Missing(fresh) || Missing(destinations[2]) {
+		t.Fatal("a failed batch should take back only the files it added")
+	}
+	if _, ok := StoreFiles([]string{destinations[1]}, []string{destinations[1]}); !ok {
 		t.Fatal("a file that is already stored should be accepted")
 	}
-	if !StoreFiles([]string{filepath.Join(dir, "moved")}, []string{filepath.Join(dir, "moved")}) {
+	if _, ok := StoreFiles([]string{filepath.Join(dir, "moved")}, []string{filepath.Join(dir, "moved")}); !ok {
 		t.Fatal("a stored file that has moved to R2 should be accepted")
 	}
-	if StoreFiles([]string{dir}, []string{dir}) {
+	if _, ok := StoreFiles([]string{dir}, []string{dir}); ok {
 		t.Fatal("accepted a folder in place of a file")
+	}
+}
+
+func TestOldUploadChunksAreRemoved(t *testing.T) {
+	dir := t.TempDir() + "/"
+	old := time.Now().Add(-25 * time.Hour)
+	for _, name := range []string{"upload-part-a.chunk.0.xyz", "upload-part-a.bin"} {
+		if err := os.WriteFile(dir+name, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir+name, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(dir+"upload-part-b.chunk.0.xyz", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	RemoveOldUploadChunks(dir)
+	if !Missing(dir+"upload-part-a.chunk.0.xyz") || Missing(dir+"upload-part-a.bin") || Missing(dir+"upload-part-b.chunk.0.xyz") {
+		t.Fatal("only old upload chunks should be removed")
 	}
 }
 

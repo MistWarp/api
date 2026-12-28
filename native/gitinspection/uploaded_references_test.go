@@ -3,7 +3,7 @@ package gitinspection
 import (
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"testing"
 )
 
@@ -27,7 +27,7 @@ func TestUploadedReferencesRebuildTheFullHistory(t *testing.T) {
 		t.Fatal("only a history that names stored files should be recognised")
 	}
 	listed := uploadedReferences(stored, 1<<20, 1000)
-	if !listed.OK || !slices.Equal(listed.Assets, written.Assets) {
+	if !listed.OK || len(listed.Sizes) != 2 || listed.Sizes[soundName] != int64(len(sound)) || listed.Sizes[costumeName] != int64(len(costume)) {
 		t.Fatalf("unexpected list: %+v", listed)
 	}
 	rebuilt := filepath.Join(t.TempDir(), "rebuilt.mwp")
@@ -46,13 +46,36 @@ func TestUploadedReferencesCountTheRebuiltSize(t *testing.T) {
 		t.Fatal(written.Error)
 	}
 	contents := archiveContents(t, path)
-	if uploadedReferences(stored, 1<<20, float64(len(contents)-1)).OK {
+	if result := uploadedReferences(stored, 1<<20, float64(len(contents)-1)); result.OK || !result.TooLarge {
 		t.Fatal("accepted a history that grows past the file limit")
 	}
-	if uploadedReferences(stored, float64(len(sound)+3*len(costume)-1), 1000).OK {
+	if result := uploadedReferences(stored, float64(len(sound)+3*len(costume)-1), 1000); result.OK || !result.TooLarge {
 		t.Fatal("accepted a history that grows past the size limit")
 	}
 	if uploadedReferences(path, 1<<20, 1000).OK {
 		t.Fatal("accepted a history without a list")
+	}
+}
+
+func TestUploadedReferencesRefuseListsThatOnlyMakeWork(t *testing.T) {
+	entry := func(asset, oid, copies string) string {
+		return `{"asset":"` + strings.Repeat(asset, 32) + `.svg","oid":"` + strings.Repeat(oid, 40) + `","size":600` + copies + `}`
+	}
+	path := `,"paths":["a.svg"]`
+	for label, files := range map[string]string{
+		"nothing to put back": entry("a", "b", ""),
+		"same asset twice":    entry("a", "b", path) + "," + entry("a", "c", `,"object":true`),
+		"same blob twice":     entry("a", "b", path) + "," + entry("d", "b", `,"object":true`),
+		"too many":            strings.Repeat("{},", maxUploadedReferences+1) + "{}",
+		"too long":            entry("a", "b", `,"paths":["`+strings.Repeat("a", maxUploadedReferencesBytes)+`"]`),
+	} {
+		archive := writeWorktreeFixture(t, map[string][]byte{assetReferencesEntry: []byte(`{"version":1,"files":[` + files + `]}`)}, nil)
+		if result := uploadedReferences(archive, 1<<30, 1<<30); result.OK || result.TooLarge {
+			t.Fatalf("%s: %+v", label, result)
+		}
+	}
+	archive := writeWorktreeFixture(t, map[string][]byte{assetReferencesEntry: []byte(`{"version":1,"files":[` + entry("a", "b", path) + `]}`)}, nil)
+	if result := uploadedReferences(archive, 1<<30, 1<<30); !result.OK {
+		t.Fatalf("a proper list was refused: %+v", result)
 	}
 }

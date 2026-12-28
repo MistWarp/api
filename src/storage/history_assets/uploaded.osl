@@ -15,6 +15,19 @@ def restoreUploadedReferences(byte[] body, string assetHold, string uploadDir, n
   return restored
 )
 
+def uploadedReferencesKnown(object sizes, string uploadDir) boolean (
+  object known = loadAssetsIndex().assets.assert(object)
+  array names = sizes.getKeys()
+  for i names.len (
+    string name = names[i].toStr()
+    boolean stored = known.contains(name) and known[name].toNum() == sizes[name].toNum()
+    if !stored and (uploadDir == "" or !fs.exists(uploadDir ++ "/" ++ name)) (
+      return false
+    )
+  )
+  return true
+)
+
 def rebuildUploadedHistory(byte[] body, string workPath, string assetHold, string uploadDir, number expandedLimit) object (
   string storedPath = workPath ++ ".stored"
   string outputPath = workPath ++ ".mwp"
@@ -24,9 +37,13 @@ def rebuildUploadedHistory(byte[] body, string workPath, string assetHold, strin
   )
   object listed = nativeResult(gitinspection.UploadedReferencesJSON(storedPath, expandedLimit, maxWorkspaceFiles))
   if listed.ok != true (
-    return {ok: false}
+    return {ok: false, missing: listed.tooLarge == true}
   )
-  holdAssets(assetHold, (listed.assets ?? []).assertElse(array, []))
+  object sizes = (listed.sizes ?? {}).assertElse(object, {})
+  holdAssets(assetHold, sizes.getKeys())
+  if !uploadedReferencesKnown(sizes, uploadDir) (
+    return {ok: false, missing: true}
+  )
   string assetDirs = uploadDir ++ "\n" ++ localBlobPath("assets") ++ "\n" ++ fetchDir
   object rebuilt = nativeResult(gitinspection.RebuildUploadedArchiveJSON(storedPath, outputPath, assetDirs))
   array missing = (rebuilt.missing ?? []).assertElse(array, [])
@@ -37,6 +54,9 @@ def rebuildUploadedHistory(byte[] body, string workPath, string assetHold, strin
   )
   if rebuilt.ok != true (
     return {ok: false, missing: missing.len > 0}
+  )
+  if fs.size(outputPath).unwrapOr(0) > maxWorkspaceBytes (
+    return {ok: false}
   )
   byte[] data = fs.readFileBytes(outputPath).unwrapOr("".as<byte[]>)
   return {ok: data.len > 0, data: data}
