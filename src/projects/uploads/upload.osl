@@ -181,6 +181,12 @@ def handleBootstrapProjectHistory(*serve.Context c) (
 )
 
 def handleSetThumbnail(*serve.Context c) (
+  runLocked(projectSaveLock(c.param("id")), def() -> (
+    saveProjectThumbnail(c)
+  ))
+)
+
+def saveProjectThumbnail(*serve.Context c) (
   auto res = loadProject(c.param("id"))
   if !res.ok (
     c.notFound("project not found")
@@ -202,7 +208,21 @@ def handleSetThumbnail(*serve.Context c) (
     c.badRequest("thumbnail too large")
     return
   )
-  if !fs.writeFileBytes(thumbnailPath(project.id.toStr()), thumb.data).isOk() (
+  string path = thumbnailPath(project.id.toStr())
+  byte[] data = thumb.data.assert(byte[])
+  if thumbnails.UnsupportedMotion(data) (
+    c.badRequest("Use GIF for an animated thumbnail.")
+    return
+  )
+  if thumbnails.IsGIF(data) (
+    string outcome = thumbnails.SaveGIF(path, data, animationSeconds(project))
+    if outcome != "" (
+      c.badRequest(outcome)
+      return
+    )
+  ) else if fs.writeFileBytes(path, data).isOk() (
+    void fs.remove(path ++ ".gif")
+  ) else (
     c.internalError("thumbnail save failed")
     return
   )
