@@ -24,9 +24,8 @@ const createWorker = ({
         }
         try {
             return await reviewOne(review);
-        } catch (error) {
-            log(`${review.listing.name} ${review.listing.version}: ${error.stack}`);
-            return {outcome: 'retry', reason: error.message, costUsd: 0};
+        } catch {
+            return {outcome: 'retry', reason: 'Review unavailable', costUsd: 0};
         }
     };
 
@@ -49,8 +48,7 @@ const createWorker = ({
         closedUntil = until;
         if (costUsd) ledger.add(review.author, costUsd);
         const saved = await save(`/extension-reviews/${review.id}`, {claim: review.claim, ...decision});
-        log(`${review.listing.name} ${review.listing.version}: ${decision.outcome}, $${costUsd.toFixed(3)}` +
-            `${decision.reason ? `, ${decision.reason}` : ''}${saved.status === 200 ? '' : `, not saved (${saved.status})`}`);
+        log(`Review ${decision.outcome}, $${costUsd.toFixed(3)}${saved.status === 200 ? '' : `, not saved (${saved.status})`}`);
         return decision.outcome;
     };
 

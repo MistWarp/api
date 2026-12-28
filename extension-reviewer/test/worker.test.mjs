@@ -29,7 +29,7 @@ test('a review is claimed, decided and sent back with its claim', async () => {
     assert.equal(await worker.takeOne(), 'published');
     assert.deepEqual(sent[1], {url: 'https://api.example/v1/extension-reviews/x1', key: 'secret',
         body: {claim: 'c1', outcome: 'published', source: 'clean'}});
-    assert.deepEqual(lines, ['Clock 1: published, $0.200']);
+    assert.deepEqual(lines, ['Review published, $0.200']);
     assert.equal(await worker.takeOne(), 'nothing to do');
 });
 
@@ -38,7 +38,7 @@ test('a review that crashes is tried again later, never published', async () => 
         throw new Error('out of credit');
     }});
     assert.equal(await worker.takeOne(), 'retry');
-    assert.deepEqual(sent[1].body, {claim: 'c1', outcome: 'retry', reason: 'out of credit'});
+    assert.deepEqual(sent[1].body, {claim: 'c1', outcome: 'retry', reason: 'Review unavailable'});
 });
 
 test('reviews stop at the daily budget and start again a day later', async () => {

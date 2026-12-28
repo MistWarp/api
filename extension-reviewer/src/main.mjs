@@ -26,8 +26,8 @@ while (running) {
     let state;
     try {
         state = await worker.takeOne();
-    } catch (error) {
-        console.error(error.message);
+    } catch {
+        console.error('Review worker failed');
         state = 'failed';
     }
     const wait = {'nothing to do': 20000, 'over budget': 600000, 'failed': 60000}[state] || 0;

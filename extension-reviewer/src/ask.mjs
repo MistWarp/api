@@ -3,6 +3,8 @@ import {randomBytes} from 'node:crypto';
 import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import Ajv from 'ajv';
+import {LoginUnavailable, reviewWithAstra} from './astra.mjs';
 import {z} from 'zod';
 
 const MODEL = 'claude-opus-5-6';
@@ -54,24 +56,31 @@ const once = async function* (content) {
     yield {type: 'user', message: {role: 'user', content}, parent_tool_use_id: null};
 };
 
-const closedLimit = message => {
-    if (message.type === 'rate_limit_event' && message.rate_limit_info.status === 'rejected') {
-        return {resetsAt: message.rate_limit_info.resetsAt};
-    }
-    if (message.type === 'system' && message.subtype === 'api_retry' && message.usage_limit) {
-        return {resetsAt: message.usage_limit.resets_at, waiting: true};
-    }
-    if (message.type === 'assistant' && ACCOUNT_ERRORS.includes(message.error)) return {};
-    return null;
+const validator = new Ajv({ownProperties: true});
+const PLAN_LIMITS = ['five_hour', 'seven_day', 'seven_day_opus'];
+
+const planReset = message => {
+    const retry = message.type === 'system' && message.subtype === 'api_retry' && message.error === 'rate_limit';
+    const limit = retry ? message.usage_limit : message.type === 'rate_limit_event' && message.rate_limit_info;
+    if (!limit || (!retry && (limit.status !== 'rejected' || limit.isUsingOverage || limit.overageInUse ||
+        (limit.overageStatus && limit.overageStatus !== 'rejected')))) return 0;
+    const kind = retry ? limit.rate_limit_type : limit.rateLimitType;
+    const reset = retry ? limit.resets_at : limit.resetsAt;
+    if (!(retry && kind === undefined) && !PLAN_LIMITS.includes(kind)) return 0;
+    return Number.isSafeInteger(reset) && reset * 1000 > Date.now() ? reset * 1000 : 0;
 };
 
-const ask = async ({system, prompt, schema, effort, code = null, fence = null, budget = 2}) => {
+export const createAsk = (opus = query, astra = reviewWithAstra) => async request => {
+    const {system, prompt, schema, effort, code = null, fence = null, budget = 2} = request;
     const tools = code === null ? [] : codeTools(code, fence);
     const names = tools.map(entry => `mcp__submission__${entry.name}`);
     let final = null;
     let closedUntil = 0;
+    let quota = 0;
+    let otherError = false;
+    const failure = (costUsd = 0) => ({ok: false, spent: false, closedUntil, reason: 'Review unavailable', costUsd});
     try {
-        for await (const message of query({
+        for await (const message of opus({
             prompt: once(prompt),
             options: {
                 model: MODEL,
@@ -93,27 +102,51 @@ const ask = async ({system, prompt, schema, effort, code = null, fence = null, b
         })) {
             if (message.type === 'system' && message.subtype === 'init') {
                 const extra = message.tools.filter(name => !names.includes(name) && name !== 'StructuredOutput');
-                if (extra.length) throw new Error(`Unexpected tools: ${extra.join(', ')}`);
+                if (extra.length) return failure();
             }
-            const limit = closedLimit(message);
-            if (limit) closedUntil = Math.max(closedUntil, limit.resetsAt ? limit.resetsAt * 1000 : Date.now() + CLOSED_FOR);
-            if (limit?.waiting) break;
+            if (message.type === 'assistant' && message.error) {
+                if (ACCOUNT_ERRORS.includes(message.error)) closedUntil ||= Date.now() + CLOSED_FOR;
+                if (message.error !== 'rate_limit') otherError = true;
+            }
+            if (message.type === 'rate_limit_event') {
+                quota = planReset(message);
+                if (message.rate_limit_info.status === 'rejected') closedUntil = quota || Date.now() + CLOSED_FOR;
+            }
+            if (message.type === 'system' && message.subtype === 'api_retry' && message.usage_limit) {
+                quota = planReset(message);
+                closedUntil = quota || Date.now() + CLOSED_FOR;
+                break;
+            }
             if (message.type === 'result') final = message;
         }
+    } catch {
+        // The SDK throws after emitting its terminal error result.
+        if (!final) return failure();
+    }
+    const costUsd = final?.total_cost_usd || 0;
+    const valid = validator.compile(schema);
+    if (final?.subtype === 'success' && !final.is_error) {
+        if (otherError || !valid(final.structured_output)) return failure(costUsd);
+        return {...final.structured_output, ok: true, costUsd, seconds: Math.round(final.duration_ms / 1000), turns: final.num_turns};
+    }
+    const refused = final?.stop_reason === 'refusal' || REFUSED.test(final?.result || '');
+    if (refused || SPENT.includes(final?.subtype)) {
+        return {...failure(costUsd), spent: !closedUntil};
+    }
+    if (otherError || !quota || (final && final.subtype !== 'success' && final.subtype !== 'error_during_execution') ||
+        !process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_BASE_URL ||
+        !process.env.REVIEW_CODEX_HOME) return failure(costUsd);
+
+    // Reserve the full pass allowance since ChatGPT reports tokens, not USD.
+    const charged = costUsd + budget;
+    try {
+        const answer = await astra({system, prompt, schema, effort});
+        if (valid(answer)) return {...answer, ok: true, costUsd: charged};
     } catch (error) {
-        if (!final) return {ok: false, spent: false, closedUntil, reason: error.message, costUsd: 0};
+        if (error instanceof LoginUnavailable) return failure(costUsd);
+        // Keep provider diagnostics, including any echoed input, out of the queue and logs.
     }
-    if (!final) return {ok: false, spent: false, closedUntil, reason: closedUntil ? 'Claude is unavailable: usage limit reached' : 'No result', costUsd: 0};
-    const stats = {costUsd: final.total_cost_usd, seconds: Math.round(final.duration_ms / 1000), turns: final.num_turns};
-    if (final.subtype !== 'success' || !final.structured_output) {
-        const refused = final.stop_reason === 'refusal' || REFUSED.test(final.result || '');
-        return {
-            ok: false, closedUntil, spent: !closedUntil && (refused || SPENT.includes(final.subtype)),
-            reason: closedUntil ? `Claude is unavailable: ${final.result || final.subtype}` : `${final.subtype} ${final.stop_reason || ''}`.trim(),
-            ...stats
-        };
-    }
-    return {ok: true, ...final.structured_output, ...stats};
+    return failure(charged);
 };
 
-export default ask;
+export default createAsk();
