@@ -68,6 +68,10 @@ def handleCreateBackpackItem(*serve.Context c) (
   )
 
   object stored = storeBackpackItemLocked(c, username, userId, itemType, mime, bodyExt, body, bodyBytes, thumbnail, thumbnailExt, thumbnailBytes)
+  if stored.contains("unfinished") (
+    finishBackpackRemoval(stored.unfinished.toStr(), newRemovalBudget())
+    return
+  )
   if stored.len == 0 (
     return
   )
@@ -110,20 +114,22 @@ def storeBackpackItemLocked(*serve.Context c, string username, string userId, st
     )
   )
   string bodyKey = folder ++ "/body." ++ bodyExt
-  if !r2Put(bodyKey, body.data, contentTypeForExt(bodyExt)) (
+  string thumbnailKey = if thumbnailExt == "" then "" else folder ++ "/thumbnail." ++ thumbnailExt
+  string note = newRemovalNote(userId)
+  if !writeFile(note, {items: [{bodyKey: bodyKey, thumbnailKey: thumbnailKey}]}) (
     storageHoldRelease(userId, hold)
     c.internalError("failed to store backpack item")
     return {}
   )
-  string thumbnailKey = ""
-  if thumbnailExt != "" (
-    thumbnailKey = folder ++ "/thumbnail." ++ thumbnailExt
-    if !r2Put(thumbnailKey, thumbnail.data.assert(byte[]), contentTypeForExt(thumbnailExt)) (
-      r2Remove(bodyKey)
-      storageHoldRelease(userId, hold)
-      c.internalError("failed to store backpack thumbnail")
-      return {}
-    )
+  if !r2Put(bodyKey, body.data, contentTypeForExt(bodyExt)) (
+    storageHoldRelease(userId, hold)
+    c.internalError("failed to store backpack item")
+    return {unfinished: note}
+  )
+  if thumbnailExt != "" and !r2Put(thumbnailKey, thumbnail.data.assert(byte[]), contentTypeForExt(thumbnailExt)) (
+    storageHoldRelease(userId, hold)
+    c.internalError("failed to store backpack thumbnail")
+    return {unfinished: note}
   )
   object item = {
     id: "b" ++ randomString(16),
@@ -140,11 +146,11 @@ def storeBackpackItemLocked(*serve.Context c, string username, string userId, st
   array next = [item]
   next ++= items
   if !saveBackpackItems(userId, next) (
-    removeBackpackBlobs(item)
     storageHoldRelease(userId, hold)
     c.internalError("failed to save backpack")
-    return {}
+    return {unfinished: note}
   )
+  void fs.remove(note)
   return {item: item, hold: hold}
 )
 

@@ -36,10 +36,16 @@ def contentTypeForExt(string ext) string (
   return "audio/" ++ ext
 )
 def stageR2Blob(string key, any body, string contentType, string encoding) boolean (
+  order.append("stored")
   return staging
 )
-def cleanUpLater(array names) (
-  order.append("noted " ++ names[1].toStr() ++ " while listing " ++ copyOnDisk())
+boolean noting = true
+def cleanUpLater(array names) boolean (
+  order.append("noted " ++ names.join(" ") ++ " while listing " ++ copyOnDisk())
+  return noting
+)
+def finishCleanup(array names) (
+  order.append("done " ++ names.join(" ") ++ " while listing " ++ copyOnDisk())
 )
 def deleteUnusedAssets(array names, array leavingIds) (
   order.append("checked " ++ names[1].toStr())
@@ -52,6 +58,9 @@ def pendingR2UploadKeys() string[boolean] (
   return keys
 )
 def copyOnDisk() string (
+  if !fs.exists(playerSoundsFile) (
+    return "nothing"
+  )
   return json.parse(fs.readFile(playerSoundsFile), {type: "object"}).unwrap().copies[songId].toStr()
 )
 def soundFile(string content) object (
@@ -61,13 +70,20 @@ def soundFile(string content) object (
 string first = "OggS first".hashMD5()
 string second = "OggS second".hashMD5()
 object added = saveSoundCopy(songId, soundFile("OggS first"))
-testing.assert(added.copy == first and added.replaced == "" and order.len == 0, "a first copy replaces nothing")
-testing.assert(saveSoundCopy(songId, soundFile("OggS first")).replaced == "" and order.len == 0, "the same copy again replaces nothing")
+testing.assert(added.copy == first and added.replaced == "", "a first copy replaces nothing")
+testing.assert(order == ["noted " ++ first ++ ".ogg while listing nothing", "stored", "done " ++ first ++ ".ogg while listing " ++ first], "a copy is noted until the list has it: " ++ order.join(", "))
+testing.assert(saveSoundCopy(songId, soundFile("OggS first")).replaced == "", "the same copy again replaces nothing")
+order = []
 added = saveSoundCopy(songId, soundFile("OggS second"))
 testing.assert(added.replaced == first and copyOnDisk() == second, "a new copy names the one it replaced")
-testing.assert(order == ["noted " ++ first ++ ".ogg while listing " ++ first], "which is noted before the list changes: " ++ order.join(", "))
+testing.assert(order == ["noted " ++ second ++ ".ogg " ++ first ++ ".ogg while listing " ++ first, "stored", "done " ++ second ++ ".ogg while listing " ++ second], "which stays noted: " ++ order.join(", "))
+order = []
 staging = false
-testing.assert(saveSoundCopy(songId, soundFile("OggS third")).contains("error") and copyOnDisk() == second and order.len == 1, "a copy that can't be stored changes nothing")
+testing.assert(saveSoundCopy(songId, soundFile("OggS third")).contains("error") and copyOnDisk() == second and order.len == 2 and order[1].toStr().startsWith("noted "), "a copy that can't be stored changes nothing and stays noted")
+noting = false
+order = []
+testing.assert(saveSoundCopy(songId, soundFile("OggS third")).contains("error") and order.len == 1, "nothing is stored if it can't be noted")
+noting = true
 testing.assert(saveSoundCopy(songId, soundFile("RIFF")).contains("refusal"), "a copy that is not Ogg is refused")
 
 playerSoundsCache.clear()
