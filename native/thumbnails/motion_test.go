@@ -37,6 +37,9 @@ func TestMotion(t *testing.T) {
 			t.Fatalf("%+v: %s", tc, msg)
 		}
 	}
+	if CanPlay(path, 5) || !CanPlay(path, 15) || CanPlay(path, 0) {
+		t.Fatal("downgrade must respect duration")
+	}
 	b, _ := os.ReadFile(path)
 	if _, err := png.Decode(bytes.NewReader(b)); err != nil {
 		t.Fatal(err)

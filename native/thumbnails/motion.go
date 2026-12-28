@@ -17,6 +17,19 @@ func IsGIF(data []byte) bool {
 }
 
 func boundedGIF(data []byte) bool {
+	return scanGIF(data, nil)
+}
+
+func CanPlay(path string, seconds int) bool {
+	if seconds <= 0 {
+		return false
+	}
+	data, err := os.ReadFile(path + ".gif")
+	duration := 0
+	return err == nil && scanGIF(data, &duration) && duration <= seconds*100
+}
+
+func scanGIF(data []byte, duration *int) bool {
 	if len(data) < 13 || len(data) > 1<<20 || !IsGIF(data) {
 		return false
 	}
@@ -36,6 +49,9 @@ func boundedGIF(data []byte) bool {
 		case 0x3b:
 			return frames > 0 && p == len(data)-1
 		case 0x21:
+			if duration != nil && p+7 < len(data) && data[p+1] == 0xf9 && data[p+2] == 4 {
+				*duration += word(p + 4)
+			}
 			p += 2
 		case 0x2c:
 			if p+10 >= len(data) {

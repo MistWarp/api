@@ -135,7 +135,10 @@ def handleUploadProjectLocked(*serve.Context c) (
     discardSavedUploadPart(token.toStr())
   )
   forgetHistoryReplacement(request.replaceApproval)
-  saveUploadThumbnail(c, project.id.toStr())
+  string poster = thumbnailPath(project.id.toStr())
+  if !fs.exists(poster ++ ".gif") or !thumbnails.CanPlay(poster, animationSeconds(project)) (
+    saveUploadThumbnail(c, project.id.toStr())
+  )
   recordCreatingDay(contextString(c, "username"))
   settleSavedUpload(project, rollback, uploader)
   archive.discard()
@@ -181,12 +184,7 @@ def handleBootstrapProjectHistory(*serve.Context c) (
 )
 
 def handleSetThumbnail(*serve.Context c) (
-  runLocked(projectSaveLock(c.param("id")), def() -> (
-    saveProjectThumbnail(c)
-  ))
-)
-
-def saveProjectThumbnail(*serve.Context c) (
+  warmProjectOrgAccess(c.param("id"), c)
   auto res = loadProject(c.param("id"))
   if !res.ok (
     c.notFound("project not found")
@@ -210,12 +208,26 @@ def saveProjectThumbnail(*serve.Context c) (
   )
   string path = thumbnailPath(project.id.toStr())
   byte[] data = thumb.data.assert(byte[])
+  number seconds = if thumbnails.IsGIF(data) then animationSeconds(project) else 0
+  runLocked(projectSaveLock(project.id.toStr()), def() -> (
+    saveProjectThumbnail(c, project.owner.toStr(), path, data, seconds)
+  ))
+)
+
+def saveProjectThumbnail(*serve.Context c, string owner, string path, byte[] data, number seconds) (
+  object? loaded = loadRequestedProject(c)
+  if loaded == null return
+  object project = loaded
+  if project.owner.toStr() != owner or !canEditProject(project, c) (
+    c.forbidden("not your project")
+    return
+  )
   if thumbnails.UnsupportedMotion(data) (
     c.badRequest("Use GIF for an animated thumbnail.")
     return
   )
   if thumbnails.IsGIF(data) (
-    string outcome = thumbnails.SaveGIF(path, data, animationSeconds(project))
+    string outcome = thumbnails.SaveGIF(path, data, seconds)
     if outcome != "" (
       c.badRequest(outcome)
       return
