@@ -61,6 +61,7 @@ CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
+CHECK_STEPS.add("store moderation checks")
 CHECK_STEPS.add("r2 checks")
 CHECK_STEPS.add("history replacement approval checks")
 CHECK_STEPS.add("small thumbnail checks")
@@ -81,6 +82,24 @@ VOLATILE_FIELDS = {("notifications", "id"), ("largest", "bytes"), ("", "mistwarp
 SAVE_PATH = re.compile(r"^/v1/projects/([^/]+)(/upload)?$")
 HEX = re.compile(r"^[0-9a-f]{32,64}$")
 ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T")
+
+
+def store_moderation_checks(server):
+    path = "/v1/admin/store/extensions"
+    transfer = path + "/clock/transfer"
+    body = {"currentOwner": "sam", "owner": "alice"}
+    listing = {"name": "Clock", "blockId": "clock", "description": "Tells the time", "legacyUrls": ["https://extensions.mistium.com/clock.js"],
+               "version": "1", "owner": "sam", "source": "Scratch.extensions.register(new Clock())"}
+    return {
+        "admin imports": server.call("POST", path, "mist", listing)[0] == 201,
+        "private list": server.call("GET", path, "sam")[0] == 403,
+        "anonymous denied": server.call("POST", transfer, None, body)[0] == 401,
+        "owner denied": server.call("POST", transfer, "sam", body)[0] == 403,
+        "admin transfers": server.call("POST", transfer, "mist", body)[0] == 200,
+        "admin removes": server.call("POST", path + "/clock/remove", "mist", {"reason": "Test"})[0] == 200,
+        "removed remains discoverable": any(item["author"] == "alice" and item["status"] == "removed"
+                                           for item in server.call("GET", path, "mist")[1].get("extensions", [])),
+    }
 
 
 def featured_checks(server):
@@ -2117,6 +2136,7 @@ def run(binary, sb3, keep):
         locks_flow(server, step, steps, ids)
         remix_sync_flow(server, step, steps, ids)
         org_flow(server, step, steps, ids)
+        steps.append({"step": "store moderation checks", "status": 0, "body": store_moderation_checks(server)})
         steps.append({"step": "editor history checks", "status": 0, "body": editor_history_checks(server)})
         time.sleep(1.5)
         for real, alias in list(ids.items()):
