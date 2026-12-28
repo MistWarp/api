@@ -36,9 +36,9 @@ export const reviewWithAstra = async ({system, prompt, schema, effort}, execute 
             throw new LoginUnavailable('ChatGPT login required');
         }
         const instructions = join(cwd, 'instructions');
-        await writeFile(instructions, system);
+        await writeFile(instructions, system + '\n\nDo not use any tools. Reply only with the requested JSON.');
         await writeFile(join(cwd, 'schema.json'), JSON.stringify(schema));
-        const {stdout} = await execute(['-a', 'never', 'exec', '--model', MODEL, '--effort', effort,
+        const {stdout} = await execute(['exec', '-c', 'approval_policy="never"', '--model', MODEL, '--effort', effort,
             '--ephemeral', '--ignore-user-config', '--ignore-rules', '--no-read-memories', '--no-subagents',
             '--skip-git-repo-check', '-c', 'default_permissions="review"',
             '-c', 'permissions.review.filesystem={":workspace_roots"="read"}',

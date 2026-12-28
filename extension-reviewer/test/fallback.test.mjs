@@ -87,10 +87,12 @@ test('Codex receives isolated stdin and schema, requires ChatGPT, rejects tool a
         if (args[0] === 'login') return {stdout: '', stderr: 'Logged in using ChatGPT\n'};
         assert.equal(input, request.prompt);
         assert.ok(!args.join(' ').includes(input));
-        for (const arg of ['gpt-6.3-astra', 'never', 'permissions.review.filesystem={":workspace_roots"="read"}', 'permissions.review.network.enabled=false', '--ephemeral', '--ignore-user-config', 'shell_tool',
+        assert.deepEqual(args.slice(0, 3), ['exec', '-c', 'approval_policy="never"']);
+        for (const arg of ['gpt-6.3-astra', 'permissions.review.filesystem={":workspace_roots"="read"}', 'permissions.review.network.enabled=false', '--ephemeral', '--ignore-user-config', 'shell_tool',
             'skills.bundled.enabled=false', '--no-subagents', '--web-search', 'disabled', 'forced_login_method="chatgpt"']) assert.ok(args.includes(arg));
         assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'schema.json'))), request.schema);
-        assert.equal(readFileSync(join(cwd, 'instructions'), 'utf8'), request.system);
+        assert.equal(readFileSync(join(cwd, 'instructions'), 'utf8'),
+            request.system + '\n\nDo not use any tools. Reply only with the requested JSON.');
         return {stdout: [{type: 'thread.started'}, {type: 'turn.started'},
             {type: 'item.completed', item: {type: 'agent_message', text: JSON.stringify(answer)}},
             {type: 'turn.completed'}].map(event => JSON.stringify(event)).join('\n')};
