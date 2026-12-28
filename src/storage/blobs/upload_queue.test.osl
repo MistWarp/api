@@ -3,6 +3,7 @@ import "std:fs"
 import "std:json"
 import "std:sync"
 import "std:cache"
+import "std:zip"
 import "go:mistwarp.local/storagefs"
 import "./addressing.osl"
 
@@ -14,9 +15,14 @@ string r2UploadQueueFile = testDir ++ "queue.json"
 string r2StorageIndexFile = testDir ++ "stored.json"
 number uploadDebounceMs = 604800000
 boolean r2Local = false
+number maxProjectJsonBytes = 1000
+number maxStoredProjectJsonBytes = 1000
 boolean failUpload = false
+array failingKeys = []
 array puts = []
 object remoteObjects = {}
+number asked = 0
+boolean noAnswer = false
 
 def readFile(string path) object (
   if !fs.exists(path) (
@@ -53,13 +59,33 @@ def isSafeBlobKey(string key) boolean (
   return key != "" and !key.contains("..")
 )
 
+def contentTypeForKey(string key) string (
+  return "type of " ++ key
+)
+
+def r2StoredSize(string key) number (
+  asked += 1
+  if noAnswer (
+    return -2
+  )
+  return if remoteObjects.contains(key) then remoteObjects[key].assert(object).size.toNum() else -1
+)
+
+object downloads = {}
+number downloaded = 0
+def r2Download(string key) object (
+  downloaded += 1
+  string body = (downloads[key] ?? "").toStr()
+  return {ok: downloads.contains(key), body: body.as<byte[]>}
+)
+
 def r2ObjectType(string key) string (
   return "test"
 )
 
 def r2PutEncoded(string key, byte[] body, string contentType, string contentEncoding) boolean (
   puts.append({key: key, body: body.toStr(), contentType: contentType, contentEncoding: contentEncoding})
-  if failUpload (
+  if failUpload or failingKeys.contains(key) (
     return false
   )
   remoteObjects[key] = {size: body.len}
@@ -67,6 +93,7 @@ def r2PutEncoded(string key, byte[] body, string contentType, string contentEnco
   return true
 )
 
+import "./local_copies.osl"
 import "./upload_queue.osl"
 
 void fs.mkdir(projectsDir, {recursive: true})
@@ -176,8 +203,245 @@ writeFile(r2UploadQueueFile, {items: [{key: "../unsafe"}]})
 flushR2UploadQueue()
 testing.assert(loadR2UploadQueue().len == 0, "invalid keys are dropped")
 
+void fs.remove(projectsDir)
+void fs.mkdir(projectsDir)
+void fs.remove(trashDir)
+void fs.mkdir(trashDir)
+writeFile(r2UploadQueueFile, {items: []})
+void fs.remove(testDir ++ "blobs")
+string sound = "assets/" ++ "sound".hashMD5() ++ ".wav"
+string source = "project-json/" ++ "source".hashSHA256() ++ ".json.gz"
+string history = "project-workspaces/" ++ "history".hashSHA256() ++ ".assets.mwp"
+object contents = {}
+contents[sound] = "sound"
+contents[source] = "source"
+contents[history] = "history"
+array copies = [sound, source, history]
+def listAsStored(string key) (
+  remoteObjects[key] = {size: contents[key].toStr().len}
+  writeFile(r2StorageIndexFile, {objects: remoteObjects})
+  remoteObjects.delete(key)
+)
+def keepCopies(boolean queued) (
+  puts = []
+  asked = 0
+  array items = []
+  for i copies.len (
+    string key = copies[i].toStr()
+    void fs.mkdir(parentDirOf(localBlobPath(key)), {recursive: true})
+    void fs.writeFile(localBlobPath(key), contents[key].toStr())
+    remoteObjects[key] = {size: contents[key].toStr().len}
+    if queued (
+      items.append({key: key, contentType: "queued", contentEncoding: "", queuedAt: 1, firstQueuedAt: 1})
+    )
+  )
+  writeFile(r2StorageIndexFile, {objects: remoteObjects})
+  writeFile(r2UploadQueueFile, {items: items})
+)
+def loseRemoteCopies() (
+  for i copies.len (
+    remoteObjects.delete(copies[i].toStr())
+  )
+)
+def localCopies() number (
+  number found = 0
+  for i copies.len (
+    string key = copies[i].toStr()
+    if fs.readFile(localBlobPath(key)).unwrapOr("") == contents[key].toStr() (
+      found += 1
+    )
+  )
+  return found
+)
+def remoteCopies() number (
+  number found = 0
+  for i copies.len (
+    string key = copies[i].toStr()
+    if remoteObjects.contains(key) and remoteObjects[key].assert(object).size == contents[key].toStr().len (
+      found += 1
+    )
+  )
+  return found
+)
+
+array queueStates = [true, false]
+for q queueStates.len (
+  boolean queued = queueStates[q].assert(boolean)
+  string named = if queued then "queued" else "listed"
+  keepCopies(queued)
+  flushR2UploadQueue()
+  testing.assert(localCopies() == 0 and puts.len == 0 and asked == 3 and loadR2UploadQueue().len == 0, named ++ " copies R2 confirms are removed without another upload")
+
+  keepCopies(queued)
+  loseRemoteCopies()
+  failUpload = true
+  flushR2UploadQueue()
+  testing.assert(localCopies() == 3 and loadR2UploadQueue().len == 3, named ++ " copies R2 no longer has stay until they are uploaded")
+  failUpload = false
+  flushR2UploadQueue()
+  testing.assert(localCopies() == 0 and remoteCopies() == 3 and loadR2UploadQueue().len == 0, "and are uploaded again")
+
+  keepCopies(queued)
+  remoteObjects[source] = {size: 2}
+  flushR2UploadQueue()
+  flushR2UploadQueue()
+  testing.assert(remoteCopies() == 3 and puts.len == 1 and puts[1].assert(object).key == source, named ++ " copies replace an incomplete one in R2")
+
+  keepCopies(queued)
+  noAnswer = true
+  flushR2UploadQueue()
+  testing.assert(localCopies() == 3 and puts.len == 0 and asked == 3, named ++ " copies stay when R2 can't answer")
+  noAnswer = false
+  flushR2UploadQueue()
+  testing.assert(localCopies() == 0, "and leave once it can")
+)
+testing.assert(missingUpload(source, 1).contentType == "application/json" and missingUpload(source, 1).contentEncoding == "gzip" and missingUpload(history, 1).contentType == "application/x-mistwarp-project" and missingUpload(sound, 1).contentType == "type of " ++ sound and missingUpload(sound, 1).contentEncoding == "", "a file uploaded again keeps its type")
+
+array damagedCopies = ["", "sou"]
+for i damagedCopies.len (
+  keepCopies(true)
+  void fs.writeFile(localBlobPath(sound), damagedCopies[i].toStr())
+  flushR2UploadQueue()
+  testing.assert(puts.len == 0 and remoteCopies() == 3 and fs.exists(localBlobPath(sound)) and loadR2UploadQueue().len == 1, "a damaged local copy never replaces the one in R2")
+  downloads[sound] = "sou"
+  flushR2UploadQueue()
+  testing.assert(fs.exists(localBlobPath(sound)) and puts.len == 0, "and stays while the one in R2 is damaged too")
+  downloads[sound] = "sound"
+  flushR2UploadQueue()
+  testing.assert(!fs.exists(localBlobPath(sound)) and loadR2UploadQueue().len == 0 and puts.len == 0, "but leaves once R2 is seen to have the right file")
+  downloads = {}
+  keepCopies(false)
+  void fs.writeFile(localBlobPath(sound), damagedCopies[i].toStr())
+  testing.assert(!stageR2Blob(sound, "wrong", "", "") and !stageR2Blob(sound, "", "", "") and fs.size(localBlobPath(sound)).unwrap() == damagedCopies[i].toStr().len, "a file that doesn't match its name is refused")
+  testing.assert(stageR2Blob(sound, "sound", "", "") and localCopies() == 3, "saving the right file repairs a damaged copy")
+)
+keepCopies(true)
+loseRemoteCopies()
+writeFile(r2StorageIndexFile, {objects: {}})
+void fs.remove(localBlobPath(history))
+void fs.mkdir(localBlobPath(history))
+flushR2UploadQueue()
+testing.assert(puts.len == 2 and !remoteObjects.contains(history) and loadR2UploadQueue().len == 1, "a copy that can't be read is not uploaded as an empty file")
+void fs.remove(localBlobPath(history))
+
+keepCopies(true)
+array marked = loadR2UploadQueue()
+marked[1].assert(object).uploaded = true
+writeFile(r2UploadQueueFile, {items: marked})
+listAsStored(marked[1].assert(object).key.toStr())
+flushR2UploadQueue()
+testing.assert(remoteCopies() == 3 and puts.len == 1 and localCopies() == 0, "an upload finished earlier is checked before its local copy leaves")
+
+testing.assert(!stageR2Blob("project-json/" ++ "".hashSHA256() ++ ".json.gz", "", "", ""), "an empty project is never stored")
+
+string picture = "backpack/one/body.png"
+void fs.mkdir(testDir ++ "blobs/backpack/one", {recursive: true})
+void fs.writeFile(localBlobPath(picture), "old")
+remoteObjects = {}
+remoteObjects[picture] = {size: 900}
+puts = []
+writeFile(r2StorageIndexFile, {objects: remoteObjects})
+writeFile(r2UploadQueueFile, {items: [{key: picture, contentType: "", contentEncoding: "", queuedAt: 1}]})
+flushR2UploadQueue()
+testing.assert(puts.len == 0 and fs.exists(localBlobPath(picture)), "a queued file that can't be verified never replaces a different one in R2")
+writeFile(r2UploadQueueFile, {items: []})
+flushR2UploadQueue()
+testing.assert(puts.len == 0 and fs.exists(localBlobPath(picture)) and loadR2UploadQueue().len == 0, "and neither does a listed one")
+remoteObjects.delete(picture)
+
+writeFile(r2UploadQueueFile, {items: []})
+puts = []
+asked = 0
+for i 70 (
+  string key = "assets/" ++ i.toStr().hashMD5() ++ ".svg"
+  void fs.writeFile(localBlobPath(key), i.toStr())
+  remoteObjects[key] = {size: i.toStr().len}
+)
+writeFile(r2StorageIndexFile, {objects: remoteObjects})
+noAnswer = true
+flushR2UploadQueue()
+testing.assert(asked == 3 and fs.readDir(testDir ++ "blobs/assets").unwrap().len == 70, "a pass stops asking after three questions without an answer")
+noAnswer = false
+asked = 0
+flushR2UploadQueue()
+testing.assert(asked == 64 and fs.readDir(testDir ++ "blobs/assets").unwrap().len == 6, "each pass asks about a limited number of files")
+flushR2UploadQueue()
+testing.assert(fs.readDir(testDir ++ "blobs/assets").unwrap().len == 0 and puts.len == 0, "and the next one carries on")
+
+array waiting = []
+puts = []
+for i 8 (
+  string key = "assets/" ++ i.toStr().hashMD5() ++ ".svg"
+  void fs.writeFile(localBlobPath(key), i.toStr())
+  waiting.append({key: key, contentType: "", contentEncoding: "", queuedAt: 1})
+)
+writeFile(r2StorageIndexFile, {objects: {}})
+writeFile(r2UploadQueueFile, {items: waiting})
+failUpload = true
+flushR2UploadQueue()
+testing.assert(puts.len == 3 and loadR2UploadQueue().len == 8, "a pass stops after three failed uploads in a row")
+failUpload = false
+flushR2UploadQueue()
+testing.assert(puts.len == 11 and loadR2UploadQueue().len == 0, "and the next one uploads them all")
+
+void fs.remove(testDir ++ "blobs/assets")
+void fs.mkdir(testDir ++ "blobs/assets")
+writeFile(r2StorageIndexFile, {objects: {}})
+waiting = []
+failingKeys = []
+for i 8 (
+  string key = "assets/" ++ i.toStr().hashMD5() ++ ".svg"
+  void fs.writeFile(localBlobPath(key), i.toStr())
+  waiting.append({key: key, contentType: "", contentEncoding: "", queuedAt: 1})
+  if i <= 3 (
+    failingKeys.append(key)
+  )
+)
+writeFile(r2UploadQueueFile, {items: waiting})
+flushR2UploadQueue()
+flushR2UploadQueue()
+testing.assert(loadR2UploadQueue().len == 3 and fs.readDir(testDir ++ "blobs/assets").unwrap().len == 3, "uploads that keep failing don't hold up the others")
+failingKeys = []
+flushR2UploadQueue()
+testing.assert(loadR2UploadQueue().len == 0, "and go once they can")
+
+waiting = []
+downloads = {}
+downloaded = 0
+for i 6 (
+  string key = "assets/" ++ i.toStr().hashMD5() ++ ".svg"
+  void fs.writeFile(localBlobPath(key), "")
+  if i > 4 (
+    downloads[key] = i.toStr()
+  )
+  waiting.append({key: key, contentType: "", contentEncoding: "", queuedAt: 1})
+)
+writeFile(r2UploadQueueFile, {items: waiting})
+writeFile(r2StorageIndexFile, {objects: {}})
+flushR2UploadQueue()
+testing.assert(downloaded == 4 and loadR2UploadQueue().len == 6, "few damaged copies are compared with R2 in one pass")
+flushR2UploadQueue()
+testing.assert(downloaded == 8 and loadR2UploadQueue().len == 4, "and the next pass starts with the others")
+
+writeFile(r2UploadQueueFile, {items: []})
+pendingR2UploadKeysCache.delete("keys")
+queueDamagedCopy(sound, "audio/wav")
+testing.assert(loadR2UploadQueue().len == 0, "a copy that is already gone needs no check")
+void fs.writeFile(localBlobPath(sound), "")
+queueDamagedCopy(sound, "audio/wav")
+array checks = loadR2UploadQueue()
+queueDamagedCopy(sound, "audio/wav")
+testing.assert(checks.len == 1 and checks[1].assert(object).key == sound and json.stringify(loadR2UploadQueue()) == json.stringify(checks), "a damaged copy is queued for a check once")
+
+string plain = testDir ++ "plain.json"
+void fs.writeFile(plain, "")
+testing.assert(!gzipProjectJson(plain, plain ++ ".gz") and !gzipProjectJson(testDir ++ "gone.json", plain ++ ".gz"), "an empty or missing project is not compressed into a valid file")
+void fs.writeFile(plain, "{}")
+testing.assert(gzipProjectJson(plain, plain ++ ".gz") and fs.exists(plain ++ ".gz"), "a real one is")
+
+number putsBefore = puts.len
 r2Local = true
 stageR2Blob("assets/local.svg", "local", "image/svg+xml", "")
 flushR2UploadQueue()
-testing.assert(fs.exists(localBlobPath("assets/local.svg")) and puts.len == 7, "local-only mode retains files and never uploads")
+testing.assert(fs.exists(localBlobPath("assets/local.svg")) and puts.len == putsBefore, "local-only mode retains files and never uploads")
 void fs.remove(testDir)

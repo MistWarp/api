@@ -3,6 +3,7 @@ package r2inventory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 func objectType(key string) string {
@@ -26,13 +28,13 @@ func objectType(key string) string {
 	}
 }
 
-func scan(ctx context.Context, endpoint, bucket, accessKey, secretKey, region string, httpClient *http.Client) map[string]any {
+func newClient(endpoint, bucket, accessKey, secretKey, region string, httpClient *http.Client) (*s3.Client, error) {
 	parsedEndpoint, err := url.Parse(strings.TrimRight(endpoint, "/"))
 	if err != nil || parsedEndpoint.Scheme == "" || parsedEndpoint.Host == "" {
-		return map[string]any{"ok": false, "error": "invalid R2 endpoint"}
+		return nil, errors.New("invalid R2 endpoint")
 	}
 	if bucket == "" || accessKey == "" || secretKey == "" {
-		return map[string]any{"ok": false, "error": "R2 credentials are incomplete"}
+		return nil, errors.New("R2 credentials are incomplete")
 	}
 	if region == "" {
 		region = "auto"
@@ -42,10 +44,17 @@ func scan(ctx context.Context, endpoint, bucket, accessKey, secretKey, region st
 		Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
 		HTTPClient:  httpClient,
 	}
-	client := s3.NewFromConfig(config, func(options *s3.Options) {
+	return s3.NewFromConfig(config, func(options *s3.Options) {
 		options.BaseEndpoint = aws.String(strings.TrimRight(parsedEndpoint.String(), "/"))
 		options.UsePathStyle = true
-	})
+	}), nil
+}
+
+func scan(ctx context.Context, endpoint, bucket, accessKey, secretKey, region string, httpClient *http.Client) map[string]any {
+	client, err := newClient(endpoint, bucket, accessKey, secretKey, region, httpClient)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
 	paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{Bucket: aws.String(bucket)})
 	objects := make(map[string]any)
 	pages := 0
@@ -80,4 +89,31 @@ func ScanJSON(endpoint, bucket, accessKey, secretKey, region string) string {
 		return `{"ok":false,"error":"could not encode R2 inventory"}`
 	}
 	return string(encoded)
+}
+
+const (
+	sizeMissing = -1
+	sizeUnknown = -2
+)
+
+func objectSize(ctx context.Context, endpoint, bucket, accessKey, secretKey, region, key string, httpClient *http.Client) float64 {
+	client, err := newClient(endpoint, bucket, accessKey, secretKey, region, httpClient)
+	if err != nil {
+		return sizeUnknown
+	}
+	found, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	var missing *types.NotFound
+	if errors.As(err, &missing) {
+		return sizeMissing
+	}
+	if err != nil || found.ContentLength == nil {
+		return sizeUnknown
+	}
+	return float64(*found.ContentLength)
+}
+
+func ObjectSize(endpoint, bucket, accessKey, secretKey, region, key string) float64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return objectSize(ctx, endpoint, bucket, accessKey, secretKey, region, key, &http.Client{Timeout: 10 * time.Second})
 }

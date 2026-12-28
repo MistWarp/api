@@ -43,3 +43,39 @@ func TestScanListsEveryPageAndClassifiesObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestObjectSizeTellsMissingFromUnknown(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodHead || request.Header.Get("Authorization") == "" {
+			t.Errorf("unexpected request: %s %s", request.Method, request.URL)
+		}
+		switch request.URL.Path {
+		case "/mistwarp/project-json/a.json.gz":
+			response.Header().Set("Content-Length", "34")
+			response.Header().Set("Content-Encoding", "gzip")
+		case "/mistwarp/assets/empty.svg":
+			response.Header().Set("Content-Length", "0")
+		case "/mistwarp/assets/forbidden.svg":
+			response.WriteHeader(http.StatusForbidden)
+		default:
+			response.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	size := func(key string) float64 {
+		return objectSize(context.Background(), server.URL, "mistwarp", "access", "secret", "auto", key, server.Client())
+	}
+	for key, want := range map[string]float64{
+		"project-json/a.json.gz": 34, "assets/empty.svg": 0, "assets/gone.svg": sizeMissing, "assets/forbidden.svg": sizeUnknown,
+	} {
+		if got := size(key); got != want {
+			t.Errorf("%s: got %v, want %v", key, got, want)
+		}
+	}
+	server.Close()
+	if got := size("assets/gone.svg"); got != sizeUnknown {
+		t.Errorf("no answer: got %v, want %v", got, sizeUnknown)
+	}
+	if got := ObjectSize("", "mistwarp", "access", "secret", "auto", "assets/gone.svg"); got != sizeUnknown {
+		t.Errorf("no endpoint: got %v, want %v", got, sizeUnknown)
+	}
+}

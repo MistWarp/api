@@ -1,0 +1,82 @@
+export {
+  matchesKey
+}
+
+def newRemoteBudget() object (
+  return {checks: 64, failures: 0, downloads: 4, postponed: {}, until: timestamp + 10000}
+)
+
+def postponeCopy(string key, object budget) (
+  object postponed = budget.postponed.assert(object)
+  postponed[key] = true
+)
+
+def remoteCopy(string key, string path, object budget) string (
+  auto size = fs.size(path)
+  if size.isErr() or budget.checks.toNum() <= 0 or budget.failures.toNum() >= 3 or timestamp >= budget.until.toNum() (
+    return "unknown"
+  )
+  budget.checks = budget.checks.toNum() - 1
+  number remote = r2StoredSize(key)
+  if remote < -1 (
+    log "WARNING: R2 could not be asked about " ++ key ++ ", so its local copy stays"
+    budget.failures = budget.failures.toNum() + 1
+    postponeCopy(key, budget)
+    return "unknown"
+  )
+  budget.failures = 0
+  if remote == -1 (
+    return "missing"
+  )
+  return if remote == size.unwrap() then "stored" else "different"
+)
+
+def hashInKey(string key) string (
+  array parts = key.split("/")
+  string hash = parts[parts.len].toStr().split(".")[1].toStr()
+  boolean hashed = (key.startsWith("assets/") and hash.len == 32) or (key.startsWith("project-") and hash.len == 64)
+  return if hashed then hash else ""
+)
+
+def matchesKey(string key, BlobBody body) boolean (
+  string hash = hashInKey(key)
+  string content = body.toStr()
+  if hash.len == 64 (
+    return content != "" and contentHash(body) == hash
+  )
+  return hash == "" or content.hashMD5() == hash
+)
+
+def localCopyIntact(string key, string path) boolean (
+  auto read = fs.readFileBytes(path)
+  return read.isOk() and matchesKey(key, read.unwrap())
+)
+
+def dropDamagedCopy(string key, string path, object budget) boolean (
+  if hashInKey(key) != "" (
+    if budget.downloads.toNum() <= 0 (
+      return false
+    )
+    budget.downloads = budget.downloads.toNum() - 1
+    postponeCopy(key, budget)
+    object remote = r2Download(key)
+    if remote.ok == true and matchesKey(key, remote.body.assert(byte[])) (
+      return fs.remove(path).isOk()
+    )
+  )
+  log "WARNING: kept " ++ key ++ " here because its local copy is unreadable or damaged"
+  return false
+)
+
+def gzipProjectJson(string path, string outputPath) boolean (
+  return fs.size(path).unwrapOr(0) > 0 and zip.gzip(path, outputPath, {maxInputBytes: maxProjectJsonBytes, maxBytes: maxStoredProjectJsonBytes}).isOk()
+)
+
+def missingUpload(string key, number now) object (
+  boolean isJson = key.startsWith("project-json/")
+  string contentType = if isJson then "application/json" else contentTypeForKey(key)
+  if key.startsWith("project-workspaces/") (
+    contentType = "application/x-mistwarp-project"
+  )
+  return {key: key, type: r2ObjectType(key), size: fs.size(localBlobPath(key)).unwrapOr(0), contentType: contentType, contentEncoding: if isJson then "gzip" else "", queuedAt: 0, firstQueuedAt: now}
+)

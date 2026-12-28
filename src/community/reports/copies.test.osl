@@ -232,8 +232,10 @@ def deleteUnusedAssets(array candidates, array leavingIds) (
 def stagingJsonPath(string id) string (
   return stagingDir ++ id ++ ".json"
 )
+array sent = []
 def r2PutEncoded(string key, byte[] body, string contentType, string contentEncoding) boolean (
-  return false
+  sent.append(body.toStr())
+  return true
 )
 def stageR2Blob(string key, byte[] body, string contentType, string contentEncoding) boolean (
   stored[key] = true
@@ -248,7 +250,11 @@ def copyStoredProjectJsonToPath(object project, string outputPath) boolean (
 def copyProjectWorkspaceToPath(object project, string outputPath) boolean (
   return false
 )
+boolean stagedSaves = false
 def changeProject(string id, def(object) boolean change) ProjectChange (
+  if stagedSaves (
+    return writtenProject({}, true)
+  )
   return missingProject({missing: true})
 )
 
@@ -301,6 +307,18 @@ testing.assert(copySource().ok == true and filesOf("second"), "a second copy kee
 
 void fs.remove(projectsDir ++ "source.json")
 testing.assert(forkProjectFor({id: "source"}, "kid", "s1", mistwarpBenefitsForUserId("s1"), "Copy", "", true).code == "project_changed", "a source deleted meanwhile is not copied")
+
+void addProject({id: "staged", jsonKey: "projects/staged/project.json", pendingJson: true, assets: []})
+string stagedPath = stagingJsonPath("staged")
+void fs.writeFile(stagedPath, "")
+sweepStagedProjects()
+testing.assert(sent.len == 0 and fs.exists(stagedPath), "an empty staged project is never uploaded")
+void fs.writeFile(stagedPath, "project")
+sweepStagedProjects()
+testing.assert(sent == ["project"] and fs.exists(stagedPath), "a staged project stays until its record is saved")
+stagedSaves = true
+sweepStagedProjects()
+testing.assert(sent.len == 2 and !fs.exists(stagedPath), "and then leaves")
 
 testDb.close()
 void fs.remove(work)
