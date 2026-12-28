@@ -1,0 +1,103 @@
+export {
+  retryBackpackRemovals
+}
+
+def backpackRemovalsDir() string (
+  return backpackDir ++ "removed/"
+)
+
+def newRemovalNote(string userId) string (
+  void fs.mkdir(backpackRemovalsDir(), {recursive: true})
+  return backpackRemovalsDir() ++ backpackUserKey(userId) ++ "." ++ randomString(12) ++ ".json"
+)
+
+def itemKeys(object item) array (
+  string thumbnailKey = (item.thumbnailKey ?? "").toStr()
+  return if thumbnailKey == "" then [item.bodyKey.toStr()] else [item.bodyKey.toStr(), thumbnailKey]
+)
+
+def keysInBackpack(string userKey) object (
+  string path = backpackDir ++ userKey ++ ".json"
+  object read = readFile(path)
+  if !read.ok (
+    return {ok: storagefs.Missing(path), keys: {}}
+  )
+  object keys = {}
+  array items = (read.data.assert(object).items ?? []).assertElse(array, [])
+  for i items.len (
+    array listed = itemKeys(items[i].assertElse(object, {}))
+    for k listed.len (
+      keys[listed[k].toStr()] = true
+    )
+  )
+  return {ok: true, keys: keys}
+)
+
+def newRemovalBudget() object (
+  return {failures: 0}
+)
+
+def removeItemFile(string key, object budget) boolean (
+  if !isValidBackpackKey(key) or budget.failures.toNum() >= 3 (
+    return false
+  )
+  if !r2Remove(key) (
+    budget.failures = budget.failures.toNum() + 1
+    return false
+  )
+  budget.failures = 0
+  return true
+)
+
+def itemsStillStored(array items, object stillUsed, object budget) array (
+  array remaining = []
+  for i items.len (
+    object item = items[i].assertElse(object, {})
+    array keys = itemKeys(item)
+    boolean removed = true
+    for k keys.len (
+      string key = keys[k].toStr()
+      if !stillUsed.contains(key) and !removeItemFile(key, budget) (
+        removed = false
+      )
+    )
+    if !removed (
+      remaining.append(item)
+    )
+  )
+  return remaining
+)
+
+def finishBackpackRemoval(string path, object budget) (
+  string userKey = path.replace(backpackRemovalsDir(), "").split(".")[1].toStr()
+  sync.lock("backpack-removal:" ++ path)
+  defer sync.unlock("backpack-removal:" ++ path)
+  object note = readFile(path)
+  object current = removalState(userKey)
+  if !note.ok or !current.ok or typeof(note.data.assert(object).items) != "array" (
+    return
+  )
+  array items = note.data.assert(object).items
+  array remaining = itemsStillStored(items, current.keys.assert(object), budget)
+  if remaining.len == 0 (
+    void fs.remove(path)
+  ) else if remaining.len < items.len (
+    void replaceFile(path, {items: remaining})
+  )
+)
+
+def removalState(string userKey) object (
+  sync.lock("backpack-" ++ userKey)
+  defer sync.unlock("backpack-" ++ userKey)
+  return keysInBackpack(userKey)
+)
+
+def retryBackpackRemovals() (
+  array notes = fs.readDir(backpackRemovalsDir()).unwrapOr([])
+  object budget = newRemovalBudget()
+  for i notes.len (
+    if notes[i].toStr().endsWith(".json") and budget.failures.toNum() < 3 (
+      finishBackpackRemoval(backpackRemovalsDir() ++ notes[i].toStr(), budget)
+    )
+  )
+)

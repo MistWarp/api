@@ -69,9 +69,7 @@ def deleteBackpackItems(string userId, array ids) object (
   if removed.len == 0 (
     return {ok: true, deleted: 0, freedBytes: 0}
   )
-  for i removed.len (
-    removeBackpackBlobs(removed[i].assert(object))
-  )
+  finishBackpackRemoval(split.note.toStr(), newRemovalBudget())
   storageSettleSoon(userId)
   return {ok: true, deleted: removed.len, freedBytes: backpackTotalBytes(removed)}
 )
@@ -84,10 +82,15 @@ def removeBackpackItemsLocked(string userId, array ids) object (
   if removed.len == 0 (
     return {ok: true, removed: removed}
   )
-  if !saveBackpackItems(userId, split.kept) (
+  string note = newRemovalNote(userId)
+  if !writeFile(note, {items: removed}) (
     return {ok: false}
   )
-  return {ok: true, removed: removed}
+  if !saveBackpackItems(userId, split.kept) (
+    void fs.remove(note)
+    return {ok: false}
+  )
+  return {ok: true, removed: removed, note: note}
 )
 
 def collectBackpackForUser(string userId) array (
@@ -100,11 +103,39 @@ def collectBackpackForUser(string userId) array (
 )
 
 def purgeBackpackForUser(string userId) (
+  string note = setBackpackAside(userId)
+  if note != "" (
+    finishBackpackRemoval(note, newRemovalBudget())
+  ) else (
+    purgeListedBackpack(userId)
+  )
+)
+
+def purgeListedBackpack(string userId) (
   sync.lock(backpackLockName(userId))
   defer sync.unlock(backpackLockName(userId))
-  array items = loadBackpackItems(userId)
-  for i items.len (
-    removeBackpackBlobs(items[i].assert(object))
+  object read = readFile(backpackIndexPath(userId))
+  if !read.ok or typeof(read.data.assert(object).items) != "array" (
+    return
   )
-  void fs.remove(backpackIndexPath(userId))
+  array remaining = itemsStillStored(read.data.assert(object).items, {}, newRemovalBudget())
+  if remaining.len == 0 (
+    void fs.remove(backpackIndexPath(userId))
+  ) else (
+    void saveBackpackItems(userId, remaining)
+  )
+)
+
+def setBackpackAside(string userId) string (
+  sync.lock(backpackLockName(userId))
+  defer sync.unlock(backpackLockName(userId))
+  if storagefs.Missing(backpackIndexPath(userId)) (
+    return ""
+  )
+  string note = newRemovalNote(userId)
+  if fs.rename(backpackIndexPath(userId), note).isErr() (
+    log "WARNING: could not start removing a backpack"
+    return ""
+  )
+  return note
 )

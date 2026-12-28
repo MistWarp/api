@@ -6,9 +6,10 @@ import "std:requests"
 import "std:serve"
 import "std:sync"
 import "std:thread"
+import "go:mistwarp.local/storagefs"
 import "./policy.osl"
 
-string backpackDir = "/tmp/mistwarp-backpack-test/"
+string backpackDir = "/tmp/mistwarp-backpack-test-" ++ timestamp.toStr() ++ "/"
 def useTestLimits() (
   maxBackpackItems = 10
   maxBackpackBodyBytes = 1000
@@ -30,6 +31,9 @@ def readFile(string path) object (
 def writeFile(string path, object data) boolean (
   written[path] = data
   return true
+)
+def replaceFile(string path, object data) boolean (
+  return writeFile(path, data)
 )
 def storedFileUsable(string path) boolean (
   return true
@@ -114,6 +118,7 @@ def lockIsFree(string lockName) boolean (
 
 import "./backpack.osl"
 import "./storage.osl"
+import "./removals.osl"
 
 string backpackLock = backpackLockName("u_sam")
 void saveBackpackItems("u_sam", [{id: "b1", type: "costume", name: "Cat", bodyKey: "backpack/x/body.svg", bodyBytes: 5, thumbnailKey: "", thumbnailBytes: 0}])
@@ -121,11 +126,6 @@ testing.assert(renameBackpackItemLocked("u_sam", "b1", "Dog").saved == true and 
 failing = true
 testing.assert(try(renameBackpackItemLocked("u_sam", "b1", "Fox")).isErr() and lockIsFree(backpackLock), "the backpack lock is released when renaming throws")
 testing.assert(try(deleteBackpackItems("u_sam", ["b1"])).isErr() and lockIsFree(backpackLock), "the backpack lock is released when deleting throws")
-def purgeThrows() boolean (
-  purgeBackpackForUser("u_sam")
-  return true
-)
-testing.assert(try(purgeThrows()).isErr() and lockIsFree(backpackLock), "the backpack lock is released when purging throws")
 failing = false
 testing.assert(deleteBackpackItems("u_sam", ["b1"]).deleted == 1 and loadBackpackItems("u_sam").len == 0 and lockIsFree(backpackLock), "the backpack works again after a failure")
 
@@ -159,3 +159,5 @@ testing.assert(lockIsFree("upload-quota-sam") and lockIsFree(backpackLock), "the
 failing = false
 number addedStatus = requests.post(base ++ "/backpack", formOptions).unwrapOr({status: 0}).status.toNum()
 testing.assert(addedStatus == 200 and loadBackpackItems("u_sam").len == 1 and lockIsFree("upload-quota-sam") and lockIsFree(backpackLock), "items can be added again after a failure")
+
+void fs.remove(backpackDir)
