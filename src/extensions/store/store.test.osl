@@ -21,6 +21,7 @@ import "./import.osl"
 import "./listing.osl"
 import "./manage.osl"
 import "./model.osl"
+import "./moderation.osl"
 import "./owner.osl"
 import "./responses.osl"
 import "./submit.osl"
@@ -69,6 +70,17 @@ def readExtensionRecord(string hash) object (
 
 def userIdForUsername(string username) string (
   return if username == "nobody" then "" else "u_" ++ username
+)
+
+def discoverUserIdentityOutcome(string name) object (
+  if name == "offline" (
+    return {id: "", outcome: "unavailable"}
+  )
+  return {id: userIdForUsername(name.toLower()), outcome: "found"}
+)
+
+def usernameForId(string id) string (
+  return id.trim(3, id.len)
 )
 
 def isGalleryExtensionUrl(string extensionUrl) boolean (
@@ -131,6 +143,8 @@ store.POST("/extensions/:id/show", handleShowExtension)
 store.GET("/me/extensions", handleMyExtensions)
 store.POST("/extension-reviews", requireExtensionReviewer, handleClaimExtensionReview)
 store.POST("/extension-reviews/:id", requireExtensionReviewer, handleDecideExtensionReview)
+store.GET("/admin/store/extensions", handleListStoreExtensionsAdmin)
+store.POST("/admin/store/extensions/:id/transfer", handleTransferExtension)
 store.POST("/admin/store/extensions", handleImportExtension)
 store.POST("/admin/store/extensions/:id/remove", handleRemoveExtension)
 store.POST("/admin/store/extensions/:id/restore", handleRestoreExtension)
@@ -458,5 +472,25 @@ testing.assert(extensionById("unused").status == "deleted", "restoring it after 
 
 mine.owner = "nobody"
 testing.assert(call("POST", "/admin/store/extensions", "mist", mine).httpStatus == 400, "an import needs a real owner")
+
+string transfer = "/admin/store/extensions/peerjs/transfer"
+object changeOwner = {owner: "MikeDev", currentOwner: "madman2"}
+void call("POST", "/extensions", "madman2", listingNamed("PeerJS", "peerjs", "1"))
+testing.assert(call("POST", transfer, "mist", changeOwner).httpStatus == 409, "a former owner's pending version can't publish after a transfer")
+void reviewNext("published", code)
+testing.assert(call("POST", transfer, "mist", {owner: "nobody", currentOwner: "madman2"}).httpStatus == 400 and call("POST", transfer, "mist", {owner: "offline", currentOwner: "madman2"}).httpStatus == 503, "unknown and unverifiable owners are refused")
+testing.assert(call("POST", transfer, "mist", {owner: "banned", currentOwner: "madman2"}).httpStatus == 400 and call("POST", transfer, "mist", {owner: "madman2", currentOwner: "madman2"}).httpStatus == 400, "a banned or unchanged owner is refused")
+void call("POST", "/extensions/peerjs/vote", "mikedev", {vote: true})
+void call("POST", "/extensions/peerjs/vote", "bob", {vote: true})
+object transferred = call("POST", transfer, "mist", changeOwner)
+testing.assert(transferred.httpStatus == 200 and transferred.extension.author == "mikedev" and transferred.extension.votes == 1 and transferred.extension.url == (extensionStoreURL ++ "peerjs/1/peerjs.js"), "transferring keeps the listing and other votes")
+testing.assert(call("POST", transfer, "mist", changeOwner).httpStatus == 409, "a stale dialog can't overwrite a transfer")
+testing.assert(call("PUT", "/extensions/peerjs", "madman2", details).httpStatus == 404 and call("PUT", "/extensions/peerjs", "mikedev", details).httpStatus == 200, "only the new owner can edit")
+testing.assert(call("GET", "/me/extensions", "madman2", {}).extensions.len == 0 and call("GET", "/me/extensions", "mikedev", {}).extensions[1].id == "peerjs", "the listing moves to the new owner")
+testing.assert(versionsOf("peerjs")[1].authorId == "u_madman2", "submission history stays with the submitter")
+purgeUserExtensions("u_madman2")
+testing.assert(extensionById("peerjs").authorId == "u_mikedev" and versionsOf("peerjs")[1].authorId == "" and call("GET", "/extensions/peerjs/1/peerjs.js", "", {}).httpStatus == 200, "deleting the original account anonymizes its version without hiding the listing")
+testing.assert(!json.stringify(extensionById("peerjs")).contains("madman2"), "the transferred listing keeps no personal details of the previous owner")
+testing.assert(call("POST", "/admin/store/extensions/dice/transfer", "mist", changeOwner).httpStatus == 404, "deleted listings can't be transferred")
 
 void fs.remove(extensionStoreDir)

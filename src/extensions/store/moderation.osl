@@ -1,0 +1,75 @@
+export {
+  handleListStoreExtensionsAdmin,
+  handleTransferExtension
+}
+
+def handleListStoreExtensionsAdmin(*serve.Context c) (
+  array stored = extensionDocs.all()
+  stored.sortBy("updated", "descending")
+  array listings = []
+  for i stored.len (
+    object extension = stored[i].assert(object)
+    if extension.status != "deleted" (
+      listings.append({id: extension["_id"], name: extension.name, blockId: extension.blockId, author: extension.author, status: extension.status})
+    )
+  )
+  c.json(200, {ok: true, extensions: listings})
+)
+
+def transferExtension(*serve.Context c, string expected, string owner, string ownerId) object (
+  string extensionId = c.param("id")
+  sync.lock(extensionLock(extensionId))
+  defer sync.unlock(extensionLock(extensionId))
+  object extension = extensionById(extensionId)
+  if extension.len == 0 or extension.status == "deleted" or (extension.removedStatus ?? "") == "deleted" (
+    c.notFound("extension not found")
+    return {}
+  )
+  string previous = extension.author.toStr()
+  if normalizeUsername(previous) != normalizeUsername(expected) (
+    c.json(409, {ok: false, error: "The owner changed. Refresh the page before transferring this extension."})
+    return {}
+  )
+  if extension.authorId == ownerId (
+    c.badRequest("That account already owns this extension.")
+    return {}
+  )
+  if versionInReview(extensionId) (
+    c.json(409, {ok: false, code: "in_review", error: "Wait for the current version to finish review before transferring ownership."})
+    return {}
+  )
+  void extensionVoteDocs.deleteOne({_id: extensionId ++ ":" ++ ownerId})
+  extension.votes = extensionVoteDocs.where("extensionId", "==", extensionId).count().unwrap()
+  extension.author = owner
+  extension.authorId = ownerId
+  if !putDocument(extensionDocs, extensionId, extension) (
+    c.internalError("could not save the extension")
+    return {}
+  )
+  return extension
+)
+
+def handleTransferExtension(*serve.Context c) (
+  object body = requestJSON(c)
+  string requested = listingText(body, "owner")
+  string expected = listingText(body, "currentOwner")
+  if !isSafePathPart(requested) or requested.len > 100 or expected == "" (
+    c.badRequest("Enter the new owner's Rotur username and the current owner.")
+    return
+  )
+  object identity = discoverUserIdentityOutcome(requested)
+  if identity.outcome == "unavailable" (
+    c.json(503, {ok: false, error: "Rotur couldn't verify this account. Try again soon."})
+    return
+  )
+  string ownerId = identity.id.toStr()
+  string owner = if ownerId == "" then "" else usernameForId(ownerId)
+  if normalizeUsername(owner) != normalizeUsername(requested) or (identity.accountType ?? "") == "org" or isBannedUser(owner) (
+    c.badRequest("Choose an active Rotur user.")
+    return
+  )
+  object extension = transferExtension(c, expected, owner, ownerId)
+  if extension.len > 0 (
+    c.json(200, {ok: true, extension: extensionResponse(extension, contextString(c, "userId"))})
+  )
+)

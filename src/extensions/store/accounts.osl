@@ -11,7 +11,10 @@ def renameAuthorIn(*db.Collection documents, string userId, string newName) (
     sync.lock(extensionLock(extensionId))
     object document = documents.findById(documentId).unwrap() ?? {}
     if document.len > 0 and document.authorId.toStr() == userId (
-      document.author = newName
+      document.author = if newName == "" then "Deleted User" else newName
+      if newName == "" (
+        document.authorId = ""
+      )
       void putDocument(documents, documentId, document)
     )
     sync.unlock(extensionLock(extensionId))
@@ -30,7 +33,10 @@ def purgeUserVotes(string userId) (
   array votes = extensionVoteDocs.where("userId", "==", userId).all()
   for i votes.len (
     object vote = votes[i].assert(object)
-    saveVote(vote.extensionId.toStr(), userId, false)
+    string extensionId = vote.extensionId.toStr()
+    sync.lock(extensionLock(extensionId))
+    saveVote(extensionId, userId, false)
+    sync.unlock(extensionLock(extensionId))
   )
 )
 
@@ -39,19 +45,17 @@ def purgeUserExtensions(string userId) (
     return
   )
   purgeUserVotes(userId)
+  renameAuthorIn(extensionVersionDocs, userId, "")
   array owned = extensionDocs.where("authorId", "==", userId).all()
   for i owned.len (
     string extensionId = owned[i].assert(object)["_id"].toStr()
     sync.lock(extensionLock(extensionId))
     object extension = extensionById(extensionId)
-    withdrawPendingVersions(extensionId)
-    array versions = versionsOf(extensionId)
-    for j versions.len (
-      object entry = versions[j].assert(object)
-      entry.author = "Deleted User"
-      entry.authorId = ""
-      void putDocument(extensionVersionDocs, entry["_id"].toStr(), entry)
+    if extension.len == 0 or extension.authorId != userId (
+      sync.unlock(extensionLock(extensionId))
+      continue
     )
+    withdrawPendingVersions(extensionId)
     string hidden = if extension.version.toStr() == "" then "withdrawn" else "unlisted"
     if extension.status.toStr() == "removed" (
       extension.removedStatus = if (extension.removedStatus ?? "").toStr() == "deleted" then "deleted" else hidden
