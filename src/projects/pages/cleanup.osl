@@ -1,0 +1,160 @@
+export {
+  removeProjectStorageKeyIfOrphaned,
+  retryStorageCleanup
+}
+
+string unfinishedStorageCleanupFile = "data/unfinished-storage-cleanup.json"
+
+def recordUsesKey(object record, string key, boolean workspace) boolean (
+  if workspace (
+    return projectWorkspaceKeys(record).contains(key)
+  )
+  return (record.jsonKey ?? "").toStr() == key
+)
+
+def projectsUsingKey(string directory, string key, string excludedId, boolean workspace) object (
+  object records = recordsIn(directory)
+  if !records.ok (
+    return {used: false, unreadable: directory}
+  )
+  array files = records.files.assert(array)
+  for i files.len (
+    string path = directory ++ files[i].toStr()
+    if path.endsWith(".json") (
+      auto loaded = readFile(path)
+      if unreadableRecord(loaded, path) (
+        return {used: false, unreadable: path}
+      )
+      if loaded.ok (
+        object project = loaded.data.assert(object)
+        if project.id.toStr() != excludedId and recordUsesKey(project, key, workspace) (
+          return {used: true, unreadable: ""}
+        )
+      )
+    )
+  )
+  return {used: false, unreadable: ""}
+)
+
+def releasesUsingKey(string key) object (
+  auto found = releaseDocs.where("jsonKey", "==", key).limit(1).all()
+  if found.isErr() (
+    return {used: false, unreadable: "the releases"}
+  )
+  return {used: found.unwrap().len > 0, unreadable: ""}
+)
+
+def evidenceUsingKey(string key) object (
+  object records = recordsIn(reportEvidenceDir)
+  if !records.ok (
+    return {used: false, unreadable: reportEvidenceDir}
+  )
+  array ids = records.files.assert(array)
+  for i ids.len (
+    string path = reportEvidenceDir ++ ids[i].toStr() ++ "/meta.json"
+    auto loaded = readFile(path)
+    if unreadableRecord(loaded, path) (
+      return {used: false, unreadable: path}
+    )
+    if loaded.ok (
+      object evidence = loaded.data.assert(object)
+      if typeof(evidence.evidenceJsonKey) != "string" (
+        return {used: false, unreadable: path}
+      )
+      if evidence.evidenceJsonKey == key (
+        return {used: true, unreadable: ""}
+      )
+    )
+  )
+  return {used: false, unreadable: ""}
+)
+
+def storageKeyUse(string key, string excludedId, boolean workspace) object (
+  array directories = [projectsDir, trashDir, projectsDir]
+  for i directories.len (
+    object use = projectsUsingKey(directories[i].toStr(), key, excludedId, workspace)
+    if use.used == true or use.unreadable != "" (
+      return use
+    )
+  )
+  if workspace (
+    return {used: false, unreadable: ""}
+  )
+  object released = releasesUsingKey(key)
+  if released.used == true or released.unreadable != "" (
+    return released
+  )
+  return evidenceUsingKey(key)
+)
+
+def unfinishedStorageCleanup() object (
+  auto loaded = readFile(unfinishedStorageCleanupFile)
+  if !loaded.ok (
+    return {ok: storagefs.Missing(unfinishedStorageCleanupFile), keys: {}}
+  )
+  return {ok: true, keys: (loaded.data.assert(object).keys ?? {}).assertElse(object, {})}
+)
+
+def cleanUpStorageKeyLater(string key, boolean workspace) (
+  sync.lock("unfinished-storage-cleanup")
+  defer sync.unlock("unfinished-storage-cleanup")
+  object unfinished = unfinishedStorageCleanup()
+  object keys = unfinished.keys.assert(object)
+  if keys.contains(key) (
+    return
+  )
+  keys[key] = workspace
+  if !unfinished.ok or !writeFile(unfinishedStorageCleanupFile, {keys: keys}) (
+    log "WARNING: could not note that " ++ key ++ " still needs checking"
+  )
+)
+
+def finishStorageCleanup(string key) (
+  sync.lock("unfinished-storage-cleanup")
+  defer sync.unlock("unfinished-storage-cleanup")
+  object keys = unfinishedStorageCleanup().keys.assert(object)
+  if !keys.contains(key) (
+    return
+  )
+  keys.delete(key)
+  if keys.len == 0 (
+    void fs.remove(unfinishedStorageCleanupFile)
+  ) else (
+    void writeFile(unfinishedStorageCleanupFile, {keys: keys})
+  )
+)
+
+def cleanUpStorageKey(string key, string excludedId, boolean workspace) string (
+  if !claimStorageKey(key, workspace) (
+    return "held"
+  )
+  defer finishLeavingAssets([key])
+  object use = try(storageKeyUse(key, excludedId, workspace)).unwrapOr({used: false, unreadable: "a stored record"})
+  if use.unreadable != "" (
+    log "WARNING: kept " ++ key ++ " because " ++ use.unreadable.toStr() ++ " could not be read"
+    cleanUpStorageKeyLater(key, workspace)
+    return "unknown"
+  )
+  if use.used != true and !r2Remove(key) (
+    log "WARNING: could not remove " ++ key ++ ", so it will be tried again"
+    cleanUpStorageKeyLater(key, workspace)
+    return "failed"
+  )
+  finishStorageCleanup(key)
+  return "done"
+)
+
+def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
+  return key == "" or !isSafeBlobKey(key) or cleanUpStorageKey(key, excludedId, workspace) == "done"
+)
+
+def retryStorageCleanup() (
+  object keys = unfinishedStorageCleanup().keys.assert(object)
+  object blocked = {}
+  for key of keys (
+    string kind = keys[key].toStr()
+    if !blocked.contains(kind) and cleanUpStorageKey(key, "", keys[key] == true) == "unknown" (
+      blocked[kind] = true
+    )
+  )
+)

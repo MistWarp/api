@@ -2,7 +2,6 @@ export {
   cleanupReplacedProjectStorage,
   ensureProjectJsonSnapshot,
   ensureProjectWorkspaceSnapshots,
-  removeProjectStorageKeyIfOrphaned,
   sweepStagedProjects
 }
 
@@ -23,63 +22,6 @@ def stageProjectJson(object project, string gzipPath) boolean (
   if !fs.rename(tmpPath, path).isOk() (
     void fs.remove(tmpPath)
     return false
-  )
-  return true
-)
-
-def projectReferencesWorkspaceKey(object project, string key) boolean (
-  array keys = projectWorkspaceKeys(project)
-  return keys.contains(key)
-)
-
-def projectStorageKeyUsedByAnotherProject(string key, string excludedId, boolean workspace) boolean (
-  if key == "" (
-    return false
-  )
-  array directories = [projectsDir, trashDir, projectsDir]
-  for d directories.len (
-    string directory = directories[d].toStr()
-    array files = fs.readDir(directory).unwrapOr([])
-    for i files.len (
-      auto loaded = readFile(directory ++ files[i].toStr())
-      if loaded.ok (
-        object candidate = loaded.data.assert(object)
-        if candidate.id.toStr() != excludedId (
-          if workspace and projectReferencesWorkspaceKey(candidate, key) (
-            return true
-          )
-          if !workspace and candidate.jsonKey.toStr() == key (
-            return true
-          )
-        )
-      )
-    )
-  )
-  if !workspace and releaseDocs.where("jsonKey", "==", key).limit(1).all().len > 0 (
-    return true
-  )
-  if !workspace (
-    array evidenceIds = fs.readDir(reportEvidenceDir).unwrapOr([])
-    for i evidenceIds.len (
-      object evidence = loadEvidenceMeta(evidenceIds[i].toStr())
-      if (evidence.evidenceJsonKey ?? "").toStr() == key (
-        return true
-      )
-    )
-  )
-  return false
-)
-
-def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) boolean (
-  if key == "" (
-    return true
-  )
-  if !claimStorageKey(key, workspace) (
-    return false
-  )
-  defer finishLeavingAssets([key])
-  if !projectStorageKeyUsedByAnotherProject(key, excludedId, workspace) (
-    r2Remove(key)
   )
   return true
 )

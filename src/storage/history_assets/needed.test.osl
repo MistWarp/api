@@ -11,6 +11,7 @@ import "go:mistwarp.local/storagefs"
 import "../blobs/addressing.osl"
 import "../player_sounds/policy.osl"
 import "./holds.osl"
+import "./records.osl"
 import "./needed.osl"
 
 string work = "/tmp/mistwarp-needed-test-" ++ timestamp.toStr() ++ "/"
@@ -49,7 +50,14 @@ def localBlobPath(string key) string (
 def assetObjectKey(string name) string (
   return "assets/" ++ name
 )
+boolean removable = true
+def isSafeBlobKey(string key) boolean (
+  return key != "assets/unsafe"
+)
 def r2Remove(string key) boolean (
+  if !removable (
+    return false
+  )
   removed.append(key.replace("assets/", ""))
   return true
 )
@@ -100,9 +108,9 @@ def deletedFrom(array candidates, array leavingIds) array (
 )
 
 void writeFile(projectsDir ++ "p1.json", {id: "p1", assets: ["live.svg"], historyAssets: ["past.svg", "live.svg"], jsonKey: "project-json/a.json.gz", workspaceKey: "project-workspaces/a.assets.mwp"})
-void writeFile(trashDir ++ "p2.json", {id: "p2", assets: ["trash.svg"], historyAssets: ["trash-past.svg"]})
+void writeFile(trashDir ++ "p2.json", {id: "p2", jsonKey: "trash", assets: ["trash.svg"], historyAssets: ["trash-past.svg"]})
 void fs.mkdir(reportEvidenceDir ++ "p3", {recursive: true})
-void writeFile(reportEvidenceDir ++ "p3/meta.json", {id: "p3", assets: ["evidence.svg"]})
+void writeFile(reportEvidenceDir ++ "p3/meta.json", {id: "p3", jsonKey: "evidence", assets: ["evidence.svg"]})
 void releaseDocs.insertOne({_id: "p1:r1", projectId: "p1", jsonKey: "", assets: ["release.svg"]})
 void fs.writeFile(releasesDir ++ "p1-r0.json", "{\"targets\":[{\"costumes\":[{\"md5ext\":\"cd21514d0531fdffb22204e0ec5ed84a.svg\"}],\"sounds\":[]}]}")
 void releaseDocs.insertOne({_id: "p1:r0", projectId: "p1", jsonKey: ""})
@@ -124,13 +132,38 @@ releaseAssetHold(hold)
 testing.equal(deletedFrom(["another.svg"], []), ["another.svg", "unused.svg"], "the next cleanup deletes it once the save has finished")
 testing.assert(!fs.exists(cleanupFile), "nothing is left to look at again")
 
+removable = false
+testing.equal(deletedFrom(["unused.svg", "unsafe"], []), [], "a file that can't be removed stays")
+testing.equal(readFile(cleanupFile).data.assets, ["unused.svg"], "and is remembered")
+removable = true
+removed = []
+retryAssetCleanup()
+testing.assert(removed == ["unused.svg"] and !fs.exists(cleanupFile), "a retry removes it")
+
+array places = [projectsDir ++ "q.json", trashDir ++ "q.json", reportEvidenceDir ++ "q/meta.json"]
+array damaged = ["{}", "{\"id\":\"q\",\"assets\":[]}", "{\"id\":\"q\"}", "{\"id\":\"q\",\"jsonKey\":\"q\",\"assets\":null}", "{\"id\":\"q\",\"jsonKey\":\"q\",\"assets\":\"unused.svg\"}", "{\"id\":\"q\",\"jsonKey\":\"q\",\"assets\":{\"0\":\"unused.svg\"}}", "{\"id\":\"q\",\"jsonKey\":\"q\",\"assets\":[],\"workspaceKey\":\"b.assets.mwp\",\"historyAssets\":null}"]
+void fs.mkdir(reportEvidenceDir ++ "q")
+for p places.len (
+  for d damaged.len (
+    void fs.writeFile(places[p].toStr(), damaged[d].toStr())
+    testing.equal(deletedFrom(["unused.svg"], []), [], places[p].toStr() ++ " reading " ++ damaged[d].toStr() ++ " deletes nothing")
+  )
+  void fs.remove(places[p].toStr())
+)
+void releaseDocs.insertOne({_id: "p1:r3", projectId: "p1", assets: {"0": "unused.svg"}})
+testing.equal(deletedFrom(["unused.svg"], []), [], "a release with damaged files deletes nothing")
+void releaseDocs.deleteOne({_id: "p1:r3"})
+void fs.rename(trashDir, work ++ "moved")
+testing.equal(deletedFrom(["unused.svg"], []), [], "a missing folder is not an empty one")
+void fs.rename(work ++ "moved", trashDir)
+
 void fs.writeFile(projectsDir ++ "broken.json", "not json")
 testing.equal(deletedFrom(["unused.svg"], []), [], "an unreadable project deletes nothing")
 testing.equal(readFile(cleanupFile).data.assets, ["unused.svg"], "the file waits for a check that can finish")
 void fs.remove(projectsDir ++ "broken.json")
 testing.equal(deletedFrom(["another.svg"], []), ["another.svg", "unused.svg"], "and goes once every record can be read")
 
-void writeFile(projectsDir ++ "p4.json", {id: "p4", assets: [], workspaceKey: "project-workspaces/b.assets.mwp"})
+void writeFile(projectsDir ++ "p4.json", {id: "p4", jsonKey: "past", assets: [], workspaceKey: "project-workspaces/b.assets.mwp"})
 testing.equal(deletedFrom(["unused.svg"], []), [], "a history whose files are not recorded deletes nothing")
 void fs.remove(projectsDir ++ "p4.json")
 void fs.writeFile(trashDir ++ "broken.json", "not json")
@@ -140,6 +173,9 @@ void fs.mkdir(reportEvidenceDir ++ "p5", {recursive: true})
 void fs.writeFile(reportEvidenceDir ++ "p5/meta.json", "not json")
 testing.equal(deletedFrom(["unused.svg"], []), [], "unreadable evidence deletes nothing")
 void fs.remove(reportEvidenceDir ++ "p5")
+void fs.writeFile(reportEvidenceDir ++ "p6", "not a folder")
+testing.equal(deletedFrom(["unused.svg"], []), [], "evidence that can't be looked up deletes nothing")
+void fs.remove(reportEvidenceDir ++ "p6")
 r2Local = false
 void releaseDocs.insertOne({_id: "p1:r2", projectId: "p1", jsonKey: "project-json/x.json.gz"})
 testing.equal(deletedFrom(["unused.svg"], []), [], "a release that cannot be read deletes nothing")
@@ -160,7 +196,7 @@ playerCopies = {"song": "copy"}
 testing.equal(deletedFrom(["song.wav"], []), ["copy.ogg", "song.wav"], "a sound takes its player copy with it")
 testing.equal(playerCopies.len, 0, "and the copy is forgotten")
 playerCopies = {"past": "copy"}
-void writeFile(projectsDir ++ "p6.json", {id: "p6", assets: [], historyAssets: ["past.wav"]})
+void writeFile(projectsDir ++ "p6.json", {id: "p6", jsonKey: "sound", assets: [], historyAssets: ["past.wav"]})
 testing.equal(deletedFrom(["past.wav"], []), [], "a sound only a history needs keeps its copy")
 
 sync.lock("asset-references")

@@ -1,0 +1,192 @@
+import "std:testing"
+import "std:db"
+import "std:fs"
+import "std:json"
+import "std:sync"
+import "std:thread"
+import "go:mistwarp.local/storagefs"
+import "../../storage/blobs/addressing.osl"
+import "../../storage/history_assets/records.osl"
+import "../../storage/history_assets/holds.osl"
+import "./cleanup.osl"
+
+string work = "/tmp/mistwarp-cleanup-test-" ++ timestamp.toStr() ++ "/"
+string projectsDir = work ++ "projects/"
+string trashDir = work ++ "trash/"
+string reportEvidenceDir = work ++ "evidence/"
+unfinishedStorageCleanupFile = work ++ "unfinished.json"
+array folders = [projectsDir, trashDir, reportEvidenceDir]
+for i folders.len (
+  void fs.mkdir(folders[i].toStr(), {recursive: true})
+)
+*db.DB testDb = db.open(work ++ "community.db")
+*db.Collection releaseDocs = testDb.collection("releases")
+
+object stored = {}
+boolean removable = true
+def isSafeBlobKey(string key) boolean (
+  return key != "unsafe"
+)
+def r2Remove(string key) boolean (
+  if !removable (
+    return false
+  )
+  stored.delete(key)
+  return true
+)
+def randomString(number length) string (
+  return "r"
+)
+def readFile(string path) object (
+  if !fs.exists(path) (
+    return {ok: false}
+  )
+  auto parsed = json.parse(fs.readFile(path).unwrapOr(""), {type: "object"})
+  return if parsed.isErr() then {ok: false} else {ok: true, data: parsed.unwrap()}
+)
+def writeFile(string path, object data) boolean (
+  return fs.writeFile(path, json.stringify(data)).isOk()
+)
+def loadProject(string id) object (
+  auto res = readFile(projectsDir ++ id ++ ".json")
+  return if res.ok then {ok: true, project: res.data} else {ok: false}
+)
+
+string projectKey = "project-json/shared"
+string historyKey = "project-workspaces/shared"
+def storeFiles() (
+  stored = {}
+  stored[projectKey] = true
+  stored[historyKey] = true
+)
+def cleanUp() boolean (
+  boolean project = removeProjectStorageKeyIfOrphaned(projectKey, "leaving", false)
+  boolean history = removeProjectStorageKeyIfOrphaned(historyKey, "leaving", true)
+  return project and history
+)
+def waiting() array (
+  return (readFile(unfinishedStorageCleanupFile).data ?? {keys: {}}).assert(object).keys.assert(object).getKeys()
+)
+def keptForLater() boolean (
+  storeFiles()
+  boolean finished = cleanUp()
+  return !finished and stored.len == 2 and waiting().len == 2
+)
+def goesOnRetry() boolean (
+  retryStorageCleanup()
+  return stored.len == 0 and storagefs.Missing(unfinishedStorageCleanupFile)
+)
+def record(string id) object (
+  return {id: id, assets: [], jsonKey: projectKey, workspaceKey: historyKey}
+)
+
+def damagedField(string field, any value) string (
+  object project = record("other")
+  project[field] = value
+  return json.stringify(project)
+)
+
+void writeFile(projectsDir ++ "leaving.json", record("leaving"))
+storeFiles()
+testing.assert(cleanUp() and stored.len == 0 and waiting().len == 0, "files nothing else uses are removed")
+void fs.writeFile(projectsDir ++ "other.json", "null")
+testing.assert(keptForLater(), "files wait for a damaged record")
+void fs.remove(projectsDir ++ "other.json")
+retryStorageCleanup()
+testing.assert(stored.len == 2 and waiting().len == 0, "a retry keeps files the project turned out to need")
+void fs.remove(projectsDir ++ "leaving.json")
+
+array damaged = ["null", "", "{\"id\": \"other\", \"jsonKey\"", "{}", damagedField("id", null), damagedField("assets", null), damagedField("assets", {}), damagedField("jsonKey", {}), damagedField("jsonKey", null), damagedField("workspaceKey", []), damagedField("workspaceLayers", {}), damagedField("historyAssets", "one.svg"), damagedField("workspaceKey", "project-workspaces/shared.assets.mwp")]
+array recordFolders = [projectsDir, trashDir]
+for f recordFolders.len (
+  string folder = recordFolders[f].toStr()
+  string path = folder ++ "other.json"
+  void writeFile(path, record("other"))
+  storeFiles()
+  testing.assert(cleanUp() and stored.len == 2 and waiting().len == 0, "files used by a record in " ++ folder ++ " stay")
+  for d damaged.len (
+    void fs.writeFile(path, damaged[d].toStr())
+    testing.assert(keptForLater(), "files stay while a record in " ++ folder ++ " reads " ++ damaged[d].toStr())
+    retryStorageCleanup()
+    testing.assert(stored.len == 2 and waiting().len == 2, "a retry keeps them while it is still unreadable")
+  )
+  void writeFile(path, record("other"))
+  retryStorageCleanup()
+  testing.assert(stored.len == 2 and waiting().len == 0, "a repaired record that uses the files keeps them")
+  void fs.writeFile(path, "null")
+  testing.assert(keptForLater(), "files wait again")
+  void fs.remove(path)
+  testing.assert(goesOnRetry(), "unused files leave once every record can be read")
+)
+
+for i folders.len (
+  string folder = work ++ ["projects", "trash", "evidence"][i].toStr()
+  void fs.remove(folder)
+  storeFiles()
+  testing.assert(!cleanUp() and stored[projectKey] == true, "a missing folder is not an empty one")
+  void fs.writeFile(folder, "not a folder")
+  storeFiles()
+  boolean finished = cleanUp()
+  testing.assert(!finished and stored[projectKey] == true and waiting().contains(projectKey), "project files stay while " ++ folder ++ " can't be listed")
+  testing.assert(folder ++ "/" == reportEvidenceDir or stored[historyKey] == true, "and so do histories")
+  void fs.remove(folder)
+  void fs.mkdir(folder)
+  testing.assert(goesOnRetry(), "and leave once it can")
+)
+
+string evidence = reportEvidenceDir ++ "reported/"
+void fs.mkdir(evidence)
+storeFiles()
+testing.assert(cleanUp() and stored.len == 0, "an unfinished evidence folder doesn't stop cleanup")
+array damagedEvidence = ["null", "{}", "{\"id\": \"reported\", \"assets\": [], \"jsonKey\": \"new\"}", "{\"id\": \"reported\", \"assets\": [], \"jsonKey\": \"new\", \"evidenceJsonKey\": []}"]
+for i damagedEvidence.len (
+  void fs.writeFile(evidence ++ "meta.json", damagedEvidence[i].toStr())
+  storeFiles()
+  testing.assert(!cleanUp() and stored[projectKey] == true, "project files stay while report evidence reads " ++ damagedEvidence[i].toStr())
+)
+for i 12 (
+  stored[historyKey] = true
+  cleanUpStorageKeyLater(historyKey, true)
+  retryStorageCleanup()
+  testing.assert(stored[projectKey] == true and !stored.contains(historyKey) and waiting() == [projectKey], "a retry still removes histories, which evidence never needs")
+)
+void writeFile(evidence ++ "meta.json", {id: "reported", assets: [], jsonKey: "new", evidenceJsonKey: projectKey})
+retryStorageCleanup()
+testing.assert(stored[projectKey] == true and waiting().len == 0, "report evidence keeps its project file")
+void fs.remove(evidence ++ "meta.json")
+
+void releaseDocs.insertOne({_id: "release", jsonKey: projectKey})
+testing.assert(cleanUp() and stored[projectKey] == true, "a release keeps its project file")
+void releaseDocs.deleteOne({_id: "release"})
+void testDb.exec("ALTER TABLE coll_releases RENAME TO away").unwrap()
+testing.assert(!cleanUp() and stored[projectKey] == true and waiting().len == 1, "project files stay while the releases can't be read")
+void testDb.exec("ALTER TABLE away RENAME TO coll_releases").unwrap()
+testing.assert(goesOnRetry(), "and leave once they can")
+
+removable = false
+testing.assert(keptForLater(), "files that can't be removed are remembered")
+retryStorageCleanup()
+testing.assert(waiting().len == 2, "and stay remembered")
+removable = true
+testing.assert(goesOnRetry(), "until they are removed")
+removable = false
+testing.assert(removeProjectStorageKeyIfOrphaned("unsafe", "", false) and waiting().len == 0, "a name that can't be a stored file is not remembered")
+removable = true
+
+void fs.writeFile(projectsDir ++ "other.json", "null")
+testing.assert(keptForLater(), "files wait for a damaged record")
+void fs.remove(projectsDir ++ "other.json")
+holdAssets("saving", [projectKey])
+retryStorageCleanup()
+testing.assert(stored.len == 1 and stored[projectKey] == true and waiting().len == 1, "a retry leaves a file that is being saved and carries on")
+void writeFile(projectsDir ++ "other.json", record("other"))
+releaseAssetHold("saving")
+testing.assert(stored[projectKey] == true and waiting().len == 0, "and it stays once the save uses it")
+
+void fs.writeFile(projectsDir ++ "other.json", "null")
+void fs.writeFile(unfinishedStorageCleanupFile, "null")
+storeFiles()
+testing.assert(!cleanUp() and stored.len == 2 and fs.readFile(unfinishedStorageCleanupFile).unwrapOr("") == "null", "files stay and a damaged list is left alone")
+
+testDb.close()
+void fs.remove(work)

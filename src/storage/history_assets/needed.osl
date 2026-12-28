@@ -1,6 +1,7 @@
 export {
   deleteUnusedAssets,
-  releaseAssets
+  releaseAssets,
+  retryAssetCleanup
 }
 
 string unfinishedAssetCleanupFile = "data/unfinished-asset-cleanup.json"
@@ -9,14 +10,6 @@ def addNeededAssets(object used, array names) (
   for i names.len (
     used[names[i].toStr()] = true
   )
-)
-
-def recordsIn(string directory) object (
-  auto listed = fs.readDir(directory)
-  if listed.isErr() (
-    return {ok: storagefs.Missing(directory), files: []}
-  )
-  return {ok: true, files: listed.unwrap()}
 )
 
 def addProjectAssets(object used, string directory, array leavingIds, object seen) string (
@@ -29,17 +22,13 @@ def addProjectAssets(object used, string directory, array leavingIds, object see
     string path = directory ++ files[i].toStr()
     if path.endsWith(".json") and !seen.contains(path) (
       auto loaded = readFile(path)
-      if !loaded.ok (
-        if fs.exists(path) (
-          return path
-        )
-      ) else (
+      if unreadableRecord(loaded, path) (
+        return path
+      )
+      if loaded.ok (
         seen[path] = true
         object project = loaded.data.assert(object)
         if directory != trashDir or !leavingIds.contains(project.id.toStr()) (
-          if usesReferencedHistory(project) and !project.contains("historyAssets") (
-            return path
-          )
           addNeededAssets(used, projectStoredAssets(project))
         )
       )
@@ -57,10 +46,11 @@ def addEvidenceAssets(object used) string (
   for i ids.len (
     string path = reportEvidenceDir ++ ids[i].toStr() ++ "/meta.json"
     auto loaded = readFile(path)
-    if loaded.ok (
-      addNeededAssets(used, (loaded.data.assert(object).assets ?? []).assertElse(array, []))
-    ) else if fs.exists(path) (
+    if unreadableRecord(loaded, path) (
       return path
+    )
+    if loaded.ok (
+      addNeededAssets(used, loaded.data.assert(object).assets.assert(array))
     )
   )
   return ""
@@ -74,6 +64,9 @@ def readReleaseAssets(object release) object (
   )
   if fs.exists(path) (
     return nativeResult(projectdigest.AssetNamesJSON(path))
+  )
+  if !storagefs.Missing(path) (
+    return {ok: false}
   )
   if key == "" or r2Local (
     return {ok: true}
@@ -93,7 +86,7 @@ def readReleaseAssets(object release) object (
 
 def releaseAssets(object release) object (
   if release.contains("assets") and release.assets != null (
-    return {ok: true, assets: release.assets.assertElse(array, [])}
+    return {ok: typeof(release.assets) == "array", assets: release.assets.assertElse(array, [])}
   )
   object read = readReleaseAssets(release)
   if read.ok == true and read.contains("assets") (
@@ -212,10 +205,22 @@ def deleteUnusedAssets(array candidates, array leavingIds) (
     cleanUpLater(removable)
     return
   )
+  array remaining = []
   for i removable.len (
-    r2Remove(assetObjectKey(removable[i].toStr()))
+    string key = assetObjectKey(removable[i].toStr())
+    if !r2Remove(key) and isSafeBlobKey(key) (
+      remaining.append(removable[i])
+    )
+  )
+  if remaining.len > 0 (
+    log "WARNING: could not remove " ++ remaining.len.toStr() ++ " unused assets, so they will be tried again"
+    cleanUpLater(remaining)
   )
   if copies.len > 0 (
     forgetPlayerSounds(removable)
   )
+)
+
+def retryAssetCleanup() (
+  deleteUnusedAssets(unfinishedAssetCleanup(), [])
 )

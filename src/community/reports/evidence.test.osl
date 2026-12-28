@@ -6,11 +6,11 @@ import "std:sync"
 
 string testDir = "/tmp/mistwarp-evidence-test-" ++ timestamp.toStr() ++ "/"
 string reportEvidenceDir = testDir ++ "report-evidence/"
+string reportsFile = testDir ++ "reports.json"
 string appURL = "http://test"
 void fs.mkdir(testDir, {recursive: true})
 
 object projects = {}
-array reports = []
 array removedKeys = []
 array cleanups = []
 boolean loadThrows = false
@@ -45,7 +45,8 @@ def readFile(string path) object (
   if !fs.exists(path) (
     return {ok: false}
   )
-  return {ok: true, data: json.parse(fs.readFile(path).unwrapOr("{}"), {type: "object"}).unwrap()}
+  auto parsed = json.parse(fs.readFile(path).unwrapOr(""), {type: "object"})
+  return if parsed.isErr() then {ok: false} else {ok: true, data: parsed.unwrap()}
 )
 
 def writeFile(string path, object data) boolean (
@@ -80,8 +81,14 @@ def thumbnailPath(string id) string (
   return testDir ++ id ++ ".png"
 )
 
-def loadReports() array (
-  return reports
+def paginate(array items, number offset, number limit) array (
+  return items
+)
+def normalizeUsername(string name) string (
+  return name
+)
+def setReport(boolean resolved) (
+  void writeFile(reportsFile, {reports: [{type: "project", target: "p1", resolved: resolved}]})
 )
 
 def removeProjectStorageKeyIfOrphaned(string key, string excludedId, boolean workspace) (
@@ -92,10 +99,12 @@ def deleteUnusedAssets(array assets, array leavingIds) (
   cleanups.append({assets: assets, leavingIds: leavingIds})
 )
 
+import "./ai_cases.osl"
+import "./storage.osl"
 import "./evidence.osl"
 
 projects.p1 = {id: "p1", title: "Before", jsonKey: "project-json/one", assets: ["one.svg"], viewKey: "live", bannedViewKey: "banned"}
-reports = [{type: "project", target: "p1", resolved: false}]
+setReport(false)
 void fs.writeFile(thumbnailPath("p1"), "picture")
 snapshotProjectEvidence("p1")
 object kept = loadEvidenceMeta("p1")
@@ -109,7 +118,16 @@ testing.assert(loadEvidenceMeta("p1").title == "Before" and loadEvidenceMeta("p1
 
 maybeClearProjectEvidence("p1")
 testing.assert(loadEvidenceMeta("p1").len > 0 and removedKeys.len == 0, "the copy stays while a report is open")
-reports = [{type: "project", target: "p1", resolved: true}]
+array damaged = ["null", "", "{}", "{\"reports\": null}", "{\"reports\": {}}", "{\"reports\": [null]}"]
+for i damaged.len (
+  void fs.writeFile(reportsFile, damaged[i].toStr())
+  maybeClearProjectEvidence("p1")
+  testing.assert(loadEvidenceMeta("p1").len > 0, "the copy stays when the reports read " ++ damaged[i].toStr())
+)
+void fs.remove(reportsFile)
+maybeClearProjectEvidence("p1")
+testing.assert(loadEvidenceMeta("p1").len > 0, "the copy stays when the reports are gone")
+setReport(true)
 maybeClearProjectEvidence("p1")
 testing.assert(!fs.exists(reportEvidenceDir ++ "p1") and removedKeys == ["project-json/one"], "the last resolved report removes the copy")
 testing.assert(cleanups.len == 1 and cleanups[1].assert(object).assets == ["one.svg"] and cleanups[1].assert(object).leavingIds.len == 0, "its files are only removed if no project still uses them, the reported one included")
