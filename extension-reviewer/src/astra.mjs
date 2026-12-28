@@ -37,7 +37,9 @@ export const reviewWithAstra = async ({system, prompt, schema, effort}, execute 
         await writeFile(join(cwd, 'schema.json'), JSON.stringify(schema));
         const {stdout} = await execute(['-a', 'never', 'exec', '--model', MODEL, '--effort', effort,
             '--ephemeral', '--ignore-user-config', '--ignore-rules', '--no-read-memories', '--no-subagents',
-            '--skip-git-repo-check', '--sandbox', 'read-only', '--web-search', 'disabled',
+            '--skip-git-repo-check', '-c', 'default_permissions="review"',
+            '-c', 'permissions.review.filesystem={":workspace_roots"="read"}',
+            '-c', 'permissions.review.network.enabled=false', '--web-search', 'disabled',
             ...disabled.flatMap(name => ['--disable', name]),
             '-c', 'forced_login_method="chatgpt"', '-c', 'history.persistence="none"',
             '-c', 'project_doc_max_bytes=0', '-c', 'model_instructions_file=' + JSON.stringify(instructions),

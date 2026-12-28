@@ -85,7 +85,7 @@ test('Codex receives isolated stdin and schema, requires ChatGPT, rejects tool a
         if (args[0] === 'login') return {stdout: '', stderr: 'Logged in using ChatGPT\n'};
         assert.equal(input, request.prompt);
         assert.ok(!args.join(' ').includes(input));
-        for (const arg of ['gpt-6.3-astra', 'never', 'read-only', '--ephemeral', '--ignore-user-config', 'shell_tool',
+        for (const arg of ['gpt-6.3-astra', 'never', 'permissions.review.filesystem={":workspace_roots"="read"}', 'permissions.review.network.enabled=false', '--ephemeral', '--ignore-user-config', 'shell_tool',
             '--no-subagents', '--web-search', 'disabled', 'forced_login_method="chatgpt"']) assert.ok(args.includes(arg));
         assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'schema.json'))), request.schema);
         assert.equal(readFileSync(join(cwd, 'instructions'), 'utf8'), request.system);
