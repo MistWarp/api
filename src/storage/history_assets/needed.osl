@@ -1,4 +1,5 @@
 export {
+  cleanUpLater,
   deleteUnusedAssets,
   releaseAssets,
   retryAssetCleanup
@@ -199,7 +200,13 @@ def deleteUnusedAssets(array candidates, array leavingIds) (
   void try(readOlderReleases())
   sync.lock("player-sounds")
   defer sync.unlock("player-sounds")
-  object copies = try(loadPlayerSounds().copies.assert(object)).unwrapOr({})
+  auto sounds = try(loadPlayerSounds())
+  if sounds.isErr() (
+    log "WARNING: kept " ++ candidates.len.toStr() ++ " assets because the player sounds could not be read"
+    cleanUpLater(candidates)
+    return
+  )
+  object copies = sounds.unwrap().assert(object).copies.assert(object)
   array removable = claimUnusedAssets(candidates, leavingIds, copies)
   if removable.len == 0 (
     return

@@ -76,7 +76,11 @@ def forgetAssets(array names) boolean (
   forgotten ++= names
   return true
 )
+boolean soundsReadable = true
 def loadPlayerSounds() object (
+  if !soundsReadable (
+    throw "could not read the player sounds"
+  )
   return {copies: playerCopies}
 )
 def forgetPlayerSounds(array assets) (
@@ -274,6 +278,17 @@ testing.assert(removed.len == 0 and waitingAssets() == ["old.svg"], "and while a
 keptReadable = true
 retryAssetCleanup()
 testing.assert(removed == ["old.svg"] and waitingAssets().len == 0, "and leaves after it")
+
+string wavId = "a" * 32
+playerCopies[wavId] = "b" * 32
+soundsReadable = false
+array sharedCopy = ["b" * 32 ++ ".ogg", "old.svg"]
+testing.assert(deletedFrom(sharedCopy, []).len == 0 and waitingAssets().len == 2, "nothing leaves while the sound copies can't be read")
+soundsReadable = true
+retryAssetCleanup()
+testing.assert(removed == ["old.svg"] and waitingAssets().len == 0, "then only what no sound uses leaves")
+void writeFile(projectsDir ++ "p5.json", {id: "p5", historyAssets: ["c" * 32 ++ ".ogg"]})
+testing.equal(deletedFrom(["c" * 32 ++ ".ogg"], []), [], "a replaced copy an older version uses stays")
 
 testDb.close()
 void fs.remove(work)

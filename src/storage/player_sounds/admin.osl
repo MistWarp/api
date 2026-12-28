@@ -31,41 +31,56 @@ def handleSetPlayerSounds(*serve.Context c) (
   c.json(200, {ok: true, enabled: body.enabled})
 )
 
-def handleAddPlayerSound(*serve.Context c) (
-  auto fileResult = c.formFile("sound")
-  if fileResult.isErr() (
-    c.badRequest("missing sound file")
-    return
-  )
-  object file = fileResult.unwrap()
-  string source = (c.formValue("source") ?? "")
+def saveSoundCopy(string source, object file) object (
   string content = file.data.toStr()
   sync.lock("player-sounds")
   defer sync.unlock("player-sounds")
   string refusal = playerSoundRefusal(source, loadAssetsIndex().assets.assertElse(object, {}), content, file.size.toNum())
   if refusal != "" (
-    c.badRequest(refusal)
-    return
-  )
-  string copy = content.hashMD5()
-  if !stageR2Blob(assetObjectKey(copy ++ ".ogg"), file.data, contentTypeForExt("ogg"), "") (
-    c.internalError("could not store the copy")
-    return
+    return {refusal: refusal}
   )
   object sounds = loadPlayerSounds()
+  string copy = content.hashMD5()
+  if !stageR2Blob(assetObjectKey(copy ++ ".ogg"), file.data, contentTypeForExt("ogg"), "") (
+    return {error: "could not store the copy"}
+  )
   object existing = sounds.copies.assert(object)
   object copies = {}
   for key of existing (
     copies[key] = existing[key]
   )
   string replaced = (copies[source] ?? "").toStr()
+  if replaced == copy (
+    replaced = ""
+  )
+  if replaced != "" (
+    cleanUpLater([replaced ++ ".ogg"])
+  )
   copies[source] = copy
   if !savePlayerSounds({enabled: sounds.enabled, copies: copies}) (
-    c.internalError("could not save the player sounds")
+    return {error: "could not save the player sounds"}
+  )
+  return {copy: copy, replaced: replaced}
+)
+
+def handleAddPlayerSound(*serve.Context c) (
+  auto fileResult = c.formFile("sound")
+  if fileResult.isErr() (
+    c.badRequest("missing sound file")
     return
   )
-  if isUnusedCopy(replaced, copies, loadAssetsIndex().assets.assertElse(object, {})) (
-    r2Remove(assetObjectKey(replaced ++ ".ogg"))
+  string source = (c.formValue("source") ?? "")
+  object saved = saveSoundCopy(source, fileResult.unwrap())
+  if saved.contains("refusal") (
+    c.badRequest(saved.refusal.toStr())
+    return
   )
-  c.json(201, {ok: true, source: source, copy: copy})
+  if saved.contains("error") (
+    c.internalError(saved.error.toStr())
+    return
+  )
+  if saved.replaced.toStr() != "" (
+    deleteUnusedAssets([saved.replaced.toStr() ++ ".ogg"], [])
+  )
+  c.json(201, {ok: true, source: source, copy: saved.copy})
 )

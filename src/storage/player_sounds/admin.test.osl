@@ -1,0 +1,81 @@
+import "std:testing"
+import "std:cache"
+import "std:fs"
+import "std:json"
+import "std:regex"
+import "std:serve"
+import "std:sync"
+import "go:mistwarp.local/storagefs"
+
+string work = "/tmp/mistwarp-player-sounds-test-" ++ timestamp.toStr() ++ "/"
+void fs.mkdir(work, {recursive: true})
+
+def randomString(number length) string (
+  return "r"
+)
+
+import "../records/files.osl"
+import "./policy.osl"
+import "./copies.osl"
+import "./admin.osl"
+
+playerSoundsFile = work ++ "player-sounds.json"
+string songId = "a" * 32
+array order = []
+boolean staging = true
+
+def loadAssetsIndex() object (
+  object assets = {}
+  assets[songId ++ ".wav"] = 5000
+  return {assets: assets}
+)
+def assetObjectKey(string name) string (
+  return "assets/" ++ name
+)
+def contentTypeForExt(string ext) string (
+  return "audio/" ++ ext
+)
+def stageR2Blob(string key, any body, string contentType, string encoding) boolean (
+  return staging
+)
+def cleanUpLater(array names) (
+  order.append("noted " ++ names[1].toStr() ++ " while listing " ++ copyOnDisk())
+)
+def deleteUnusedAssets(array names, array leavingIds) (
+  order.append("checked " ++ names[1].toStr())
+)
+def requestJSON(*serve.Context c) object (
+  return {}
+)
+def pendingR2UploadKeys() string[boolean] (
+  string[boolean] keys = {}
+  return keys
+)
+def copyOnDisk() string (
+  return json.parse(fs.readFile(playerSoundsFile), {type: "object"}).unwrap().copies[songId].toStr()
+)
+def soundFile(string content) object (
+  return {data: content, size: content.len}
+)
+
+string first = "OggS first".hashMD5()
+string second = "OggS second".hashMD5()
+object added = saveSoundCopy(songId, soundFile("OggS first"))
+testing.assert(added.copy == first and added.replaced == "" and order.len == 0, "a first copy replaces nothing")
+testing.assert(saveSoundCopy(songId, soundFile("OggS first")).replaced == "" and order.len == 0, "the same copy again replaces nothing")
+added = saveSoundCopy(songId, soundFile("OggS second"))
+testing.assert(added.replaced == first and copyOnDisk() == second, "a new copy names the one it replaced")
+testing.assert(order == ["noted " ++ first ++ ".ogg while listing " ++ first], "which is noted before the list changes: " ++ order.join(", "))
+staging = false
+testing.assert(saveSoundCopy(songId, soundFile("OggS third")).contains("error") and copyOnDisk() == second and order.len == 1, "a copy that can't be stored changes nothing")
+testing.assert(saveSoundCopy(songId, soundFile("RIFF")).contains("refusal"), "a copy that is not Ogg is refused")
+
+playerSoundsCache.clear()
+void fs.writeFile(playerSoundsFile, "{\"enabled\": true, \"copies\": []}")
+testing.assert(try(loadPlayerSounds()).isErr(), "a list of the wrong shape can't be read")
+void fs.writeFile(playerSoundsFile, "{\"enabled\": true, \"cop")
+testing.assert(try(loadPlayerSounds()).isErr(), "nor can a damaged one")
+void fs.remove(playerSoundsFile)
+testing.assert(loadPlayerSounds().copies.len == 0, "a list that was never made is empty")
+
+void fs.remove(work)
