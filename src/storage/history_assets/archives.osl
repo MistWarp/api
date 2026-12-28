@@ -1,6 +1,9 @@
 export {
   copyWorkspaceKeyToPath,
-  storeHistoryArchive
+  fetchAssets,
+  nativeResult,
+  storeHistoryArchive,
+  storeHistoryFile
 }
 
 number verifiedAssetBudget = 67108864
@@ -90,11 +93,24 @@ def copyWorkspaceKeyToPath(string key, string outputPath) boolean (
 )
 
 def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object (
+  if !historyAssetReferences (
+    return storeHistoryFile(body, "", assetHold, uploadDir)
+  )
+  string fullPath = tmpDir ++ "pack-history." ++ randomString(12) ++ ".mwp"
+  if !fs.writeFileBytes(fullPath, body, {durable: false}).isOk() (
+    void fs.remove(fullPath)
+    return storeHistoryFile(body, "", assetHold, uploadDir)
+  )
+  object stored = storeHistoryFile(body, fullPath, assetHold, uploadDir)
+  void fs.remove(fullPath)
+  return stored
+)
+
+def storeHistoryFile(byte[] body, string fullPath, string assetHold, string uploadDir) object (
   object packed = {ok: false}
-  if historyAssetReferences (
+  if historyAssetReferences and fullPath != "" (
     string workPath = tmpDir ++ "pack-history." ++ randomString(12)
-    packed = try(packHistoryArchive(body, assetHold, uploadDir, workPath)).unwrapOr({ok: false})
-    void fs.remove(workPath ++ ".mwp")
+    packed = try(packHistoryArchive(fullPath, assetHold, uploadDir, workPath)).unwrapOr({ok: false})
     void fs.remove(workPath ++ ".stored")
     void fs.remove(workPath ++ ".assets")
   )
@@ -106,29 +122,34 @@ def storeHistoryArchive(byte[] body, string assetHold, string uploadDir) object 
     return {ok: false}
   )
   if packed.ok == true (
-    keepRebuiltHistory(key, body)
+    keepRebuiltHistory(key, fullPath)
   )
   return {ok: true, key: key, bytes: storedBody.len, fullBytes: body.len, assets: if packed.ok == true then packed.assets else []}
 )
 
-def keepRebuiltHistory(string key, byte[] body) (
+def keepRebuiltHistory(string key, string fullPath) (
   string cachedPath = workspaceCachePath({workspaceLayers: [key]})
   if fs.exists(cachedPath) (
     return
   )
   void fs.mkdir(tmpDir ++ "git-inspection/", {recursive: true})
   string temporaryPath = cachedPath ++ ".tmp." ++ randomString(8)
-  if !fs.writeFileBytes(temporaryPath, body).isOk() or !fs.rename(temporaryPath, cachedPath).isOk() (
+  if fs.rename(fullPath, temporaryPath).isOk() (
+    thread.new(publishRebuiltHistory, temporaryPath, cachedPath)
+  )
+)
+
+def publishRebuiltHistory(string temporaryPath, string cachedPath) (
+  string lockName = workspaceCacheLock(cachedPath)
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
+  if !storagefs.FlushFile(temporaryPath) or !fs.rename(temporaryPath, cachedPath).isOk() (
     void fs.remove(temporaryPath)
   )
 )
 
-def packHistoryArchive(byte[] body, string assetHold, string uploadDir, string workPath) object (
-  string fullPath = workPath ++ ".mwp"
+def packHistoryArchive(string fullPath, string assetHold, string uploadDir, string workPath) object (
   string storedPath = workPath ++ ".stored"
-  if !fs.writeFileBytes(fullPath, body, {durable: false}).isOk() (
-    return {ok: false}
-  )
   object listed = nativeResult(gitinspection.HistoryAssetCandidatesJSON(fullPath))
   array candidates = (listed.candidates ?? []).assertElse(array, [])
   array names = []

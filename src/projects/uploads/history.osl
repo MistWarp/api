@@ -147,7 +147,12 @@ def storeUploadedHistory(object project, UploadRequest request, UploadHistory hi
   if !isSafeHistoryArchive(incomingWorkspaceBody, archive, false) (
     return unsafeProjectHistoryRefusal()
   )
-  object stored = storeHistoryArchive(incomingWorkspaceBody, archive.assetHold, archive.extractDir)
+  object stored = {}
+  if history.hasWorkspace and history.workspacePath != "" (
+    stored = storeHistoryFile(incomingWorkspaceBody, history.workspacePath, archive.assetHold, archive.extractDir)
+  ) else (
+    stored = storeHistoryArchive(incomingWorkspaceBody, archive.assetHold, archive.extractDir)
+  )
   if !stored.ok (
     return refuse(500, "failed to store MistWarp project history")
   )
@@ -206,7 +211,11 @@ def materializeWorktreeAssets(object project, byte[] body, string extractDir, bo
 )
 
 def validateUploadedHistory(object project, byte[] body, string metadata, string currentHead) object (
-  return validateUploadedHistoryMode(project, body, metadata, currentHead, false)
+  object checked = validateUploadedHistoryMode(project, body, metadata, currentHead, false)
+  if checked.contains("path") (
+    void fs.remove(checked.path.toStr())
+  )
+  return checked
 )
 
 def validateUploadedHistoryMode(object project, byte[] body, string metadata, string currentHead, boolean replaceHistory) object (
@@ -242,7 +251,9 @@ def validateUploadedHistoryMode(object project, byte[] body, string metadata, st
     byte[] data = fs.readFileBytes(outputPath).unwrapOr("".as<byte[]>)
     res.data = data
     res.size = data.len
+    res.path = outputPath
+  ) else (
+    void fs.remove(outputPath)
   )
-  void fs.remove(outputPath)
   return res
 )

@@ -428,13 +428,17 @@ testing.assert(downloaded == 8 and loadR2UploadQueue().len == 4, "and the next p
 
 writeFile(r2UploadQueueFile, {items: []})
 pendingR2UploadKeysCache.delete("keys")
-queueDamagedCopy(sound, "audio/wav")
-testing.assert(loadR2UploadQueue().len == 0, "a copy that is already gone needs no check")
+array storedSound = [{key: sound, path: localBlobPath(sound), contentType: "audio/wav", contentEncoding: ""}]
+testing.assert(stageR2Files(storedSound) and loadR2UploadQueue().len == 0, "a stored file that has just moved to R2 needs nothing more")
 void fs.writeFile(localBlobPath(sound), "")
-queueDamagedCopy(sound, "audio/wav")
-array checks = loadR2UploadQueue()
-queueDamagedCopy(sound, "audio/wav")
-testing.assert(checks.len == 1 and checks[1].assert(object).key == sound and json.stringify(loadR2UploadQueue()) == json.stringify(checks), "a damaged copy is queued for a check once")
+testing.assert(stageR2Files(storedSound) and stageR2Files(storedSound), "a damaged stored file doesn't block a save")
+testing.assert(loadR2UploadQueue().len == 1 and loadR2UploadQueue()[1].assert(object).key == sound, "and is queued for a check once")
+void fs.writeFile(testDir ++ "sound", "sound")
+testing.assert(stageR2Files([{key: sound, path: testDir ++ "sound", contentType: "audio/wav", contentEncoding: ""}]) and fs.readFile(localBlobPath(sound)).unwrap() == "sound", "a batch with the right file repairs it")
+void fs.remove(localBlobPath(sound))
+void fs.mkdir(localBlobPath(sound))
+testing.assert(!stageR2Files(storedSound), "a stored file that can't be read fails the save")
+void fs.remove(localBlobPath(sound))
 
 string plain = testDir ++ "plain.json"
 void fs.writeFile(plain, "")
@@ -447,4 +451,25 @@ r2Local = true
 stageR2Blob("assets/local.svg", "local", "image/svg+xml", "")
 flushR2UploadQueue()
 testing.assert(fs.exists(localBlobPath("assets/local.svg")) and puts.len == putsBefore, "local-only mode retains files and never uploads")
+r2Local = false
+writeFile(r2UploadQueueFile, {items: [{key: "assets/first.svg", queuedAt: 5, firstQueuedAt: 3}, {key: "assets/other.svg", queuedAt: 5, firstQueuedAt: 5}]})
+void fs.writeFile(testDir ++ "first", "first")
+void fs.writeFile(testDir ++ "second", "second")
+array batch = [
+  {key: "assets/first.svg", path: testDir ++ "first", contentType: "image/svg+xml", contentEncoding: ""},
+  {key: "assets/second.svg", path: testDir ++ "second", contentType: "image/svg+xml", contentEncoding: ""}
+]
+testing.assert(stageR2Files(batch) and stageR2Files(batch), "stage several files at once, more than once")
+array batched = loadR2UploadQueue()
+testing.assert(batched.len == 3, "a batch adds each file to the queue once")
+testing.assert(batched[1].assert(object).firstQueuedAt == 3 and batched[1].assert(object).queuedAt.toNum() >= now, "a batch restarts the wait and keeps when a file was first queued")
+testing.assert(batched[2].assert(object).queuedAt == 5, "a batch leaves other queued files alone")
+testing.assert(batched[3].assert(object).key == "assets/second.svg" and batched[3].assert(object).size == 6, "a batch queues new files with their size")
+testing.equal(fs.readFile(localBlobPath("assets/second.svg")).unwrap(), "second", "a batch stores each file")
+testing.assert(!stageR2Files([{key: "../unsafe", path: testDir ++ "first", contentType: "", contentEncoding: ""}]), "a batch refuses unsafe keys")
+testing.assert(!stageR2Files([{key: "assets/gone.svg", path: testDir ++ "gone", contentType: "", contentEncoding: ""}]) and loadR2UploadQueue().len == 3, "a file that cannot be stored is not queued")
+void fs.writeFile(r2UploadQueueFile, "invalid json")
+testing.assert(!stageR2Files(batch) and fs.readFile(r2UploadQueueFile).unwrap() == "invalid json", "a batch never overwrites an unreadable queue")
+array unqueued = [batch[1], {key: "assets/third.svg", path: testDir ++ "second", contentType: "", contentEncoding: ""}]
+testing.assert(!stageR2Files(unqueued) and !fs.exists(localBlobPath("assets/third.svg")) and fs.exists(localBlobPath("assets/first.svg")), "and takes back only the files it added")
 void fs.remove(testDir)

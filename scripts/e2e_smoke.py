@@ -24,6 +24,7 @@ import uuid
 import zipfile
 import zlib
 
+from smoke_fast_uploads import fast_upload_checks
 from smoke_history_references import history_reference_checks
 from smoke_record_races import copy_race_checks, record_race_checks
 
@@ -61,6 +62,8 @@ CHECK_STEPS = {"org studio thumbnail checks", "org challenge checks", "sync pull
 SCOPED_SESSIONS = {"sam_editor": ("sam", "editor")}
 CHECK_STEPS.add("staged project checks")
 CHECK_STEPS.add("editor history checks")
+CHECK_STEPS.add("fast upload checks")
+CHECK_STEPS.add("fast upload r2 checks")
 CHECK_STEPS.add("store moderation checks")
 CHECK_STEPS.add("r2 checks")
 CHECK_STEPS.add("history replacement approval checks")
@@ -2153,6 +2156,8 @@ def run(binary, sb3, keep):
             "r2 checks": pool.submit(r2_checks, binary, keep),
             "history reference checks": pool.submit(history_reference_checks, sys.modules[__name__], binary, keep),
             "history reference r2 checks": pool.submit(history_reference_checks, sys.modules[__name__], binary, keep, True),
+            "fast upload checks": pool.submit(fast_upload_checks, sys.modules[__name__], binary, keep),
+            "fast upload r2 checks": pool.submit(fast_upload_checks, sys.modules[__name__], binary, keep, True),
             "record race checks": pool.submit(record_race_checks, sys.modules[__name__], binary, keep),
             "record race checks with full histories": pool.submit(record_race_checks, sys.modules[__name__], binary, keep, False),
             "copy race checks": pool.submit(copy_race_checks, sys.modules[__name__], binary, keep),

@@ -1,10 +1,12 @@
 package storagefs
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,4 +110,52 @@ func PruneCacheDir(cacheDir, preserveName string) {
 		total -= item.size
 		files = append(files[:removeAt], files[removeAt+1:]...)
 	}
+}
+
+func RemoveOldUploadChunks(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "upload-part-") || !strings.Contains(entry.Name(), ".chunk.") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > cacheMaxAge {
+			os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+func SameContents(first, second string) bool {
+	left, err := os.Open(first)
+	if err != nil {
+		return false
+	}
+	defer left.Close()
+	right, err := os.Open(second)
+	if err != nil {
+		return false
+	}
+	defer right.Close()
+	leftInfo, leftErr := left.Stat()
+	rightInfo, rightErr := right.Stat()
+	if leftErr != nil || rightErr != nil || leftInfo.Size() != rightInfo.Size() {
+		return false
+	}
+	leftPart, rightPart := make([]byte, 64<<10), make([]byte, 64<<10)
+	for {
+		count, leftErr := io.ReadFull(left, leftPart)
+		other, rightErr := io.ReadFull(right, rightPart)
+		if !bytes.Equal(leftPart[:count], rightPart[:other]) {
+			return false
+		}
+		if leftErr != nil || rightErr != nil {
+			return ended(leftErr) && ended(rightErr)
+		}
+	}
+}
+
+func ended(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
