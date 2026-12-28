@@ -1,11 +1,8 @@
 export {
-  cleanUpLater,
   deleteUnusedAssets,
   releaseAssets,
   retryAssetCleanup
 }
-
-string unfinishedAssetCleanupFile = "data/unfinished-asset-cleanup.json"
 
 def addNeededAssets(object used, array names) (
   for i names.len (
@@ -137,14 +134,6 @@ def neededAssets(array leavingIds) object (
   return {ok: unreadable == "", unreadable: unreadable, used: used}
 )
 
-def unfinishedAssetCleanup() array (
-  auto loaded = readFile(unfinishedAssetCleanupFile)
-  if !loaded.ok (
-    return []
-  )
-  return (loaded.data.assert(object).assets ?? []).assertElse(array, [])
-)
-
 def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
   sync.lock("asset-references")
   defer sync.unlock("asset-references")
@@ -156,7 +145,7 @@ def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
   object needed = try(neededAssets(leavingIds)).unwrapOr({ok: false, unreadable: "a stored record"})
   if !needed.ok (
     log "WARNING: kept " ++ names.len.toStr() ++ " assets because " ++ needed.unreadable.toStr() ++ " could not be read"
-    void replaceDamagedFile(unfinishedAssetCleanupFile, {assets: names})
+    noteCleanupLocked(names)
     return []
   )
   object used = needed.used.assert(object)
@@ -164,7 +153,7 @@ def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
   addHeldAssets(heldNames)
   if !addKeptAssets(heldNames) (
     log "WARNING: kept " ++ names.len.toStr() ++ " assets because a kept version could not be read"
-    void replaceDamagedFile(unfinishedAssetCleanupFile, {assets: names})
+    noteCleanupLocked(names)
     return []
   )
   array held = []
@@ -174,36 +163,23 @@ def claimUnusedAssets(array candidates, array leavingIds, object copies) array (
     )
   )
   addNeededAssets(used, heldNames.getKeys())
-  if held.len > 0 (
-    void replaceDamagedFile(unfinishedAssetCleanupFile, {assets: held})
-  ) else if unfinished.len > 0 (
-    void fs.remove(unfinishedAssetCleanupFile)
-  )
   array removable = removableAssets(names, used, copies)
+  settleCleanupLocked(names, held ++ removable)
   markLeavingAssetsLocked(removable)
   return removable
-)
-
-def cleanUpLater(array names) (
-  sync.lock("asset-references")
-  defer sync.unlock("asset-references")
-  object waiting = {}
-  addNeededAssets(waiting, unfinishedAssetCleanup())
-  addNeededAssets(waiting, names)
-  void replaceDamagedFile(unfinishedAssetCleanupFile, {assets: waiting.getKeys()})
 )
 
 def deleteUnusedAssets(array candidates, array leavingIds) (
   if candidates.len == 0 (
     return
   )
+  cleanUpLater(candidates)
   void try(readOlderReleases())
   sync.lock("player-sounds")
   defer sync.unlock("player-sounds")
   auto sounds = try(loadPlayerSounds())
   if sounds.isErr() (
     log "WARNING: kept " ++ candidates.len.toStr() ++ " assets because the player sounds could not be read"
-    cleanUpLater(candidates)
     return
   )
   object copies = sounds.unwrap().assert(object).copies.assert(object)
@@ -212,24 +188,27 @@ def deleteUnusedAssets(array candidates, array leavingIds) (
     return
   )
   defer finishLeavingAssets(removable)
-  if !forgetAssets(removable) (
-    log "WARNING: kept " ++ removable.len.toStr() ++ " unused assets because the asset index could not be saved"
-    cleanUpLater(removable)
+  if copies.len > 0 and !forgetPlayerSounds(removable) (
+    log "WARNING: kept " ++ removable.len.toStr() ++ " unused assets because the player sounds could not be saved"
     return
   )
-  array remaining = []
+  if !forgetAssets(removable) (
+    log "WARNING: kept " ++ removable.len.toStr() ++ " unused assets because the asset index could not be saved"
+    return
+  )
+  array finished = []
+  number remaining = 0
   for i removable.len (
     string key = assetObjectKey(removable[i].toStr())
-    if !r2Remove(key) and isSafeBlobKey(key) (
-      remaining.append(removable[i])
+    if r2Remove(key) or !isSafeBlobKey(key) (
+      finished.append(removable[i])
+    ) else (
+      remaining += 1
     )
   )
-  if remaining.len > 0 (
-    log "WARNING: could not remove " ++ remaining.len.toStr() ++ " unused assets, so they will be tried again"
-    cleanUpLater(remaining)
-  )
-  if copies.len > 0 (
-    forgetPlayerSounds(removable)
+  finishCleanup(finished)
+  if remaining > 0 (
+    log "WARNING: could not remove " ++ remaining.toStr() ++ " unused assets, so they will be tried again"
   )
 )
 
