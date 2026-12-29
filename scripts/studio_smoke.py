@@ -1,7 +1,7 @@
 import sys
 import time
 
-from e2e_smoke import Server
+from e2e_smoke import Server, default_sb3
 
 
 def check(server):
@@ -36,6 +36,7 @@ def check(server):
     assert not studio()["members"] and "blockedMembers" not in studio()
     call("POST", path + "/membership", "alice", expected=403)
     call("POST", path + "/comments", "alice", {"content": "Hello"}, 403)
+    call("POST", path + "/react", "alice", {"type": "heart"}, 403)
     call("DELETE", block, "sam")
     call("POST", path + "/membership", "alice")
     now = int(time.time() * 1000)
@@ -51,9 +52,29 @@ def check(server):
     call("POST", "/spaces/" + live["_id"] + "/join", "alice")
     call("PUT", "/spaces/" + live["_id"], "sam", {"visibility": "private"})
     assert len(studio()["events"]) == 1
+    call("POST", path + "/curators", "sam", {"username": "alice"}, 201)
+    call("POST", path + "/invitations/respond", "alice", {"accepted": True})
+    promoted = call("GET", path, "alice")["space"]
+    assert promoted["canManage"] and promoted["joined"] and "alice" not in promoted["members"]
     call("DELETE", path + "/membership", "alice")
+    muted = call("GET", path, "alice")["space"]
+    assert muted["canManage"] and not muted["joined"]
+    call("DELETE", path + "/curators/alice", "sam")
     assert not studio()["members"]
+    call("PUT", path, "sam", {"openSubmissions": True})
+    call("POST", "/agreement/accept", "alice", {})
+    project = call("POST", "/projects", "alice", {"title": "Waterfall"}, 201)["id"]
+    status, upload, _ = server.upload(project, "alice", default_sb3())
+    assert status == 200, upload
+    call("POST", "/projects/" + project + "/visibility", "alice", {"visibility": "public"})
+    attachment = path + "/projects/" + project
+    call("POST", attachment, "alice")
+    call("POST", path + "/membership", "bob")
     call("PUT", path, "sam", {"visibility": "private"})
+    assert call("DELETE", attachment, "alice") == {"ok": True}
+    assert call("DELETE", attachment, "alice") == {"ok": True}
+    assert not call("GET", path, "sam")["space"]["projects"]
+    call("POST", attachment, "alice", expected=404)
     call("POST", path + "/membership", "alice", expected=404)
     call("DELETE", path + "/membership", "alice", expected=404)
     assert "studioId" not in call("GET", "/spaces/" + ended["_id"])["space"]
