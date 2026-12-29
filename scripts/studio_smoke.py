@@ -28,7 +28,11 @@ def check(server):
     assert len(call("GET", path + "/comments")["comments"]) == 2
     block = path + "/blocked-members/alice"
     call("POST", block, "bob", expected=403)
+    call("PUT", "/me/profile", "alice", {"bio": "Curator"})
+    call("POST", path + "/curators", "sam", {"username": "alice"}, 201)
     call("POST", block, "sam")
+    call("POST", path + "/invitations/respond", "alice", {"accepted": True}, 404)
+    call("POST", path + "/curators", "sam", {"username": "alice"}, 403)
     assert not studio()["members"] and "blockedMembers" not in studio()
     call("POST", path + "/membership", "alice", expected=403)
     call("POST", path + "/comments", "alice", {"content": "Hello"}, 403)
@@ -51,6 +55,7 @@ def check(server):
     assert not studio()["members"]
     call("PUT", path, "sam", {"visibility": "private"})
     call("POST", path + "/membership", "alice", expected=404)
+    call("DELETE", path + "/membership", "alice", expected=404)
     assert "studioId" not in call("GET", "/spaces/" + ended["_id"])["space"]
 
 
