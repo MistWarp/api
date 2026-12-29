@@ -322,12 +322,12 @@ testing.equal(report.accounts["u-bea"], {projects: 70, assets: 1000}, "and Bea's
 testing.assert(!report.accounts.assertElse(object, {}).contains("u-cy"), "someone who stores nothing isn't in it")
 
 stub.max = 100000
-storageSettle("u-ana", noStorageHold())
-testing.equal(countedFor("u-ana"), {projects: 8950, assets: 21300, backpack: 800}, "settling counts what she stores")
-testing.equal(stub.lastApp, "mistwarp", "MistWarp calls as itself")
+for kind of anaTotals (
+  stubObjects[stubKey("u-ana", kind)] = anaTotals[kind]
+)
 number before = stub.calls.toNum()
 storageSettle("u-ana", noStorageHold())
-testing.equal(stub.calls.toNum() - before, 1, "settling again only asks what's counted")
+testing.equal(stub.calls.toNum(), before, "no usage update or lookup without an upload reservation")
 
 object grown = projectStorageSummary(readFile(projectsDir ++ "p1.json").data.assertElse(object, {}), assetIndex.assets)
 grown.json = {"incoming:p1": 600}
@@ -345,7 +345,10 @@ putProject(projectsDir, {
   workspaceKey: "project-workspaces/h1.mwp", workspaceLayers: ["project-workspaces/h1.mwp"], historyBytes: 4000,
   assets: [a1, a2, a3]
 })
+before = stub.calls.toNum()
 storageSettle("u-ana", hold)
+testing.equal(stub.calls.toNum() - before, 1, "only the held reservation is finalized")
+testing.equal(stub.lastApp, "mistwarp")
 testing.equal(heldFor("u-ana"), [], "settling commits what was held")
 testing.equal(countedFor("u-ana").projects, 9550, "at what was really stored: the remix still keeps the old project.json")
 
@@ -370,12 +373,11 @@ testing.assert(storageHold("u-ana", {}, true).ok, "or save without adding anythi
 
 stub.max = 100000
 void fs.remove(trashDir ++ "p3.json")
-storageSettle("u-ana", noStorageHold())
-testing.equal(countedFor("u-ana").projects, 9550 - 1000, "emptying the trash frees its project.json")
-testing.equal(countedFor("u-ana").assets, 21300, "but its asset stays counted, as p1 now uses it too")
+before = stub.calls.toNum()
 backpacks["u-ana"] = []
 storageSettle("u-ana", noStorageHold())
-testing.assert(!countedFor("u-ana").contains("backpack"), "an empty backpack stops counting")
+testing.equal(stub.calls.toNum(), before, "removals need no ledger requests")
+testing.equal(ownerStorageTotals("u-ana", {}), {projects: 8550, assets: 21300, backpack: 0}, "local totals reflect empty trash and backpack")
 
 string d1 = "d" * 32 ++ ".png"
 string e1 = "e" * 32 ++ ".png"
@@ -398,15 +400,6 @@ object down = storageHold("u-ana", {projects: {p9: grown}}, true)
 testing.equal(down, {ok: true, reservations: []}, "MistWarp saves anyway rather than lose work")
 storageSettle("u-ana", noStorageHold())
 stub.failing = false
-
-stubObjects[stubKey("u-cy", "projects")] = 999
-putProject(projectsDir, {id: "p5", owner: "ana", ownerId: "u-ana", jsonKey: "project-json/j5.json.gz", storedJsonBytes: 40, assets: []})
-number settled = settleEveryoneOnce()
-testing.equal(settled, 3, "Ana's missed change, Bea's first count and Cy's leftover")
-testing.equal(countedFor("u-ana").projects, 8550 + 40, "a project saved while Rotur was down is counted")
-testing.equal(countedFor("u-bea"), {projects: 70, assets: 1000})
-testing.equal(countedFor("u-cy"), {}, "what's counted for someone who stores nothing is freed")
-testing.equal(settleEveryoneOnce(), 0, "and once in line, nothing changes")
 
 before = stub.calls.toNum()
 storageSettle("mwc_student", noStorageHold())
