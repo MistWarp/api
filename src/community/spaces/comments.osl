@@ -24,6 +24,13 @@ def handleCreateSpaceComment(*serve.Context c) (
     c.notFound("space not found")
     return
   )
+  if space.kind == "studio" and !canManageSpace(space, c) (
+    string viewer = contextString(c, "username")
+    if studioBlocked(space, viewer) or usersAreBlocked(space.owner.toStr(), viewer) or (space.visibility != "private" and !stringArrayContainsUser(studioMembers(space), viewer)) (
+      c.forbidden("join the studio to take part in discussions")
+      return
+    )
+  )
   object body = requestJSON(c)
   if !body.contains("content") or body.content == null (
     c.badRequest("comment content is required")
@@ -112,6 +119,10 @@ def handleEditSpaceComment(*serve.Context c) (
     c.badRequest("comment content is required")
     return
   )
+  if space.kind == "studio" and studioBlocked(space, contextString(c, "username")) and !canManageSpace(space, c) (
+    c.forbidden("you cannot edit discussions in this studio")
+    return
+  )
   object edited = editComment(spaceCommentKey(space["_id"].toStr()), c.param("cid"), contextString(c, "username"), body.content.toStr())
   if !edited.ok (
     c.json(edited.status.toInt(), {ok: false, error: edited.error})
@@ -148,6 +159,10 @@ def handleReactSpaceComment(*serve.Context c) (
   object space = (spaceDocs.findById(c.param("id")).unwrap() ?? {})
   if space.len == 0 or !canViewSpace(space, c) (
     c.notFound("space not found")
+    return
+  )
+  if space.kind == "studio" and studioBlocked(space, contextString(c, "username")) and !canManageSpace(space, c) (
+    c.forbidden("you cannot react in this studio")
     return
   )
   reactToComment(c, spaceCommentKey(space["_id"].toStr()), "/spaces/" ++ space["_id"].toStr())
