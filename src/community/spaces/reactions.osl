@@ -8,22 +8,29 @@ def handleReactSpace(*serve.Context c) (
     c.notFound("space not found")
     return
   )
-  string lockName = "space-reactions:" ++ c.param("id")
-  sync.lock(lockName)
-  defer sync.unlock(lockName)
-  handleReactSpaceLocked(c)
+  object saved = handleReactSpaceLocked(c)
+  if saved.len > 0 (
+    notifyLikeMilestones(saved.owner.toStr(), saved.kind.toStr(), c.param("id"), saved.previous.toNum(), saved.current.toNum(), "/spaces/" ++ c.param("id"), {})
+  )
 )
 
-def handleReactSpaceLocked(*serve.Context c) (
+def handleReactSpaceLocked(*serve.Context c) object (
+  string lockName = spaceWriteLock(c.param("id"))
+  sync.lock(lockName)
+  defer sync.unlock(lockName)
   object space = (spaceDocs.findById(c.param("id")).unwrap() ?? {})
   if space.len == 0 or !canViewSpace(space, c) (
     c.notFound("space not found")
-    return
+    return {}
+  )
+  if space.kind == "studio" and studioBlocked(space, contextString(c, "username")) and !canManageSpace(space, c) (
+    c.forbidden("you cannot react in this studio")
+    return {}
   )
   string reactionType = requestJSON(c).type.toStr()
   if !isValidReaction(reactionType) (
     c.badRequest("invalid reaction")
-    return
+    return {}
   )
   string username = contextString(c, "username")
   array likes = spaceLikes(space)
@@ -47,10 +54,11 @@ def handleReactSpaceLocked(*serve.Context c) (
   space.edited = timestamp
   if !putSpaceDocument(space) (
     c.internalError("could not save reaction")
-    return
-  )
-  if !isOrgOwned(space) (
-    notifyLikeMilestones(space.owner.toStr(), space.kind.toStr(), space["_id"].toStr(), previousLikes, likes.len, "/spaces/" ++ space["_id"].toStr(), {})
+    return {}
   )
   c.json(200, {ok: true, likeCount: likes.len, brokenHeartCount: brokenHearts.len, myReaction: if hadReaction then "" else reactionType})
+  if isOrgOwned(space) (
+    return {}
+  )
+  return {owner: space.owner, kind: space.kind, previous: previousLikes, current: likes.len}
 )

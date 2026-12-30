@@ -6,7 +6,7 @@ export {
 def handleAddSpaceProject(*serve.Context c) (
   object space = (spaceDocs.findById(c.param("id")).unwrap() ?? {})
   object project = (projectSearchDocs.findById(c.param("project")).unwrap() ?? {})
-  if space.len == 0 or project.len == 0 (
+  if space.len == 0 or !canViewSpace(space, c) or project.len == 0 (
     c.notFound("space or project not found")
     return
   )
@@ -31,7 +31,7 @@ def handleAddSpaceProject(*serve.Context c) (
   if isOrgOwned(project) (
     participant = if ownsProject then contextString(c, "username") else ""
   )
-  object added = addProjectToSpace(space["_id"].toStr(), project, contextString(c, "username"), participant, manages, if manages then spaceCuratorOnly(space, c) else "", ownsProject)
+  object added = addProjectToSpace(space["_id"].toStr(), project, participant, ownsProject, c)
   if added.len == 0 (
     c.json(409, {ok: false, code: "space_changed", error: "The space changed while this project was being added. Try again."})
     return
@@ -43,14 +43,18 @@ def handleAddSpaceProject(*serve.Context c) (
   c.json(200, {ok: true, space: spaceResponse(fresh, c)})
 )
 
-def addProjectToSpace(string spaceId, object project, string submitter, string participant, boolean manages, string curator, boolean ownsProject) object (
+def addProjectToSpace(string spaceId, object project, string participant, boolean ownsProject,*serve.Context c) object (
   sync.lock(spaceWriteLock(spaceId))
   defer sync.unlock(spaceWriteLock(spaceId))
   object space = (spaceDocs.findById(spaceId).unwrap() ?? {})
-  if space.len == 0 (
+  if space.len == 0 or !canViewSpace(space, c) (
     return {}
   )
-  boolean asManager = manages and stillSpaceCurator(space, curator)
+  string submitter = contextString(c, "username")
+  boolean asManager = canManageSpace(space, c)
+  if !asManager and space.kind == "studio" and studioBlocked(space, submitter) (
+    return {}
+  )
   if !asManager and (!ownsProject or space.openSubmissions != true or (space.kind.toStr() == "challenge" and challengePhase(space) != "submissions")) (
     return {}
   )
@@ -108,6 +112,10 @@ def handleRemoveSpaceProject(*serve.Context c) (
     c.forbidden("you cannot remove this project")
     return
   )
+  if !canViewSpace(saved, c) (
+    c.json(200, {ok: true})
+    return
+  )
   c.json(200, {ok: true, space: spaceResponse(saved, c)})
 )
 
@@ -120,6 +128,9 @@ def removeProjectFromSpaceLocked(string spaceId, string projectId, string curato
   )
   if !stillSpaceCurator(space, curator) (
     return {refused: "curator"}
+  )
+  if !spaceProjectIds(space).contains(projectId) (
+    return space
   )
   space.projects = removeString(spaceProjectIds(space), projectId)
   if space.kind.toStr() == "challenge" (

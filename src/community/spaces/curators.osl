@@ -32,6 +32,10 @@ def handleInviteSpaceCurator(*serve.Context c) (
     c.notFound("space not found")
     return
   )
+  if outcome == "blocked" (
+    c.forbidden("unblock this member before inviting them")
+    return
+  )
   if outcome == "curator" (
     c.badRequest("this user is already a curator")
     return
@@ -52,6 +56,9 @@ def inviteCuratorLocked(string spaceId, object invite) string (
     return "missing"
   )
   string username = invite.username.toStr()
+  if studioBlocked(space, username) (
+    return "blocked"
+  )
   if stringArrayContainsUser(spaceManagers(space), username) (
     return "curator"
   )
@@ -90,47 +97,37 @@ def cancelCuratorInviteLocked(string spaceId, string username) (
   if space.len == 0 (
     return
   )
-  array remaining = []
-  array invites = spaceCuratorInvites(space)
-  boolean found = false
-  for i invites.len (
-    object invite = invites[i].assert(object)
-    if normalizeUsername(invite.username.toStr()) != normalizeUsername(username) (
-      remaining.append(invite)
-    ) else (
-      found = true
-    )
-  )
-  if found (
+  array remaining = otherCuratorInvites(space, username)
+  if remaining.len != spaceCuratorInvites(space).len (
     space.curatorInvites = remaining
     space.edited = timestamp
     putSpaceDocument(space)
   )
 )
 
-def handleRespondSpaceCuratorInvite(*serve.Context c) (
-  object space = (spaceDocs.findById(c.param("id")).unwrap() ?? {})
-  if space.len == 0 (
-    c.notFound("space not found")
-    return
-  )
-  string username = contextString(c, "username")
-  array invites = spaceCuratorInvites(space)
+def otherCuratorInvites(object space, string username) array (
   array remaining = []
-  boolean found = false
+  array invites = spaceCuratorInvites(space)
   for i invites.len (
     object invite = invites[i].assert(object)
-    if normalizeUsername(invite.username.toStr()) == normalizeUsername(username) (
-      found = true
-    ) else (
+    if normalizeUsername(invite.username.toStr()) != normalizeUsername(username) (
       remaining.append(invite)
     )
   )
-  if !found (
-    c.notFound("invitation not found")
-    return
+  return remaining
+)
+
+def respondCuratorLocked(string id, string username, boolean accepted) object (
+  sync.lock(spaceWriteLock(id))
+  defer sync.unlock(spaceWriteLock(id))
+  object space = (spaceDocs.findById(id).unwrap() ?? {})
+  if space.len == 0 or studioBlocked(space, username) (
+    return {}
   )
-  boolean accepted = requestJSON(c).accepted == true
+  array remaining = otherCuratorInvites(space, username)
+  if remaining.len == spaceCuratorInvites(space).len (
+    return {}
+  )
   if accepted (
     array managers = spaceManagers(space)
     if !stringArrayContainsUser(managers, username) (
@@ -140,7 +137,20 @@ def handleRespondSpaceCuratorInvite(*serve.Context c) (
   )
   space.curatorInvites = remaining
   space.edited = timestamp
-  putSpaceDocument(space)
+  if !putSpaceDocument(space) (
+    return {}
+  )
+  return space
+)
+
+def handleRespondSpaceCuratorInvite(*serve.Context c) (
+  string username = contextString(c, "username")
+  boolean accepted = requestJSON(c).accepted == true
+  object space = respondCuratorLocked(c.param("id"), username, accepted)
+  if space.len == 0 (
+    c.notFound("invitation not found")
+    return
+  )
   string notificationType = "space_curator_declined"
   if accepted (
     notificationType = "space_curator_accepted"

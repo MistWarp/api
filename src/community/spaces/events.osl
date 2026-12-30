@@ -1,0 +1,59 @@
+export {}
+
+def publicHost(object studio, object event) boolean (
+  return studio.len > 0 and studio.kind == "studio" and studio.visibility == "public" and event.visibility == "public" and event.kind == "challenge" and (studio.ownerId ?? "") != "" and studio.ownerId == event.ownerId
+)
+
+def studioHost(object studio,*serve.Context c) boolean (
+  if !contextBool(c, "authenticated") (
+    return false
+  )
+  if isOrgOwned(studio) (
+    return isSpaceOwner(studio, c) and orgMemberCanPublish(ownerOrgSnapshot(studio), contextString(c, "userId"), contextString(c, "username"))
+  )
+  return (studio.ownerId ?? "") != "" and studio.ownerId == contextString(c, "userId")
+)
+
+def studioEvents(object studio) array (
+  array events = []
+  if studio.visibility != "public" (
+    return events
+  )
+  array linked = spaceDocs.where("studioId", "==", studio["_id"].toStr()).sort("startsAt", "asc").all()
+  for i linked.len (
+    object item = linked[i].assert(object)
+    if publicHost(studio, item) (
+      events.append({_id: item["_id"], title: item.title, eventType: item.eventType, startsAt: item.startsAt, endsAt: item.endsAt, judgingEndsAt: item.judgingEndsAt, resultsPublishedAt: item.resultsPublishedAt, votingMode: item.votingMode, participantCount: challengeArray(item, "participants").len})
+    )
+  )
+  return events
+)
+
+def createStudioEvent(object space, object body,*serve.Context c) boolean (
+  string id = body.studioId.toStr()
+  string eventType = (body.eventType ?? "").toStr()
+  if !["jam", "remix", "showcase", "build", "feedback"].contains(eventType) (
+    c.badRequest("unknown event format")
+    return false
+  )
+  object studio = (spaceDocs.findById(id).unwrap() ?? {})
+  if !publicHost(studio, space) or !studioHost(studio, c) (
+    c.forbidden("events must be public and created by the studio owner")
+    return false
+  )
+  space.studioId = id
+  space.eventType = eventType
+  if !putSpaceDocument(space) (
+    c.json(500, {ok: false, error: "could not save event"})
+    return false
+  )
+  string actor = contextString(c, "username")
+  array members = studioMembers(studio)
+  object payload = {spaceId: space["_id"], spaceTitle: space.title, studioTitle: studio.title}
+  thread.new(def() -> (
+    for i members.len (
+      addNotification(members[i].toStr(), actor, "studio_event", payload)
+    )
+  ))
+  return true
+)

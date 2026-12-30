@@ -1,0 +1,103 @@
+export {
+  handleJoinStudio,
+  handleLeaveStudio,
+  handleBlockStudioMember,
+  handleUnblockStudioMember
+}
+
+def studioMembers(object space) array (
+  return challengeArray(space, "members")
+)
+
+def studioBlocked(object space, string username) boolean (
+  return stringArrayContainsUser(challengeArray(space, "blockedMembers"), username)
+)
+
+def handleJoinStudio(*serve.Context c) (
+  changeStudioMembership(c, "join", contextString(c, "username"))
+)
+
+def handleLeaveStudio(*serve.Context c) (
+  changeStudioMembership(c, "leave", contextString(c, "username"))
+)
+
+def handleBlockStudioMember(*serve.Context c) (
+  changeStudioMembership(c, "block", c.param("username"))
+)
+
+def handleUnblockStudioMember(*serve.Context c) (
+  changeStudioMembership(c, "unblock", c.param("username"))
+)
+
+def changeStudioMembership(*serve.Context c, string action, string username) (
+  string id = c.param("id")
+  sync.lock(spaceWriteLock(id))
+  defer sync.unlock(spaceWriteLock(id))
+  object space = (spaceDocs.findById(id).unwrap() ?? {})
+  if space.len == 0 or space.kind != "studio" or (action != "leave" and !canViewSpace(space, c)) (
+    c.notFound("studio not found")
+    return
+  )
+  array members = studioMembers(space)
+  boolean present = stringArrayContainsUser(members, username)
+  if action == "leave" and !present (
+    if !canViewSpace(space, c) (
+      c.notFound("studio not found")
+      return
+    )
+    c.json(200, {ok: true})
+    return
+  )
+  boolean blocked = studioBlocked(space, username)
+  boolean staff = normalizeUsername(space.owner.toStr()) == normalizeUsername(username) or stringArrayContainsUser(spaceManagers(space), username)
+  if action == "block" or action == "unblock" (
+    if !canManageSpace(space, c) (
+      c.forbidden("only studio moderators can manage members")
+      return
+    )
+    array bans = challengeArray(space, "blockedMembers")
+    if action == "block" (
+      if staff or !present (
+        c.badRequest("choose a current member")
+        return
+      )
+      space.members = removeUser(members, username)
+      space.curatorInvites = otherCuratorInvites(space, username)
+      bans.append(normalizeUsername(username))
+      space.blockedMembers = bans
+    ) else (
+      space.blockedMembers = removeUser(bans, username)
+    )
+  ) else if action == "join" (
+    if space.visibility == "private" or blocked or usersAreBlocked(space.owner.toStr(), username) (
+      c.forbidden("you cannot join this studio")
+      return
+    )
+    if !staff and !present (
+      members.append(username)
+      space.members = members
+    )
+  ) else if present (
+    space.members = removeUser(members, username)
+  )
+  if !putSpaceDocument(space) (
+    c.json(500, {ok: false, error: "could not update studio membership"})
+    return
+  )
+  c.json(200, {ok: true})
+)
+
+def studioRoster(object space,*serve.Context c) array (
+  array members = studioMembers(space)
+  array roster = []
+  array managers = spaceManagers(space)
+  for i members.len (
+    string name = members[i].toStr()
+    if normalizeUsername(name) != normalizeUsername(space.owner.toStr()) and !stringArrayContainsUser(managers, name) (
+      if !userShadowBanned(name) or canManageSpace(space, c) or normalizeUsername(name) == normalizeUsername(contextString(c, "username")) (
+        roster.append(name)
+      )
+    )
+  )
+  return roster
+)
