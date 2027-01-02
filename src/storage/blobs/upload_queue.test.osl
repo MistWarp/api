@@ -24,6 +24,7 @@ array puts = []
 object remoteObjects = {}
 number asked = 0
 boolean noAnswer = false
+string resaveDuringCheck = ""
 
 def readFile(string path) object (
   if !fs.exists(path) (
@@ -69,6 +70,10 @@ def contentTypeForKey(string key) string (
 
 def r2StoredSize(string key) number (
   asked += 1
+  if key == resaveDuringCheck (
+    writeFile(r2UploadQueueFile, {items: [{key: key, queuedAt: timestamp, firstQueuedAt: 1}]})
+    resaveDuringCheck = ""
+  )
   if noAnswer (
     return -2
   )
@@ -268,6 +273,11 @@ def remoteCopies() number (
   return found
 )
 
+keepCopies(true)
+resaveDuringCheck = sound
+flushR2UploadQueue()
+testing.assert(resaveDuringCheck == "" and fs.exists(localBlobPath(sound)) and pendingR2UploadKeys().contains(sound), "a save during confirmation stays local and pending")
+
 array queueStates = [true, false]
 for q queueStates.len (
   boolean queued = queueStates[q].assert(boolean)
@@ -356,13 +366,33 @@ remoteObjects.delete(picture)
 writeFile(r2UploadQueueFile, {items: []})
 puts = []
 asked = 0
+array recentCopies = []
 for i 70 (
   string key = "assets/" ++ i.toStr().hashMD5() ++ ".svg"
   void fs.writeFile(localBlobPath(key), i.toStr())
   remoteObjects[key] = {size: i.toStr().len}
+  recentCopies.append({key: key, queuedAt: now, firstQueuedAt: now - 3600001, uploaded: i <= 64})
 )
 writeFile(r2StorageIndexFile, {objects: remoteObjects})
+writeFile(r2UploadQueueFile, {items: recentCopies})
+flushR2UploadQueue()
+testing.assert(pendingR2UploadKeys().len == 0, "retained copies cannot use up the checks before pending uploads")
+testing.assert(asked <= 64 and puts.len == 0 and fs.readDir(testDir ++ "blobs/assets").unwrap().len == 70, "recent copies stay local without extra requests or duplicate uploads")
+string retainedKey = recentCopies[64].assert(object).key.toStr()
+remoteObjects.delete(retainedKey)
+failUpload = true
+flushR2UploadQueue()
+testing.assert(pendingR2UploadKeys().contains(retainedKey) and fs.exists(localBlobPath(retainedKey)), "a failed repair of a retained copy beyond the first budget becomes pending again")
+failUpload = false
+puts = []
+flushR2UploadQueue()
+testing.assert(remoteObjects.contains(retainedKey) and puts.len == 1 and fs.exists(localBlobPath(retainedKey)), "the next pass repairs the missing retained copy")
+puts = []
 noAnswer = true
+flushR2UploadQueue()
+testing.assert(pendingR2UploadKeys().len == 0, "a transient check failure does not invalidate a confirmed upload")
+writeFile(r2UploadQueueFile, {items: []})
+asked = 0
 flushR2UploadQueue()
 testing.assert(asked == 3 and fs.readDir(testDir ++ "blobs/assets").unwrap().len == 70, "a pass stops asking after three questions without an answer")
 noAnswer = false

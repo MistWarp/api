@@ -257,8 +257,13 @@ def confirmUploaded(object item, string path, object stored, object budget, obje
     return copy == "stored"
   )
   if copy == "different" and hashInKey(key) == "" (
+    postponeCopy(key, budget)
     log "WARNING: kept " ++ key ++ " here because R2 has a different file"
     return false
+  )
+  if item.uploaded == true (
+    object repairs = uploads.repairs.assert(object)
+    repairs[key] = true
   )
   if uploads.items.toNum() >= 64 or uploads.bytes.toNum() >= 268435456 or uploads.failures.toNum() >= 3 (
     return false
@@ -277,6 +282,18 @@ def confirmUploaded(object item, string path, object stored, object budget, obje
   uploads.items = uploads.items.toNum() + 1
   uploads.bytes = uploads.bytes.toNum() + body.len
   return true
+)
+
+def checkQueuedCopy(object item, boolean canEvict, object stored, object budget, object uploads, object actions) (
+  string key = item.key.toStr()
+  number queuedAt = (item.queuedAt ?? 0).toNum()
+  if confirmUploaded(item, localBlobPath(key), stored, budget, uploads) (
+    actions[key] = {kind: "uploaded", evict: canEvict, queuedAt: queuedAt}
+  ) else if uploads.repairs.assert(object).contains(key) (
+    actions[key] = {kind: "repair", queuedAt: queuedAt}
+  ) else if budget.postponed.assert(object).contains(key) (
+    actions[key] = {kind: "postpone", queuedAt: queuedAt}
+  )
 )
 
 def flushR2UploadQueue() (
@@ -304,11 +321,11 @@ def flushR2UploadQueue() (
   object budget = newRemoteBudget()
   number now = timestamp
   object itemActions = {}
-  object uploads = {items: 0, bytes: 0, failures: 0}
+  array retained = []
+  object uploads = {items: 0, bytes: 0, failures: 0, repairs: {}}
   for i items.len (
     object item = items[i].assertElse(object, {})
     string key = item.key.toStr()
-    string path = localBlobPath(key)
     if !isSafeBlobKey(key) (
       itemActions[key] = {kind: "drop", queuedAt: (item.queuedAt ?? 0).toNum()}
       continue
@@ -317,13 +334,14 @@ def flushR2UploadQueue() (
       continue
     )
     number uploadAge = now - (item.firstQueuedAt ?? item.queuedAt ?? now).toNum()
-    if r2UploadReady(item, activity, now) or uploadAge >= 3600000 (
-      if confirmUploaded(item, path, stored, budget, uploads) (
-        boolean canEvict = r2UploadReady(item, activity, now)
-        itemActions[key] = {kind: "uploaded", evict: canEvict, queuedAt: (item.queuedAt ?? 0).toNum()}
-      ) else if budget.postponed.assert(object).contains(key) (
-        itemActions[key] = {kind: "postpone", queuedAt: (item.queuedAt ?? 0).toNum()}
-      )
+    boolean canEvict = r2UploadReady(item, activity, now)
+    if !canEvict and uploadAge < 3600000 (
+      continue
+    )
+    if !canEvict and item.uploaded == true (
+      retained.append(item)
+    ) else (
+      checkQueuedCopy(item, canEvict, stored, budget, uploads, itemActions)
     )
   )
   array extraMissing = []
@@ -341,6 +359,12 @@ def flushR2UploadQueue() (
         )
       )
     )
+  )
+  for i retained.len (
+    if budget.checks.toNum() <= 0 or budget.failures.toNum() >= 3 or timestamp >= budget.until.toNum() (
+      break
+    )
+    checkQueuedCopy(retained[i].assert(object), false, stored, budget, uploads, itemActions)
   )
   sync.lock("r2-upload-queue")
   defer sync.unlock("r2-upload-queue")
@@ -367,24 +391,21 @@ def flushR2UploadQueue() (
     object action = itemActions[key].assert(object)
     string kind = action.kind.toStr()
     boolean touched = (item.queuedAt ?? 0).toNum() != action.queuedAt.toNum()
-    if kind == "drop" (
-      if touched (
-        remaining.append(item)
-      )
+    if touched (
+      postponed.append(item)
     ) else if kind == "uploaded" (
       item.uploaded = true
       string path = localBlobPath(key)
-      boolean removed = !fs.exists(path) or (!touched and !activityMoved and action.evict == true and fs.remove(path).isOk())
+      boolean removed = !fs.exists(path) or (!activityMoved and action.evict == true and fs.remove(path).isOk())
       if !removed (
-        remaining.append(item)
-      )
-    ) else if kind == "postpone" (
-      if touched (
-        remaining.append(item)
-      ) else (
         postponed.append(item)
       )
-    ) else (
+    ) else if kind == "repair" or kind == "postpone" (
+      if kind == "repair" (
+        item.uploaded = false
+      )
+      postponed.append(item)
+    ) else if kind != "drop" (
       remaining.append(item)
     )
   )
